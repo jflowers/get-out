@@ -32,20 +32,27 @@ jobs:
       - name: Test
         run: go test -race -v -count=1 -coverprofile=coverage.out ./...
 
-      - name: Install gaze
-        run: go install github.com/unbound-force/gaze/cmd/gaze@latest
-
-      - name: Install OpenCode
-        run: npm install -g opencode-ai@1.2.26
-
-      - name: Gaze quality report
-        env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-        run: |
-          gaze report ./... \
-            --ai=opencode \
-            --model=opencode/claude-sonnet-4-6 \
-            --coverprofile=coverage.out \
-            --max-crapload=25 \
-            --max-gaze-crapload=8 \
-            --min-contract-coverage=16
+      # TODO(ci-revamp): Gaze quality report temporarily disabled 2026-12-01.
+      # The OPENCODE_API_KEY secret can no longer call models ("This API key
+      # can't call models"), so this step failed on every PR and blocked the
+      # required build-and-test check. Disabled with explicit human
+      # authorization pending a CI revamp. Restore the three steps below
+      # (unchanged, including thresholds) once the key / AI adapter is fixed.
+      #
+      # - name: Install gaze
+      #   run: go install github.com/unbound-force/gaze/cmd/gaze@latest
+      #
+      # - name: Install OpenCode
+      #   run: npm install -g opencode-ai@1.2.26
+      #
+      # - name: Gaze quality report
+      #   env:
+      #     OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      #   run: |
+      #     gaze report ./... \
+      #       --ai=opencode \
+      #       --model=opencode/claude-sonnet-4-6 \
+      #       --coverprofile=coverage.out \
+      #       --max-crapload=25 \
+      #       --max-gaze-crapload=8 \
+      #       --min-contract-coverage=16
