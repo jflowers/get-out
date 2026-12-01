@@ -2,23 +2,39 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    branches: [main]
   pull_request:
     branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
+  # Learnings-only and toolkit-rollout PRs skip the test job; pushes and
+  # every other PR run it. See jflowers/ship's README, "pr-scope.yml".
+  scope:
+    uses: jflowers/ship/.github/workflows/pr-scope.yml@3b0ce8bf47183be402df9eaec16644c213eee5f7 # v0.12.0
+    permissions:
+      contents: read
+
   build-and-test:
+    needs: scope
+    if: needs.scope.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.25'
+          go-version-file: go.mod
 
       - name: Download dependencies
         run: go mod download
@@ -32,27 +48,58 @@ jobs:
       - name: Test
         run: go test -race -v -count=1 -coverprofile=coverage.out ./...
 
-      # TODO(ci-revamp): Gaze quality report temporarily disabled 2026-12-01.
-      # The OPENCODE_API_KEY secret can no longer call models ("This API key
-      # can't call models"), so this step failed on every PR and blocked the
-      # required build-and-test check. Disabled with explicit human
-      # authorization pending a CI revamp. Restore the three steps below
-      # (unchanged, including thresholds) once the key / AI adapter is fixed.
-      #
-      # - name: Install gaze
-      #   run: go install github.com/unbound-force/gaze/cmd/gaze@latest
-      #
-      # - name: Install OpenCode
-      #   run: npm install -g opencode-ai@1.2.26
-      #
-      # - name: Gaze quality report
-      #   env:
-      #     OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-      #   run: |
-      #     gaze report ./... \
-      #       --ai=opencode \
-      #       --model=opencode/claude-sonnet-4-6 \
-      #       --coverprofile=coverage.out \
-      #       --max-crapload=25 \
-      #       --max-gaze-crapload=8 \
-      #       --min-contract-coverage=16
+      # The gaze-ai-report job reads this run's coverage instead of
+      # re-running the tests.
+      - name: Upload coverage for the gaze job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: coverage.out
+          if-no-files-found: error
+          retention-days: 7
+
+  # Gaze's AI quality report over the same coverage. Runs on pushes to main
+  # only (post-merge); the opencode config arrives via OPENCODE_CONFIG_CONTENT
+  # and the reusable workflow skips the report with a notice when that secret
+  # is absent (e.g. fork PRs), so the wiring still validates. Thresholds are
+  # unchanged from the previous inline step. Bump the SHA and gaze-version
+  # together.
+  gaze-ai-report:
+    name: Gaze AI Report
+    needs: build-and-test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: unbound-force/gaze/.github/workflows/reusable_gaze_ai_report.yml@7f39ed8b549cfbe0490ccbaa33afeae14dcfd787 # v2.7.0
+    with:
+      coverage-artifact: coverage
+      coverprofile: coverage.out
+      gaze-version: v2.7.0
+      go-version: "1.25"
+      max-crapload: 25
+      max-gaze-crapload: 8
+      min-contract-coverage: 16
+    secrets:
+      opencode-config: ${{ secrets.OPENCODE_CONFIG_CONTENT }}
+
+  # The one required check: a skipped test job reports no check, so this
+  # always runs and fails unless scope succeeded and build-and-test passed
+  # (code PRs) or was skipped (chore PRs). See jflowers/ship's README.
+  ci-ok:
+    name: CI OK
+    needs: [scope, build-and-test]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          SCOPE: ${{ needs.scope.result }}
+          CODE: ${{ needs.scope.outputs.code }}
+          TEST: ${{ needs.build-and-test.result }}
+        run: |
+          [ "$SCOPE" = success ] || { echo "::error::scope: $SCOPE"; exit 1; }
+          case "$CODE" in
+            true) [ "$TEST" = success ] || { echo "::error::build-and-test: $TEST"; exit 1; } ;;
+            false) [ "$TEST" = skipped ] || { echo "::error::build-and-test: $TEST"; exit 1; } ;;
+            *) echo "::error::scope code '$CODE'"; exit 1 ;;
+          esac
