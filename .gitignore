@@ -91,3 +91,9 @@ session-*.md
 .unbound-force/
 .muti-mind/
 .mx-f/
+
+# Machine-local overlays (managed by chezmoi via ghws; never commit)
+# Per-developer opencode autonomy allowlist and uf model/review routing.
+.opencode/opencode.json
+.uf/model-matrix.override.yaml
+.uf/review-matrix.override.yaml
