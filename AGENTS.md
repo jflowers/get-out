@@ -1,13 +1,13 @@
 # get-out Development Guidelines
 
-Auto-generated from all feature plans. Last updated: 2026-03-11
+Auto-generated from all feature plans. Last updated: 2026-12-03
 
 ## Active Technologies
-- Go 1.25.0 + Chromedp (CDP), cobra v1.10.2 (CLI), charmbracelet/huh (interactive prompts), charmbracelet/lipgloss (styled output), Google Drive API v3, Google Docs API v1, golang.org/x/oauth2, github.com/zalando/go-keyring v0.2.6 (OS keychain)
-- JSON files in `~/.get-out/` (config, token, export index) — no database; secrets optionally stored in OS keychain
+- Go 1.25.0 + Chromedp (CDP), cobra v1.10.2 (CLI), charmbracelet/huh (interactive prompts), charmbracelet/lipgloss (styled output), github.com/zalando/go-keyring v0.2.6 (OS keychain)
+- JSON files in `~/.get-out/` (config) — no database; secrets optionally stored in OS keychain; export paused Phase 0 (collect in #20-#27)
 - Go 1.25 (existing; no change) + `github.com/unbound-force/gaze/cmd/gaze@latest` (external tool, installed via `go install`); `opencode-ai` npm package (external tool, installed via `npm install -g`) (004-gaze-ci-opencode)
 - N/A — no persistent storage; `coverage.out` is an ephemeral workspace file (004-gaze-ci-opencode)
-- Go 1.25 + Ollama REST API (HTTP client, `net/http`), existing `pkg/exporter/`, `pkg/config/`, `internal/cli/`, cobra v1.10.2 (005-sensitivity-filter)
+- Go 1.25 + Ollama REST API (HTTP client, `net/http`), `pkg/config/`, `internal/cli/`, cobra v1.10.2 (Drive `pkg/gdrive/` and `pkg/exporter/` removed in #19)
 - YAML frontmatter enrichment in markdown files; `OllamaConfig` struct added to `settings.json` via `pkg/config/types.go` (005-sensitivity-filter)
 
 ## Project Structure
@@ -17,31 +17,22 @@ get-out/
 ├── cmd/get-out/main.go       # CLI entry point
 ├── internal/cli/             # Command implementations
 │   ├── root.go               # Base command and global flags
-│   ├── auth.go               # Google OAuth commands (auth login, auth status)
 │   ├── selfservice.go        # Self-service commands (init, doctor, setup-browser)
 │   ├── helpers.go            # Shared formatting helpers
-│   ├── list.go               # List conversations command
-│   ├── export.go             # Export command
-│   ├── discover.go           # Discover Slack conversations command
-│   └── status.go             # Show export status command
+│   └── status.go             # Show export status (Phase 0: checkpoint unavailable)
 ├── pkg/
 │   ├── chrome/               # Chrome DevTools Protocol client
 │   ├── slackapi/             # Slack API client (browser + bot modes)
-│   ├── gdrive/               # Google Drive/Docs API client
-│   ├── exporter/             # Export orchestration and indexing
-│   │   ├── mdwriter.go       # Markdown writer for local export
-│   │   ├── mdfile.go         # Filesystem operations for markdown export
-│   │   └── sensitivity.go   # Sensitivity filter integration for export pipeline
 │   ├── ollama/               # Ollama REST API client and Granite Guardian classifier
-│   ├── parser/               # Slack mrkdwn conversion
+│   ├── parser/               # Slack mrkdwn conversion (Docs-neutral)
 │   ├── config/               # Configuration loading
 │   ├── secrets/              # SecretStore interface + KeychainStore/FileStore backends
-│   └── models/               # Shared domain types (ConversationType, ExportMode)
+│   └── models/               # Shared domain types (ConversationType)
 ├── config/                   # Configuration files (gitignored except examples)
-│   ├── settings.json         # Application settings (Slack workspace URL, credentials paths, folder ID, etc.)
+│   ├── settings.json         # Application settings (Slack workspace URL, etc.)
 │   ├── conversations.json    # Conversations to export
 │   ├── people.json           # User ID to name mappings
-│   └── credentials.json      # Google OAuth credentials
+
 ├── specs/                    # Feature specifications
 └── ~/.get-out/chrome-data/   # Dedicated Chrome profile (created by setup-browser)
 ```
@@ -58,12 +49,6 @@ go build -o get-out ./cmd/get-out
 # Initialize config directory (~/.get-out/)
 ./get-out init
 
-# Authenticate with Google
-./get-out auth login
-
-# Check authentication status
-./get-out auth status
-
 # Run health checks
 ./get-out doctor
 
@@ -71,29 +56,8 @@ go build -o get-out ./cmd/get-out
 # Auto-launches Chrome with dedicated profile at ~/.get-out/chrome-data/
 ./get-out setup-browser
 
-# List configured conversations
-./get-out list --config ./config
-
-# Discover and save conversations from Slack API
-./get-out discover --config ./config
-
-# Show export status from checkpoint index
+# Show export status (checkpoint unavailable Phase 0)
 ./get-out status --config ./config
-
-# Export (dry run)
-./get-out export --dry-run --config ./config
-
-# Export to specific folder ID
-./get-out export --folder-id <google-drive-folder-id> --config ./config
-
-# Export with local markdown copies for Dewey indexing
-./get-out export --local-export-dir ~/.get-out/export --config ./config
-
-# Export with sensitivity filtering disabled
-./get-out export --no-sensitivity-filter --local-export-dir ~/.get-out/export --config ./config
-
-# Export using a custom Ollama endpoint
-./get-out export --ollama-endpoint http://192.168.1.100:11434 --config ./config
 ```
 
 ### Test
@@ -115,7 +79,8 @@ When making changes, always review and update:
 3. **Constitution** - Architectural decisions
 
 ## Recent Changes
-- 005-sensitivity-filter: Added Go 1.25 + Ollama REST API (HTTP client, `net/http`), existing `pkg/exporter/`, `pkg/config/`, `internal/cli/`, cobra v1.10.2
+- 019-remove-drive: Removed pkg/gdrive, pkg/exporter, Drive CLI commands, Google deps; status is Phase 0 stub; orphaned Drive credentials warning only (DR-FR-004/009)
+- 005-sensitivity-filter: Added Go 1.25 + Ollama REST API (HTTP client, `net/http`), pkg/config, internal/cli, cobra v1.10.2
 - 004-gaze-ci-opencode: Added Go 1.25 (existing; no change) + `github.com/unbound-force/gaze/cmd/gaze@latest` (external tool, installed via `go install`); `opencode-ai` npm package (external tool, installed via `npm install -g`)
 - 003-distribution: Added init, doctor, auth login/status, setup-browser commands; charmbracelet/huh + lipgloss; config dir moved to ~/.get-out/; macOS signing + Homebrew tap release pipeline
 

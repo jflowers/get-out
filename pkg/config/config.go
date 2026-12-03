@@ -166,9 +166,7 @@ func validatePersonConfig(p *PersonConfig) error {
 	if p.Email != "" && !emailPattern.MatchString(p.Email) {
 		return fmt.Errorf("invalid email format: %s", p.Email)
 	}
-	if p.GoogleEmail != "" && !emailPattern.MatchString(p.GoogleEmail) {
-		return fmt.Errorf("invalid googleEmail format: %s", p.GoogleEmail)
-	}
+
 	return nil
 }
 
@@ -231,9 +229,7 @@ func (p *PeopleConfig) BuildEmailMap() map[string]*PersonConfig {
 		if p.People[i].Email != "" {
 			m[p.People[i].Email] = &p.People[i]
 		}
-		if p.People[i].GoogleEmail != "" {
-			m[p.People[i].GoogleEmail] = &p.People[i]
-		}
+
 	}
 	return m
 }

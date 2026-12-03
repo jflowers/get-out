@@ -1,6 +1,6 @@
-.TH GET\-OUT 1 "2026-03-11" "get-out" "User Commands"
+.TH GET\-OUT 1 "2026-12-03" "get-out" "User Commands"
 .SH NAME
-get\-out \- export Slack messages to Google Docs
+get\-out \- extract Slack messages via Chrome DevTools and the Slack API
 .SH SYNOPSIS
 .B get-out
 [\fIOPTIONS\fR]
@@ -8,48 +8,29 @@ get\-out \- export Slack messages to Google Docs
 [\fIcommand options\fR]
 .SH DESCRIPTION
 .B get-out
-exports Slack DMs, group messages, and channels to organized Google Docs in
-Google Drive. It supports browser-based extraction via Chrome DevTools Protocol
-and API-based extraction via a Slack bot token.
+extracts Slack DMs, group messages, and channels via Chrome DevTools Protocol
+and the Slack API. In Drive removal Phase 0 (#19, epic #18) the export-to-Google-Drive
+pipeline is paused; replacement local archive (JSONL/SQLite/MCP) lands in #20-#27.
 .SH COMMANDS
 .TP
 .B init
 Initialize the configuration directory (\fI~/.get-out/\fR), migrate files from
 the old \fI~/.config/get-out/\fR location, create starter config templates,
-and prompt for a Google Drive folder ID.
-.TP
-.B auth login
-Authenticate with Google Drive and Docs APIs via OAuth 2.0. Opens a browser
-for the consent flow and saves the refresh token to \fItoken.json\fR.
-.TP
-.B auth status
-Display the current authentication status without opening a browser. Shows
-credentials path, token validity, expiry time, and connected Google account.
-Exits 1 when not authenticated.
+and print migration notes for orphaned Drive credentials.
 .TP
 .B doctor
-Run 10 health checks and print a styled pass/warn/fail summary. Exits 0 when
-all checks pass or only warnings exist; exits 1 on any failure.
+Run health checks and print a styled pass/warn/fail summary. Exits 0 when
+all checks pass or only warnings exist; exits 1 on any failure. Warns about
+orphaned Drive credentials (credentials.json/token.json and keychain entries) per DR-FR-004.
 .TP
 .B setup-browser
 Run a guided 5-step wizard to verify Chrome is reachable, a Slack tab is open,
 and credentials can be extracted. Exits 0 when all steps pass; exits 1 on failure.
 .TP
-.B discover
-Fetch Slack conversation metadata and member lists from the active browser
-session and write/merge results into \fIpeople.json\fR.
-.TP
-.B list
-List all conversations configured in \fIconversations.json\fR with their ID,
-type, mode, and export flag.
-.TP
-.B export [\fIconversation_id\fR...]
-Export Slack messages to Google Docs. Exports all conversations where
-\fIexport=true\fR unless specific IDs are provided.
-.TP
 .B status
-Show export progress from \fIexport-index.json\fR: per-conversation status,
-message counts, doc counts, and last-updated timestamp.
+Show export status in Phase 0: prints
+\fIcheckpoint: unavailable (Drive removal Phase 0, resume via JSONL in #20-#27)\fR
+deterministically with zero filesystem writes and exit 0 (DR-FR-009).
 .SH OPTIONS
 .TP
 .B \-\-config \fIpath\fR
@@ -66,7 +47,7 @@ Verbose output — includes file paths in doctor output and tab URLs in
 setup-browser output.
 .TP
 .B \-\-no\-keyring
-Disable OS keychain integration. Secrets (credentials, token) are stored in
+Disable OS keychain integration. Secrets are stored in
 plaintext files with mode 0600 in the config directory instead of the system
 keychain. Useful in CI/CD environments or when keychain access is unavailable.
 .TP
@@ -74,34 +55,26 @@ keychain. Useful in CI/CD environments or when keychain access is unavailable.
 Print version information.
 .SH FILES
 .TP
-.I ~/.get-out/credentials.json
-Google OAuth 2.0 client credentials (downloaded from Google Cloud Console).
-Mode 0600 recommended.
-.TP
-.I ~/.get-out/token.json
-Saved OAuth refresh token. Created by \fBauth login\fR. Mode 0600 recommended.
-.TP
 .I ~/.get-out/settings.json
-Application settings. Fields: \fIfolder_id\fR (Drive folder ID),
-\fIslackBotToken\fR, \fIgoogleCredentialsFile\fR, \fIlogLevel\fR.
+Application settings. Fields: \fIslackWorkspaceUrl\fR,
+\fIslackBotToken\fR, \fIlogLevel\fR, \fIollama\fR (sensitivity filter, Phase 0 paused).
 .TP
 .I ~/.get-out/conversations.json
 List of Slack conversations to export with per-conversation settings.
 .TP
 .I ~/.get-out/people.json
-Mapping of Slack user IDs to display names and Google emails.
+Mapping of Slack user IDs to display names and emails.
 .TP
-.I ~/.get-out/export-index.json
-Checkpoint index tracking exported docs, folder IDs, and message timestamps.
+.I ~/.get-out/chrome-data/
+Dedicated Chrome profile created by setup-browser.
 .SH EXAMPLES
 Install via Homebrew and run initial setup:
 .PP
 .nf
     brew tap jflowers/tools && brew install get-out
     get-out init
-    get-out auth login
     get-out setup-browser
-    get-out export
+    get-out status
 .fi
 .PP
 Run health checks before a long export:
@@ -110,16 +83,10 @@ Run health checks before a long export:
     get-out doctor
 .fi
 .PP
-Export specific conversations by ID:
+Show Phase 0 status:
 .PP
 .nf
-    get-out export D123ABC456 C789DEF012
-.fi
-.PP
-Incremental sync — only new messages since last run:
-.PP
-.nf
-    get-out export --sync
+    get-out status --config ./config
 .fi
 .SH AUTHOR
 John Flowers <jflowers@users.noreply.github.com>

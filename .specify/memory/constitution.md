@@ -33,7 +33,7 @@ All data extraction MUST leverage an active browser session (via Zen/OpenCode en
 - Key selectors: `[role="message"]` or `[data-qa="message_container"]`
 - Scroll logic: set `scrollTop = 0` on `.c-scrollbar__hider` container to lazy load history
 
-### V. Concurrency & Resilience
+### V. Concurrency & Resilience (Phase 0 suspended — export removed, no resume path in this phase; checkpoint reinstated with JSONL in #20-#27 [#34])
 
 - Use Go's `errgroup` for parallel fetching of user profiles and message history
 - Implement checkpoint system: save last `ts` (timestamp) so export can resume if interrupted
@@ -45,32 +45,21 @@ All data extraction MUST leverage an active browser session (via Zen/OpenCode en
 - Tokens MUST be read from active browser session or environment variables at runtime
 - No credentials SHALL be persisted to disk in a form accessible beyond the owning user. Acceptable persistence methods: (a) explicitly encrypted storage, or (b) plain-text files written with mode 0600 (owner read/write only) on user-owned local storage. `token.json` and `credentials.json` use method (b); this is the approved pattern for this CLI tool.
 
-### VII. Output Format
+### VII. Output Format (RETIRED in #19 — Drive removal Phase 0; v2 local archive contract in #34)
 
-- All exported messages MUST be uploaded as Google Docs to Google Drive
-- Slack's `mrkdwn` format MUST be parsed and converted to Google Docs formatting:
-  - User mentions (`<@U12345>`) resolved to readable names using pre-fetched user map
-  - Channel references, links, and formatting preserved in Google Docs equivalents
-  - Code blocks formatted with monospace font
-  - Bold, italic, and strikethrough preserved
+- (Retired) All exported messages were uploaded as Google Docs to Google Drive. v2 uses local JSONL/SQLite/MCP (see #34).
 
-### VIII. Google Drive Integration
+### VIII. Google Drive Integration (RETIRED in #19 — Drive removal Phase 0; v2 local archive contract in #34)
 
-- Google Drive API MUST be used to create and upload documents
-- OAuth 2.0 authentication flow required for Drive access
-- Credentials SHOULD be stored securely using OS keychain/credential manager when possible
-- Exported docs MUST be organized in a user-configurable Drive folder
-- Document naming convention: `{type} - {name} - {date}` (e.g., "DM - John Smith - 2026-02-03")
-- Rate limiting for Google Drive API MUST be handled with exponential backoff
+- (Retired) Google Drive API was used to create and upload documents. Removed in #19.
 
 ## Technical Constraints
 
 ### Technology Stack
 - **Primary Language**: Go 1.21+
 - **Browser Automation**: Chromedp or Rod (CDP-based)
-- **Cloud Integration**: Google Drive API v3 for document creation
 - **Environment**: OpenCode.ai with Zen subscription
-- **Output Format**: Google Docs in Google Drive, organized by folder
+- **Output Format**: Local archive (JSONL/SQLite/MCP) post-#19 (Drive retired per #34)
 
 ### Project Structure
 ```
@@ -79,7 +68,7 @@ All data extraction MUST leverage an active browser session (via Zen/OpenCode en
 ├── pkg/
 │   ├── chrome/      # Chromedp/Rod initialization logic
 │   ├── slackapi/    # API request structures & mimicry
-│   ├── gdrive/      # Google Drive API client & OAuth
+
 │   ├── parser/      # Content conversion logic
 │   └── util/        # Rate limiting and helpers
 ├── go.mod
@@ -117,4 +106,4 @@ When making changes, review and update as needed:
 - Security-related changes require explicit review
 - **All feature changes require documentation review before commit**
 
-**Version**: 1.2.0 | **Ratified**: 2026-02-03 | **Last Amended**: 2026-02-03
+**Version**: 1.3.0 | **Ratified**: 2026-02-03 | **Last Amended**: 2026-12-03 (#19 Drive removal Phase 0)

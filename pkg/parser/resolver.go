@@ -1,4 +1,4 @@
-// Package parser handles conversion of Slack messages to Google Docs format.
+// Package parser handles conversion of Slack messages to local archive format.
 package parser
 
 import (

@@ -29,16 +29,9 @@ type OllamaConfig struct {
 // Settings is the root structure for settings.json.
 // It contains application-wide configuration options.
 type Settings struct {
-	// Google Drive configuration
-	GoogleCredentialsFile string `json:"googleCredentialsFile,omitempty"`
-	GoogleDriveFolderID   string `json:"googleDriveFolderId,omitempty"`
-
 	// FolderID is the Google Drive folder ID used by default for exports.
-	// Set via `get-out init` or directly in settings.json.
+	// Deprecated: Drive removed in #19, retained for migration warning only.
 	FolderID string `json:"folder_id,omitempty"`
-
-	// Local export configuration (for future use)
-	LocalExportOutputDir string `json:"localExportOutputDir,omitempty"`
 
 	// Slack configuration
 	SlackWorkspaceURL string `json:"slackWorkspaceUrl,omitempty"`
@@ -70,7 +63,6 @@ type ConversationConfig struct {
 	Name         string                  `json:"name"`
 	Type         models.ConversationType `json:"type"`
 	Export       bool                    `json:"export"`
-	LocalExport  bool                    `json:"localExport,omitempty"`
 	Share        bool                    `json:"share"`
 	ShareMembers []string                `json:"shareMembers,omitempty"`
 }
@@ -80,12 +72,11 @@ type PeopleConfig struct {
 	People []PersonConfig `json:"people"`
 }
 
-// PersonConfig defines a person's Slack-to-Google mapping.
+// PersonConfig defines a person's Slack mapping.
 type PersonConfig struct {
 	SlackID         string `json:"slackId"`
 	Email           string `json:"email,omitempty"`
 	DisplayName     string `json:"displayName,omitempty"`
-	GoogleEmail     string `json:"googleEmail,omitempty"`
 	NoNotifications bool   `json:"noNotifications,omitempty"`
 	NoShare         bool   `json:"noShare,omitempty"`
 }

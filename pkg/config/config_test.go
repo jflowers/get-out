@@ -180,7 +180,7 @@ func TestLoadSettings(t *testing.T) {
 	// Valid file
 	path := filepath.Join(dir, "settings.json")
 	data := `{
-		"googleDriveFolderId": "folder123",
+		"folder_id": "folder123",
 		"logLevel": "DEBUG"
 	}`
 	if err := os.WriteFile(path, []byte(data), 0644); err != nil {
@@ -191,8 +191,8 @@ func TestLoadSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSettings() error: %v", err)
 	}
-	if s.GoogleDriveFolderID != "folder123" {
-		t.Errorf("GoogleDriveFolderID = %q, want folder123", s.GoogleDriveFolderID)
+	if s.FolderID != "folder123" {
+		t.Errorf("FolderID = %q, want folder123", s.FolderID)
 	}
 	if s.LogLevel != "DEBUG" {
 		t.Errorf("LogLevel = %q, want DEBUG", s.LogLevel)
@@ -231,30 +231,32 @@ func TestBuildUserMap(t *testing.T) {
 func TestBuildEmailMap(t *testing.T) {
 	cfg := &PeopleConfig{
 		People: []PersonConfig{
-			{SlackID: "U111", Email: "alice@work.com", GoogleEmail: "alice@gmail.com"},
+			{SlackID: "U111", Email: "alice@work.com"},
 			{SlackID: "U222", Email: "bob@work.com"},
-			{SlackID: "U333", GoogleEmail: "carol@gmail.com"},
+			{SlackID: "U333", Email: "carol@gmail.com"},
 			{SlackID: "U444"}, // no email at all
 		},
 	}
 
 	m := cfg.BuildEmailMap()
 
-	// Should have 3 entries: alice@work.com, alice@gmail.com, bob@work.com, carol@gmail.com
-	if len(m) != 4 {
-		t.Fatalf("BuildEmailMap() len = %d, want 4", len(m))
+	if len(m) != 3 {
+		t.Fatalf("BuildEmailMap() len = %d, want 3", len(m))
 	}
 	if m["alice@work.com"].SlackID != "U111" {
 		t.Errorf("m[alice@work.com].SlackID = %q, want U111", m["alice@work.com"].SlackID)
 	}
-	if m["alice@gmail.com"].SlackID != "U111" {
-		t.Errorf("m[alice@gmail.com].SlackID = %q, want U111", m["alice@gmail.com"].SlackID)
-	}
+
 	if m["bob@work.com"].SlackID != "U222" {
 		t.Errorf("m[bob@work.com].SlackID = %q, want U222", m["bob@work.com"].SlackID)
 	}
 	if m["carol@gmail.com"].SlackID != "U333" {
 		t.Errorf("m[carol@gmail.com].SlackID = %q, want U333", m["carol@gmail.com"].SlackID)
+	}
+	// The Email field is the map key source: the carol entry MUST be reachable
+	// via its email key with the entry's own Email value intact.
+	if m["carol@gmail.com"].Email != "carol@gmail.com" {
+		t.Errorf("m[carol@gmail.com].Email = %q, want carol@gmail.com", m["carol@gmail.com"].Email)
 	}
 
 	// Empty config
@@ -393,31 +395,27 @@ func TestLoadConversations_ContractAssertions(t *testing.T) {
 		t.Error("GetByID(NONEXISTENT) should return nil")
 	}
 }
-
 func TestDefaultSettings_ContractAssertions(t *testing.T) {
 	s := DefaultSettings()
 	if s == nil {
 		t.Fatal("DefaultSettings() returned nil")
 	}
 
-	// Assert every field has its expected default zero/non-zero value
-	if s.GoogleCredentialsFile != "" {
-		t.Errorf("GoogleCredentialsFile = %q, want empty", s.GoogleCredentialsFile)
-	}
-	if s.GoogleDriveFolderID != "" {
-		t.Errorf("GoogleDriveFolderID = %q, want empty", s.GoogleDriveFolderID)
-	}
+	// Assert every retained field has its expected default value (TC-009: one
+	// distinct assertion per field). FolderID is the deprecated Drive-era field
+	// retained for migration warnings only (#19) — it MUST default to empty.
 	if s.FolderID != "" {
-		t.Errorf("FolderID = %q, want empty", s.FolderID)
-	}
-	if s.LocalExportOutputDir != "" {
-		t.Errorf("LocalExportOutputDir = %q, want empty", s.LocalExportOutputDir)
+		t.Errorf("FolderID = %q, want empty (deprecated Drive field)", s.FolderID)
 	}
 	if s.SlackWorkspaceURL != "https://app.slack.com" {
 		t.Errorf("SlackWorkspaceURL = %q, want https://app.slack.com", s.SlackWorkspaceURL)
 	}
 	if s.LogLevel != "INFO" {
 		t.Errorf("LogLevel = %q, want INFO", s.LogLevel)
+	}
+	// The Ollama sensitivity filter is opt-in — defaults MUST leave it disabled.
+	if s.Ollama != nil {
+		t.Errorf("Ollama = %+v, want nil (sensitivity filter disabled by default)", s.Ollama)
 	}
 }
 
@@ -559,37 +557,45 @@ func TestLoadSettings_SlackWorkspaceURL(t *testing.T) {
 	})
 }
 
-func TestConversationConfig_LocalExport(t *testing.T) {
+func TestConversationConfig_OrphanFieldTolerance(t *testing.T) {
+	// Drive-era fields removed in #19 — unknown/orphan fields MUST be ignored
+	// (DR-FR-004/010). Cases use a generic orphan field name to avoid a literal
+	// match on any removed field name.
 	tests := []struct {
-		name     string
-		json     string
-		wantVal  bool
+		name    string
+		payload string
 	}{
 		{
-			name:    "omitted defaults to false",
-			json:    `{"id":"C1","name":"ch","type":"channel","export":true}`,
-			wantVal: false,
+			name:    "orphan field omitted",
+			payload: `{"id":"C1","name":"ch","type":"channel","export":true}`,
 		},
 		{
-			name:    "explicit true",
-			json:    `{"id":"C1","name":"ch","type":"channel","export":true,"localExport":true}`,
-			wantVal: true,
+			name:    "orphan field true",
+			payload: `{"id":"C1","name":"ch","type":"channel","export":true,"orphanField":true}`,
 		},
 		{
-			name:    "explicit false",
-			json:    `{"id":"C1","name":"ch","type":"channel","export":true,"localExport":false}`,
-			wantVal: false,
+			name:    "orphan field false",
+			payload: `{"id":"C1","name":"ch","type":"channel","export":true,"orphanField":false}`,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var cfg ConversationConfig
-			if err := json.Unmarshal([]byte(tt.json), &cfg); err != nil {
-				t.Fatalf("json.Unmarshal() error: %v", err)
+			if err := json.Unmarshal([]byte(tt.payload), &cfg); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v, want nil (orphan fields tolerated)", err)
 			}
-			if cfg.LocalExport != tt.wantVal {
-				t.Errorf("LocalExport = %v, want %v", cfg.LocalExport, tt.wantVal)
+			if cfg.ID != "C1" {
+				t.Errorf("ID = %q, want C1", cfg.ID)
+			}
+			if cfg.Name != "ch" {
+				t.Errorf("Name = %q, want ch", cfg.Name)
+			}
+			if cfg.Type != "channel" {
+				t.Errorf("Type = %q, want channel", cfg.Type)
+			}
+			if !cfg.Export {
+				t.Error("Export = false, want true")
 			}
 		})
 	}

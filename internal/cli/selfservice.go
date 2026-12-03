@@ -3,7 +3,6 @@ package cli
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -11,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"time"
 
@@ -19,16 +17,13 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/config"
-	"github.com/jflowers/get-out/pkg/exporter"
-	"github.com/jflowers/get-out/pkg/gdrive"
 	"github.com/jflowers/get-out/pkg/ollama"
 	"github.com/jflowers/get-out/pkg/secrets"
 	"github.com/jflowers/get-out/pkg/slackapi"
 	"github.com/spf13/cobra"
 )
 
-// driveIDPattern is compiled once at package init to avoid per-call allocations.
-var driveIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+// driveIDPattern removed in #19 — Drive folder ID validation no longer needed.
 
 // ---------------------------------------------------------------------------
 // T009: Shared lipgloss style constants
@@ -66,8 +61,11 @@ This command will:
   1. Create ~/.get-out/ if it doesn't exist
   2. Migrate existing files from ~/.config/get-out/ (if present)
   3. Create starter templates for missing config files
-  4. Prompt for your Google Drive folder ID (interactive mode)
-  5. Print next steps
+  4. Print next steps
+
+Orphaned Drive credentials (~/.get-out/credentials.json, token.json) and
+keychain entries from v1 SHOULD be deleted manually. This command does not
+auto-delete user files.
 
 Run this command once after installing get-out.`,
 	RunE: runInit,
@@ -79,6 +77,7 @@ func init() {
 }
 
 // managedFiles are the config files that migration copies between directories.
+// credentials.json/token.json are orphaned Drive files kept only for migration warning (DR-FR-004).
 var managedFiles = []string{
 	"settings.json",
 	"conversations.json",
@@ -156,32 +155,8 @@ func runInit(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Re-resolve settings path for subsequent steps.
-	settingsPath := filepath.Join(newDir, "settings.json")
-
-	// Step 5: Prompt for folder ID.
-	settings, err := config.LoadSettings(settingsPath)
-	if err != nil {
-		return fmt.Errorf("failed to load settings: %w", err)
-	}
-
-	if !initNonInteractive && settings.FolderID == "" && isTerminal() {
-		folderID, err := promptFolderID()
-		if err != nil && err != huh.ErrUserAborted {
-			return fmt.Errorf("prompt failed: %w", err)
-		}
-		if folderID != "" {
-			settings.FolderID = folderID
-			data, err := json.MarshalIndent(settings, "", "  ")
-			if err != nil {
-				return fmt.Errorf("failed to marshal settings: %w", err)
-			}
-			if err := os.WriteFile(settingsPath, append(data, '\n'), 0600); err != nil {
-				return fmt.Errorf("failed to save settings.json: %w", err)
-			}
-			fmt.Printf("Saved folder ID to settings.json.\n")
-		}
-	}
+	// Step 5 removed: Drive folder ID prompt deleted in #19 (Drive removal Phase 0)
+	// Orphaned Drive files are user-managed; no path handling added here.
 
 	// Step 6: Migrate secrets to SecretStore (idempotent; safe to call every init).
 	interactive := !initNonInteractive
@@ -207,11 +182,14 @@ func runInit(cmd *cobra.Command, args []string) error {
 	// Step 7: Print next steps.
 	fmt.Println()
 	nextSteps := `Next Steps:
-  1. Copy credentials.json to ~/.get-out/
-     (Download from: https://console.cloud.google.com/apis/credentials)
-  2. Run: get-out auth login
-  3. Run: get-out setup-browser
-  4. Run: get-out export`
+  1. Run: get-out setup-browser (verify Chrome + Slack)
+  2. Run: get-out status (checkpoint: unavailable in Phase 0)
+
+Breaking change in #19 (epic #18 Phase 0): Drive export removed.
+Replacement collect/status/MCP lands in #20-#27. Orphaned v1
+credentials at ~/.get-out/credentials.json, token.json and keychain
+entries SHOULD be deleted manually: rm ~/.get-out/credentials.json
+~/.get-out/token.json and remove keychain entries.`
 	fmt.Println(boxStyle.Render(nextSteps))
 
 	return nil
@@ -254,36 +232,9 @@ func migrateFiles(oldDir, newDir string) error {
 	return nil
 }
 
-// validateDriveID validates a Google Drive folder ID.
-func validateDriveID(id string) error {
-	if len(id) < 28 {
-		return fmt.Errorf("ID too short (must be at least 28 characters)")
-	}
-	if !driveIDPattern.MatchString(id) {
-		return fmt.Errorf("ID contains invalid characters (only alphanumeric, _, - allowed)")
-	}
-	return nil
-}
 
 // isTerminal is defined in helpers.go
 
-// promptFolderID shows an interactive huh prompt for the Google Drive folder ID.
-func promptFolderID() (string, error) {
-	var id string
-	form := huh.NewForm(
-		huh.NewGroup(
-			huh.NewInput().
-				Title("Google Drive Folder ID").
-				Description("Paste the folder ID from your Drive URL:\nhttps://drive.google.com/drive/folders/<FOLDER_ID>").
-				Value(&id).
-				Validate(validateDriveID),
-		),
-	)
-	if err := form.Run(); err != nil {
-		return "", err
-	}
-	return id, nil
-}
 
 // ---------------------------------------------------------------------------
 // T020–T025: doctor command
@@ -297,15 +248,14 @@ var doctorCmd = &cobra.Command{
 
 Checks:
   1.  Config directory exists and has correct permissions
-  2.  credentials.json is present in the secret store
-  3.  token.json is present in the secret store
-  4.  OAuth token is valid or can be refreshed
-  5.  Google Drive API is reachable
-  6.  conversations.json is valid
-  7.  people.json is present
-  8.  Chrome is reachable on the configured port
-  9.  A Slack tab is open in Chrome
-  10. export-index.json is healthy (or absent for first run)
+  2.  conversations.json is valid
+  3.  people.json is present
+  4.  Chrome is reachable on the configured port
+  5.  A Slack tab is open in Chrome
+  6.  Ollama sensitivity filter reachable (only when configured)
+  7.  Orphaned Drive credentials warning (credentials.json/token.json if present)
+
+Orphaned Drive files are warnings only — user SHOULD delete them manually.
 
 Exits 0 when all checks pass or only warnings exist.
 Exits 1 when any check fails.`,
@@ -332,46 +282,19 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	// Check 1: Config directory (also reports active secret backend)
 	checkConfigDir(configDir, secretBackend, &passCount, &warnCount, &failCount)
 
-	// Check 2: credentials (via SecretStore)
-	checkSecret("credentials", secrets.KeyClientCredentials, secretStore, "Download credentials.json from: https://console.cloud.google.com/apis/credentials\n    Then run: get-out init  (to migrate to keychain)", &passCount, &failCount)
+	// Orphaned Drive credentials: warn if present, do not fail (DR-FR-004 permit)
+	checkOrphanedDriveCredentials(configDir, secretStore, &warnCount)
 
-	// Check 3: token (via SecretStore)
-	tokenPresent := checkSecret("token", secrets.KeyOAuthToken, secretStore, "Run: get-out auth login", &passCount, &failCount)
-
-	// Check 4: OAuth token validity
-	gdriveAPIOK := false
-	if tokenPresent {
-		gdriveAPIOK = checkTokenValidity(configDir, secretStore, &passCount, &warnCount, &failCount)
-	} else {
-		fmt.Println(dimStyle.Render("  — OAuth token check skipped (token absent)"))
-	}
-
-	// Check 5: Drive API
-	if gdriveAPIOK {
-		var driveSpinner *StatusSpinner
-		if isTerminal() {
-			driveSpinner = NewStatusSpinner()
-			driveSpinner.Update("Checking Drive API access...")
-			driveSpinner.Start()
-		}
-		checkDriveAPI(configDir, secretStore, &passCount, &warnCount, &failCount)
-		if driveSpinner != nil {
-			driveSpinner.Stop()
-		}
-	} else {
-		fmt.Println(dimStyle.Render("  — Drive API check skipped"))
-	}
-
-	// Check 6: conversations.json
+	// Check 2: conversations.json
 	checkConversations(configDir, &passCount, &warnCount, &failCount)
 
-	// Check 7: people.json
+	// Check 3: people.json
 	checkPeople(configDir, &passCount, &warnCount, &failCount)
 
-	// Check 8: Chrome port
+	// Check 4: Chrome port
 	chromeOK := checkChrome(chromePort, &passCount, &warnCount, &failCount)
 
-	// Check 9: Slack tab
+	// Check 5: Slack tab
 	if chromeOK {
 		var slackSpinner *StatusSpinner
 		if isTerminal() {
@@ -388,13 +311,7 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 		warnCount++
 	}
 
-	// Check 10: export-index.json
-	checkExportIndex(configDir, &passCount, &warnCount, &failCount)
-
-	// Check 11: Background sync service
-	checkServiceInstalled(&passCount, &warnCount)
-
-	// Check 12: Ollama sensitivity filter (only when configured)
+	// Check 6: Ollama sensitivity filter (only when configured)
 	if doctorSettings.Ollama != nil && doctorSettings.Ollama.Enabled {
 		endpoint := doctorSettings.Ollama.Endpoint
 		if endpoint == "" {
@@ -467,79 +384,35 @@ func checkConfigDir(dir string, backend secrets.Backend, pass_, warn_, fail_ *in
 	}
 }
 
-// checkSecret checks whether a secret key is present in the SecretStore (checks 2 and 3).
-// Returns true if the secret is present.
-func checkSecret(name, key string, store secrets.SecretStore, fixMsg string, pass_, fail_ *int) bool {
-	if _, err := store.Get(key); err != nil {
-		fail(name + " not found in secret store")
-		hint(fixMsg)
-		*fail_++
-		return false
-	}
-	pass(name + " present")
-	*pass_++
-	return true
-}
 
-// checkTokenValidity checks check 4. Returns whether a Drive API call can proceed.
-func checkTokenValidity(dir string, store secrets.SecretStore, pass_, warn_, fail_ *int) bool {
-	token, err := gdrive.LoadTokenFromStore(store)
-	if err != nil {
-		fail("OAuth token: unreadable — " + err.Error())
-		hint("Run: get-out auth login")
-		*fail_++
-		return false
-	}
-	if token.Valid() {
-		pass("OAuth token is valid")
-		if verbose {
-			fmt.Println(dimStyle.Render(fmt.Sprintf("    Expires: %s", token.Expiry.Format(time.RFC3339))))
+
+
+// checkOrphanedDriveCredentials warns about orphaned v1 Drive credentials:
+// credentials.json/token.json files left in the config directory and OAuth
+// entries left in the secret store. Orphans are warnings only (DR-FR-004
+// permit) — the user SHOULD delete them manually; nothing is auto-deleted.
+// Extracted from runDoctor so the P0 orphan-warning contract (warn output and
+// warnCount increments) is testable without running the full doctor flow.
+func checkOrphanedDriveCredentials(dir string, store secrets.SecretStore, warn_ *int) {
+	for _, orphan := range []string{"credentials.json", "token.json"} {
+		if _, err := os.Stat(filepath.Join(dir, orphan)); err == nil {
+			warn(fmt.Sprintf("Orphaned Drive file present: %s (SHOULD be deleted manually)", orphan))
+			hint(fmt.Sprintf("Run: rm %s", filepath.Join(dir, orphan)))
+			*warn_++
 		}
-		*pass_++
-		return true
 	}
-	if token.RefreshToken != "" {
-		warn("OAuth token is expired but can be auto-refreshed")
-		hint("Token will refresh automatically on next use")
+	if _, err := store.Get(secrets.KeyOAuthToken); err == nil {
+		warn("Orphaned OAuth token in secret store (SHOULD be deleted manually)")
+		hint(fmt.Sprintf("Delete OS keychain entry: security delete-generic-password -s %s (key %s)",
+			secrets.ServiceName, secrets.KeyOAuthToken))
 		*warn_++
-		return true
 	}
-	fail("OAuth token is expired and has no refresh token")
-	hint("Run: get-out auth login")
-	*fail_++
-	return false
-}
-
-// checkDriveAPI checks check 5.
-// ClientFromStore is used (not AuthenticateWithStore) so that doctor never
-// initiates an interactive browser OAuth flow — it is a read-only diagnostic.
-func checkDriveAPI(dir string, store secrets.SecretStore, pass_, warn_, fail_ *int) {
-	cfg := gdrive.DefaultConfig(dir)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	client, err := gdrive.ClientFromStore(ctx, cfg, store)
-	if err != nil {
-		fail("Drive API: authentication error — " + err.Error())
-		hint("Run: get-out auth login")
-		*fail_++
-		return
+	if _, err := store.Get(secrets.KeyClientCredentials); err == nil {
+		warn("Orphaned OAuth credentials in secret store (SHOULD be deleted manually)")
+		hint(fmt.Sprintf("Delete OS keychain entry: security delete-generic-password -s %s (key %s)",
+			secrets.ServiceName, secrets.KeyClientCredentials))
+		*warn_++
 	}
-	driveClient, err := gdrive.NewClient(ctx, client)
-	if err != nil {
-		fail("Drive API: could not create client — " + err.Error())
-		*fail_++
-		return
-	}
-	about, err := driveClient.Drive.About.Get().Fields("user").Context(ctx).Do()
-	if err != nil {
-		fail("Drive API: request failed — " + err.Error())
-		hint("Check network connectivity and OAuth scopes")
-		*fail_++
-		return
-	}
-	pass(fmt.Sprintf("Drive API: connected as %s", about.User.EmailAddress))
-	*pass_++
 }
 
 // checkConversations checks check 6.
@@ -651,27 +524,7 @@ func evalSlackTargets(targets []chrome.TargetInfo, pass_, warn_ *int, slackURL s
 	*pass_++
 }
 
-// checkExportIndex checks check 10.
-func checkExportIndex(dir string, pass_, warn_, fail_ *int) {
-	path := filepath.Join(dir, "export-index.json")
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		warn("export-index.json not found (first run — will be created on export)")
-		*warn_++
-		return
-	}
-	_, err := exporter.LoadExportIndex(path)
-	if err != nil {
-		fail("export-index.json is corrupt: " + err.Error())
-		hint("Delete the file and re-run export to rebuild: rm " + path)
-		*fail_++
-		return
-	}
-	pass("export-index.json is healthy")
-	if verbose {
-		fmt.Println(dimStyle.Render("    " + path))
-	}
-	*pass_++
-}
+// checkExportIndex removed in #19 — Drive checkpoint index deleted (DR-FR-009)
 
 // checkOllama checks Ollama reachability and model availability for the
 // sensitivity filter. It creates a short-lived client with a 5-second timeout
@@ -997,7 +850,7 @@ func runSetupBrowser(cmd *cobra.Command, args []string) error {
 	fmt.Println()
 	fmt.Println("─────────────────────────────────────────")
 	if !stepFailed {
-		fmt.Println(passStyle.Render("  Setup complete. Run: get-out export"))
+		fmt.Println(passStyle.Render("  Setup complete. Next: get-out status"))
 	} else {
 		fmt.Println(failStyle.Render("  Setup incomplete. Fix the failures above and re-run."))
 	}

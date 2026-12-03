@@ -2,6 +2,8 @@ package cli
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,42 +12,11 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/secrets"
 )
 
-// ---------------------------------------------------------------------------
-// T017: validateDriveID tests
-// ---------------------------------------------------------------------------
-
-func TestValidateDriveID(t *testing.T) {
-	tests := []struct {
-		name    string
-		id      string
-		wantErr bool
-	}{
-		{name: "valid 28-char ID", id: "1a2b3c4d5e6f7g8h9i0j1k2l3m4n", wantErr: false},
-		{name: "valid 33-char ID with underscores/dashes", id: "1BcD_eF-gHiJkLmNoPqRsTuVwXyZ012", wantErr: false},
-		{name: "too short (27 chars)", id: "1a2b3c4d5e6f7g8h9i0j1k2l3m", wantErr: true},
-		{name: "contains invalid char (space)", id: "1a2b3c4d5e6f7g8h9i0j1k2l3m4 ", wantErr: true},
-		{name: "contains invalid char (!)", id: "1a2b3c4d5e6f7g8h9i0j1k2l3m4!", wantErr: true},
-		{name: "empty string", id: "", wantErr: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := validateDriveID(tt.id)
-			if tt.wantErr && err == nil {
-				t.Errorf("validateDriveID(%q) = nil, want error", tt.id)
-			}
-			if !tt.wantErr && err != nil {
-				t.Errorf("validateDriveID(%q) = %v, want nil", tt.id, err)
-			}
-		})
-	}
-}
 
 // ---------------------------------------------------------------------------
 // T017/T018: migrateFiles tests
@@ -247,173 +218,8 @@ func TestCheckConfigDir(t *testing.T) {
 	})
 }
 
-// ---------------------------------------------------------------------------
-// T036 (new): checkSecret tests
-// ---------------------------------------------------------------------------
 
-func TestCheckSecret(t *testing.T) {
-	t.Parallel()
 
-	t.Run("secret present: passCount++, returns true", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		store := &secrets.FileStore{ConfigDir: dir}
-		if err := store.Set(secrets.KeyOAuthToken, `{"access_token":"tok"}`); err != nil {
-			t.Fatalf("set: %v", err)
-		}
-		var p, f int
-		ok := checkSecret("token", secrets.KeyOAuthToken, store, "fix msg", &p, &f)
-		if !ok || p != 1 || f != 0 {
-			t.Errorf("got ok=%v pass=%d fail=%d, want ok=true pass=1 fail=0", ok, p, f)
-		}
-	})
-
-	t.Run("secret absent: failCount++, returns false", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		store := &secrets.FileStore{ConfigDir: dir}
-		var p, f int
-		ok := checkSecret("token", secrets.KeyOAuthToken, store, "fix msg", &p, &f)
-		if ok || p != 0 || f != 1 {
-			t.Errorf("got ok=%v pass=%d fail=%d, want ok=false pass=0 fail=1", ok, p, f)
-		}
-	})
-}
-
-// ---------------------------------------------------------------------------
-// T036: checkTokenValidity tests
-// ---------------------------------------------------------------------------
-
-// tokenStruct mirrors oauth2.Token JSON shape for test fixture writing.
-type tokenStruct struct {
-	AccessToken  string    `json:"access_token"`
-	RefreshToken string    `json:"refresh_token"`
-	Expiry       time.Time `json:"expiry"`
-}
-
-func TestCheckTokenValidity(t *testing.T) {
-	t.Parallel()
-
-	// writeTokenToStore writes a token as JSON into a FileStore for the given dir.
-	writeTokenToStore := func(t *testing.T, dir string, tok tokenStruct) secrets.SecretStore {
-		t.Helper()
-		data, err := json.Marshal(tok)
-		if err != nil {
-			t.Fatalf("marshal token: %v", err)
-		}
-		store := &secrets.FileStore{ConfigDir: dir}
-		if err := store.Set(secrets.KeyOAuthToken, string(data)); err != nil {
-			t.Fatalf("store.Set token: %v", err)
-		}
-		return store
-	}
-
-	t.Run("valid token: passCount++ returns true", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		store := writeTokenToStore(t, dir, tokenStruct{
-			AccessToken: "tok",
-			Expiry:      time.Now().Add(time.Hour),
-		})
-		var p, w, f int
-		ok := checkTokenValidity(dir, store, &p, &w, &f)
-		if !ok || p != 1 || w != 0 || f != 0 {
-			t.Errorf("got ok=%v pass=%d warn=%d fail=%d, want ok=true pass=1", ok, p, w, f)
-		}
-	})
-
-	t.Run("expired token with refresh: warnCount++ returns true", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		store := writeTokenToStore(t, dir, tokenStruct{
-			AccessToken:  "tok",
-			RefreshToken: "ref",
-			Expiry:       time.Now().Add(-time.Hour),
-		})
-		var p, w, f int
-		ok := checkTokenValidity(dir, store, &p, &w, &f)
-		if !ok || w != 1 || p != 0 || f != 0 {
-			t.Errorf("got ok=%v pass=%d warn=%d fail=%d, want ok=true warn=1", ok, p, w, f)
-		}
-	})
-
-	t.Run("expired token without refresh: failCount++ returns false", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		store := writeTokenToStore(t, dir, tokenStruct{
-			AccessToken: "tok",
-			Expiry:      time.Now().Add(-time.Hour),
-		})
-		var p, w, f int
-		ok := checkTokenValidity(dir, store, &p, &w, &f)
-		if ok || f != 1 || p != 0 {
-			t.Errorf("got ok=%v pass=%d warn=%d fail=%d, want ok=false fail=1", ok, p, w, f)
-		}
-	})
-
-	t.Run("corrupt token JSON: failCount++ returns false", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		// Write corrupt JSON directly to token.json so FileStore.Get succeeds but parse fails.
-		if err := os.WriteFile(filepath.Join(dir, "token.json"), []byte("bad-json"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		store := &secrets.FileStore{ConfigDir: dir}
-		var p, w, f int
-		ok := checkTokenValidity(dir, store, &p, &w, &f)
-		if ok || f != 1 {
-			t.Errorf("got ok=%v pass=%d warn=%d fail=%d, want ok=false fail=1", ok, p, w, f)
-		}
-	})
-
-	t.Run("missing token in store: failCount++ returns false", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		store := &secrets.FileStore{ConfigDir: dir} // empty store, no token.json
-		var p, w, f int
-		ok := checkTokenValidity(dir, store, &p, &w, &f)
-		if ok || f != 1 {
-			t.Errorf("got ok=%v pass=%d warn=%d fail=%d, want ok=false fail=1", ok, p, w, f)
-		}
-	})
-}
-
-// ---------------------------------------------------------------------------
-// T036: checkDriveAPI tests
-// ---------------------------------------------------------------------------
-
-func TestCheckDriveAPI_NoCredentials(t *testing.T) {
-	t.Parallel()
-	// An empty FileStore has no credentials → ClientFromStore should fail
-	dir := t.TempDir()
-	store := &secrets.FileStore{ConfigDir: dir}
-	var p, w, f int
-	checkDriveAPI(dir, store, &p, &w, &f)
-	if f != 1 || p != 0 {
-		t.Errorf("got pass=%d warn=%d fail=%d, want pass=0 fail=1", p, w, f)
-	}
-}
-
-func TestCheckDriveAPI_BadCredentials(t *testing.T) {
-	t.Parallel()
-	// Invalid credentials JSON → ConfigFromJSON should fail
-	dir := t.TempDir()
-	store := &secrets.FileStore{ConfigDir: dir}
-	if err := store.Set(secrets.KeyClientCredentials, `{"not":"valid oauth"}`); err != nil {
-		t.Fatalf("store.Set: %v", err)
-	}
-	// Also need a token for ClientFromStore to get past credentials parsing
-	tok := tokenStruct{AccessToken: "tok", Expiry: time.Now().Add(time.Hour)}
-	tokJSON, _ := json.Marshal(tok)
-	if err := store.Set(secrets.KeyOAuthToken, string(tokJSON)); err != nil {
-		t.Fatalf("store.Set token: %v", err)
-	}
-	var p, w, f int
-	checkDriveAPI(dir, store, &p, &w, &f)
-	if f != 1 || p != 0 {
-		t.Errorf("got pass=%d warn=%d fail=%d, want pass=0 fail=1", p, w, f)
-	}
-}
 
 // ---------------------------------------------------------------------------
 // T036: checkConversations tests
@@ -502,49 +308,6 @@ func TestCheckPeople(t *testing.T) {
 	})
 }
 
-// ---------------------------------------------------------------------------
-// T036: checkExportIndex tests
-// ---------------------------------------------------------------------------
-
-func TestCheckExportIndex(t *testing.T) {
-	t.Parallel()
-
-	t.Run("absent file: warnCount++", func(t *testing.T) {
-		t.Parallel()
-		var p, w, f int
-		checkExportIndex(t.TempDir(), &p, &w, &f)
-		if w != 1 || f != 0 || p != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want warn=1", p, w, f)
-		}
-	})
-
-	t.Run("corrupt JSON: failCount++", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "export-index.json"), []byte("bad{json"), 0644); err != nil {
-			t.Fatal(err)
-		}
-		var p, w, f int
-		checkExportIndex(dir, &p, &w, &f)
-		if f != 1 || p != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want fail=1", p, w, f)
-		}
-	})
-
-	t.Run("valid index: passCount++", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		content := `{"root_folder_id":"abc","conversations":{},"users":{},"updated_at":"2026-01-01T00:00:00Z"}`
-		if err := os.WriteFile(filepath.Join(dir, "export-index.json"), []byte(content), 0644); err != nil {
-			t.Fatal(err)
-		}
-		var p, w, f int
-		checkExportIndex(dir, &p, &w, &f)
-		if p != 1 || w != 0 || f != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want pass=1", p, w, f)
-		}
-	})
-}
 
 // ---------------------------------------------------------------------------
 // T037: chromeLaunchCmd tests
@@ -900,5 +663,228 @@ func TestLaunchChrome_NoBinary(t *testing.T) {
 	}
 	if err != nil && !strings.Contains(err.Error(), "Chrome not found") {
 		t.Errorf("error message = %q, want it to contain %q", err.Error(), "Chrome not found")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// #19 Drive removal Phase 0: orphaned-credential doctor warnings
+// ---------------------------------------------------------------------------
+
+// fakeSecretStore is an in-memory secrets.SecretStore used to test
+// store-backed doctor checks without touching the OS keychain. It lets the
+// secret-store orphan checks be exercised independently of the on-disk
+// credentials.json/token.json checks (which share the same file names).
+type fakeSecretStore struct {
+	values map[string]string
+}
+
+// newFakeSecretStore returns an empty in-memory secret store.
+func newFakeSecretStore() *fakeSecretStore {
+	return &fakeSecretStore{values: make(map[string]string)}
+}
+
+// Get returns the stored value for key, or secrets.ErrNotFound when absent.
+func (f *fakeSecretStore) Get(key string) (string, error) {
+	if v, ok := f.values[key]; ok {
+		return v, nil
+	}
+	return "", secrets.ErrNotFound
+}
+
+// Set stores value under key.
+func (f *fakeSecretStore) Set(key, value string) error {
+	f.values[key] = value
+	return nil
+}
+
+// Delete removes key from the store. No error when already absent.
+func (f *fakeSecretStore) Delete(key string) error {
+	delete(f.values, key)
+	return nil
+}
+
+// captureStdout runs fn with os.Stdout redirected to a pipe and returns
+// everything fn wrote. Tests using it MUST NOT call t.Parallel: the os.Stdout
+// swap is race-free only because sequential tests never run concurrently
+// with parallel tests (or with each other).
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error: %v", err)
+	}
+	orig := os.Stdout
+	os.Stdout = w
+	fn()
+	os.Stdout = orig
+	w.Close()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("io.ReadAll(captured output) error: %v", err)
+	}
+	r.Close()
+	return string(data)
+}
+
+// TestCheckOrphanedDriveCredentials covers the #19 Phase 0 orphan-warning
+// contract extracted from runDoctor: warn output on stdout plus warnCount
+// increments, warnings only (never failures), nothing auto-deleted.
+func TestCheckOrphanedDriveCredentials(t *testing.T) {
+	tests := []struct {
+		name          string
+		files         []string // orphan files to create in the config dir
+		storeKeys     []string // keys pre-populated in the fake secret store
+		wantWarnCount int
+		wantContains  []string
+	}{
+		{
+			name:          "no orphans",
+			wantWarnCount: 0,
+		},
+		{
+			name:          "credentials.json orphan file",
+			files:         []string{"credentials.json"},
+			wantWarnCount: 1,
+			wantContains:  []string{"Orphaned Drive file present: credentials.json", "Run: rm"},
+		},
+		{
+			name:          "token.json orphan file",
+			files:         []string{"token.json"},
+			wantWarnCount: 1,
+			wantContains:  []string{"Orphaned Drive file present: token.json", "Run: rm"},
+		},
+		{
+			name:          "both orphan files",
+			files:         []string{"credentials.json", "token.json"},
+			wantWarnCount: 2,
+			wantContains:  []string{"credentials.json", "token.json"},
+		},
+		{
+			name:          "oauth token in secret store",
+			storeKeys:     []string{secrets.KeyOAuthToken},
+			wantWarnCount: 1,
+			wantContains:  []string{"Orphaned OAuth token in secret store", "security delete-generic-password -s " + secrets.ServiceName},
+		},
+		{
+			name:          "oauth credentials in secret store",
+			storeKeys:     []string{secrets.KeyClientCredentials},
+			wantWarnCount: 1,
+			wantContains:  []string{"Orphaned OAuth credentials in secret store", "security delete-generic-password -s " + secrets.ServiceName},
+		},
+		{
+			name:          "all orphans",
+			files:         []string{"credentials.json", "token.json"},
+			storeKeys:     []string{secrets.KeyOAuthToken, secrets.KeyClientCredentials},
+			wantWarnCount: 4,
+			wantContains:  []string{"Orphaned Drive file present", "Orphaned OAuth token", "Orphaned OAuth credentials"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, name := range tt.files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			store := newFakeSecretStore()
+			for _, key := range tt.storeKeys {
+				store.values[key] = "stub"
+			}
+
+			var warnCount int
+			out := captureStdout(t, func() {
+				checkOrphanedDriveCredentials(dir, store, &warnCount)
+			})
+
+			if warnCount != tt.wantWarnCount {
+				t.Errorf("warnCount = %d, want %d\noutput: %s", warnCount, tt.wantWarnCount, out)
+			}
+			for _, sub := range tt.wantContains {
+				if !strings.Contains(out, sub) {
+					t.Errorf("output missing %q\noutput: %s", sub, out)
+				}
+			}
+			if warnCount == 0 && strings.Contains(out, "Orphaned") {
+				t.Errorf("unexpected orphan warning with no orphans\noutput: %s", out)
+			}
+		})
+	}
+}
+
+// TestRunInit_Phase0ScaffoldsConfigDir covers runInit end-to-end in a
+// hermetic environment: temp HOME (so the ~/.config/get-out migration path is
+// skipped), temp config dir, non-interactive mode, and a file-backed secret
+// store. Verifies the Phase 0 contract: starter files scaffolded, no orphaned
+// Drive credentials created or auto-deleted.
+func TestRunInit_Phase0ScaffoldsConfigDir(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	dir := filepath.Join(t.TempDir(), "get-out")
+	withConfigDir(t, dir)
+
+	origNonInteractive := initNonInteractive
+	initNonInteractive = true
+	t.Cleanup(func() { initNonInteractive = origNonInteractive })
+
+	origStore, origBackend := secretStore, secretBackend
+	secretStore = &secrets.FileStore{ConfigDir: dir}
+	secretBackend = secrets.BackendFile
+	t.Cleanup(func() { secretStore, secretBackend = origStore, origBackend })
+
+	if err := runInit(initCmd, nil); err != nil {
+		t.Fatalf("runInit() error = %v, want nil", err)
+	}
+
+	// Contract: starter files are scaffolded.
+	for _, name := range []string{"conversations.json", "settings.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("expected %s to be created: %v", name, err)
+		}
+	}
+
+	// Contract: starter conversations template content.
+	got, err := os.ReadFile(filepath.Join(dir, "conversations.json"))
+	if err != nil {
+		t.Fatalf("os.ReadFile(conversations.json) error: %v", err)
+	}
+	if strings.TrimSpace(string(got)) != `{"conversations":[]}` {
+		t.Errorf("conversations.json = %q, want starter template %q", got, `{"conversations":[]}`)
+	}
+
+	// Contract (DR-FR-004): init never creates or auto-deletes orphaned Drive
+	// credential files — they are user-managed.
+	for _, orphan := range []string{"credentials.json", "token.json"} {
+		if _, err := os.Stat(filepath.Join(dir, orphan)); err == nil {
+			t.Errorf("init created orphaned Drive file %s; user files MUST not be touched", orphan)
+		}
+	}
+}
+
+// TestCheckChrome_Reachable covers checkChrome's passing path: a live HTTP
+// server on 127.0.0.1 counts as a reachable Chrome debug port.
+func TestCheckChrome_Reachable(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, `{"Browser": "HeadlessChrome/1.0"}`)
+	}))
+	defer srv.Close()
+
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	var p, w, f int
+	ok := checkChrome(port, &p, &w, &f)
+
+	if !ok {
+		t.Error("checkChrome() = false, want true (server is listening)")
+	}
+	if p != 1 {
+		t.Errorf("pass = %d, want 1", p)
+	}
+	if f != 0 {
+		t.Errorf("fail = %d, want 0", f)
+	}
+	if w != 0 {
+		t.Errorf("warn = %d, want 0", w)
 	}
 }

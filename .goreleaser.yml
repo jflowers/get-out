@@ -50,7 +50,7 @@ homebrew_casks:
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     homepage: https://github.com/jflowers/get-out
     description: >-
-      Export Slack messages (DMs, groups, channels) to organized Google Docs
+      Extract Slack messages (DMs, groups, channels) via Chrome DevTools and the Slack API — Phase 0 local archive (Drive removed in #19)
     binaries:
       - get-out
     manpages:
