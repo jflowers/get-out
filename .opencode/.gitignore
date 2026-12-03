@@ -1,0 +1,7 @@
+node_modules
+bun.lock
+package-lock.json
+.vitest/
+coverage/
+# Tool-owned: uf maintains package.json in place; it is not tracked here.
+package.json
