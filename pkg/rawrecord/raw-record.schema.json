@@ -1,0 +1,269 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jflowers/get-out/pkg/rawrecord/raw-record.schema.json",
+  "title": "get-out raw JSONL record (schema version 1)",
+  "description": "One raw JSONL record from the get-out v2 collector-to-archive pipeline. A day file is UTF-8 newline-delimited JSON: exactly one record object per line, each line terminated by a single \\n. Every record carries the complete version 1 key set; absent nullable values serialize as null and absent arrays as [], never null, so every line is self-describing. The store is append-only: an edit or delete appends a new record with the same conversation_id and ts and a newer collected_at, and a message resolves to the record with the greatest collected_at for its (conversation_id, ts).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "team_id",
+    "conversation_id",
+    "ts",
+    "thread_ts",
+    "user",
+    "subtype",
+    "text",
+    "deleted",
+    "redaction",
+    "edited",
+    "reactions",
+    "files",
+    "attachments",
+    "collected_at",
+    "collector_host",
+    "content_sha256",
+    "raw"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Record contract version. Version 1 is the only version this schema accepts; any other value is rejected. Future versions MUST bump this field and ship a new schema rather than mutating version 1 semantics."
+    },
+    "team_id": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]+$",
+      "description": "Slack workspace identifier. The uppercase alphanumeric charset keeps the ID safe as a path component under raw/{team_id}/."
+    },
+    "conversation_id": {
+      "type": "string",
+      "pattern": "^[A-Z0-9]+$",
+      "description": "Slack conversation identifier. The uppercase alphanumeric charset keeps the ID safe as a path component under raw/{team_id}/{conversation_id}/."
+    },
+    "ts": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+$",
+      "description": "The message's own Slack timestamp: seconds.microseconds since the Unix epoch, UTC. Edits and deletes append new records carrying the same ts."
+    },
+    "thread_ts": {
+      "type": ["string", "null"],
+      "pattern": "^[0-9]+\\.[0-9]+$",
+      "description": "The parent message's ts for thread replies; null for top-level messages."
+    },
+    "user": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Slack user ID of the message author. Nullable only while a record is under construction; complete records require a non-empty user."
+    },
+    "subtype": {
+      "type": ["string", "null"],
+      "minLength": 1,
+      "description": "Slack message subtype (for example message_changed, message_deleted), or null for normal messages."
+    },
+    "text": {
+      "type": ["string", "null"],
+      "description": "Post-redaction message text: the redaction placeholder when redaction.redacted is true, otherwise the text as observed. Null when the source message carries no text."
+    },
+    "deleted": {
+      "type": "boolean",
+      "description": "Marks a tombstone: the collected deletion of a previously stored message. Readers resolve tombstones from this flag without interpreting Slack subtypes."
+    },
+    "redaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["redacted", "categories", "classifier", "classified_at"],
+      "description": "Redaction applied to the message. The object is always fully populated: an unredacted record expresses itself with redacted false and empty categories, not by omitting keys.",
+      "properties": {
+        "redacted": {
+          "type": "boolean",
+          "description": "Whether sensitive text was removed from this record."
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["hr", "legal", "financial", "health", "termination", "none"]
+          },
+          "description": "Sensitivity categories that triggered the redaction. A fail-safe redaction with no category records [\"none\"]. Must be empty when redacted is false."
+        },
+        "classifier": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Identifier of the model that classified the message, for example granite-guardian:8b."
+        },
+        "classified_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 timestamp at which the message was classified."
+        }
+      },
+      "if": {
+        "properties": {
+          "redacted": { "const": false }
+        },
+        "required": ["redacted"]
+      },
+      "then": {
+        "properties": {
+          "categories": {
+            "maxItems": 0,
+            "description": "An unredacted record must carry no categories."
+          }
+        }
+      }
+    },
+    "edited": {
+      "$ref": "#/$defs/edited",
+      "description": "Slack edit metadata; null for never-edited messages."
+    },
+    "reactions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/reaction" },
+      "description": "Emoji reactions on the message. Absent reactions serialize as [], never null."
+    },
+    "files": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/file" },
+      "description": "Metadata of the files attached to the message — never file bodies or content."
+    },
+    "attachments": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/attachment" },
+      "description": "Rich attachments such as link unfurls."
+    },
+    "collected_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp at which the collector observed the message. The record with the greatest collected_at for a (conversation_id, ts) pair is the message's current state."
+    },
+    "collector_host": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Identifier of the machine that collected the message."
+    },
+    "content_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hexadecimal SHA-256 digest of the pre-redaction Slack message object serialized as canonical JSON (object keys sorted, no insignificant whitespace), computed on the collector before redaction is applied. Backs content integrity checks and the deduplication key (conversation_id, ts, content_sha256)."
+    },
+    "raw": {
+      "type": "object",
+      "description": "The original Slack message object as observed by the collector, with sensitive text fields removed when redaction.redacted is true; structure and IDs are always preserved. The Slack message shape is external and evolving, so properties are deliberately unconstrained."
+    }
+  },
+  "$defs": {
+    "edited": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["user", "ts"],
+      "description": "Slack edit metadata, mirroring the slackapi.Edited wire shape.",
+      "properties": {
+        "user": {
+          "type": "string",
+          "description": "User who made the edit."
+        },
+        "ts": {
+          "type": "string",
+          "description": "Timestamp of the edit."
+        }
+      }
+    },
+    "reaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "users", "count"],
+      "description": "Emoji reaction on a message, mirroring the slackapi.Reaction wire shape.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Reaction name, for example thumbsup."
+        },
+        "users": {
+          "type": ["array", "null"],
+          "items": { "type": "string" },
+          "description": "User IDs of the users who reacted. Nullable because a nil users slice marshals as null on the Slack wire form."
+        },
+        "count": {
+          "type": "integer",
+          "description": "Total reaction count."
+        }
+      }
+    },
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Metadata of a file uploaded to Slack, mirroring the slackapi.File wire shape: every key is always present on the wire. additionalProperties false rejects file bodies or content.",
+      "required": [
+        "id",
+        "created",
+        "name",
+        "title",
+        "mimetype",
+        "filetype",
+        "pretty_type",
+        "user",
+        "size",
+        "mode",
+        "is_external",
+        "external_type",
+        "is_public",
+        "public_url_shared",
+        "url_private",
+        "url_private_download",
+        "permalink",
+        "permalink_public"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "created": { "type": "integer" },
+        "name": { "type": "string" },
+        "title": { "type": "string" },
+        "mimetype": { "type": "string" },
+        "filetype": { "type": "string" },
+        "pretty_type": { "type": "string" },
+        "user": { "type": "string" },
+        "size": { "type": "integer" },
+        "mode": { "type": "string" },
+        "is_external": { "type": "boolean" },
+        "external_type": { "type": "string" },
+        "is_public": { "type": "boolean" },
+        "public_url_shared": { "type": "boolean" },
+        "url_private": { "type": "string" },
+        "url_private_download": { "type": "string" },
+        "permalink": { "type": "string" },
+        "permalink_public": { "type": "string" }
+      }
+    },
+    "attachment": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Rich Slack attachment such as a link unfurl, mirroring the slackapi.Attachment wire shape: id is always present; the other keys appear only when set.",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "integer" },
+        "fallback": { "type": "string" },
+        "color": { "type": "string" },
+        "pretext": { "type": "string" },
+        "author_name": { "type": "string" },
+        "author_link": { "type": "string" },
+        "author_icon": { "type": "string" },
+        "title": { "type": "string" },
+        "title_link": { "type": "string" },
+        "text": { "type": "string" },
+        "image_url": { "type": "string" },
+        "thumb_url": { "type": "string" },
+        "footer": { "type": "string" },
+        "footer_icon": { "type": "string" },
+        "from_url": { "type": "string" },
+        "original_url": { "type": "string" },
+        "service_name": { "type": "string" },
+        "service_icon": { "type": "string" },
+        "msg_unfurl": { "type": "boolean" },
+        "is_reply_unfurl": { "type": "boolean" },
+        "channel_id": { "type": "string" },
+        "channel_team": { "type": "string" }
+      }
+    }
+  }
+}
