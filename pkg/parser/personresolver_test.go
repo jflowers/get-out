@@ -9,9 +9,9 @@ import (
 func TestNewPersonResolver(t *testing.T) {
 	people := &config.PeopleConfig{
 		People: []config.PersonConfig{
-			{SlackID: "U001", DisplayName: "Alice", GoogleEmail: "alice@example.com"},
-			{SlackID: "U002", DisplayName: "Bob", GoogleEmail: "bob@example.com"},
-			{SlackID: "U003", DisplayName: "NoEmail", GoogleEmail: ""},
+			{SlackID: "U001", DisplayName: "Alice", Email: "alice@example.com"},
+			{SlackID: "U002", DisplayName: "Bob", Email: "bob@example.com"},
+			{SlackID: "U003", DisplayName: "NoEmail", Email: ""},
 		},
 	}
 
@@ -28,7 +28,7 @@ func TestNewPersonResolver(t *testing.T) {
 func TestPersonResolver_ResolveEmail(t *testing.T) {
 	people := &config.PeopleConfig{
 		People: []config.PersonConfig{
-			{SlackID: "U001", GoogleEmail: "alice@example.com"},
+			{SlackID: "U001", Email: "alice@example.com"},
 		},
 	}
 	pr := NewPersonResolver(people)
@@ -118,7 +118,7 @@ func TestNewPersonResolver_NilConfig(t *testing.T) {
 func TestNewPersonResolver_ContractAssertions(t *testing.T) {
 	people := &config.PeopleConfig{
 		People: []config.PersonConfig{
-			{SlackID: "U001", DisplayName: "Alice", GoogleEmail: "alice@example.com"},
+			{SlackID: "U001", DisplayName: "Alice", Email: "alice@example.com"},
 			{SlackID: "U002", DisplayName: "Bob"},
 		},
 	}
@@ -130,7 +130,7 @@ func TestNewPersonResolver_ContractAssertions(t *testing.T) {
 		t.Fatal("NewPersonResolver returned nil")
 	}
 
-	// Contract: email count reflects only entries with GoogleEmail set
+	// Contract: email count reflects only entries with Email set
 	if got := pr.Count(); got != 1 {
 		t.Errorf("Count() = %d, want 1", got)
 	}

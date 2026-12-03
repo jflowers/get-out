@@ -39,29 +39,25 @@ func SetVersion(version, commit, date string) {
 // rootCmd is the base command when called without any subcommands.
 var rootCmd = &cobra.Command{
 	Use:   "get-out",
-	Short: "Export Slack messages to Google Docs",
-	Long: `get-out is a tool to export Slack DMs, groups, and channels to Google Docs.
+	Short: "Export Slack messages to local archive (Drive removal Phase 0)",
+	Long: `get-out is a tool to export Slack DMs, groups, and channels to a local archive.
 
-It supports both browser-based authentication (for DMs and group messages)
+It supports browser-based authentication (for DMs and group messages)
 and API-based authentication (for channels where a bot is installed).
 
 Prerequisites:
-  1. Google Cloud project with Drive API and Docs API enabled
-  2. OAuth credentials.json in config directory (~/.get-out/)
-  3. For browser mode: Chrome/Chromium running with remote debugging enabled
+  1. Chrome/Chromium running with remote debugging enabled (for browser mode)
+  2. Slack workspace with active browser session
 
 Quick Start:
   # Initialize configuration
   get-out init
 
-  # Authenticate with Google
-  get-out auth login
-
   # Verify Chrome + Slack setup
   get-out setup-browser
 
-  # Export all configured conversations
-  get-out export`,
+  # Show export status (checkpoint unavailable in Phase 0, resume via JSONL in #20-#27)
+  get-out status`,
 	SilenceUsage: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		secretStore, secretBackend = secrets.NewStore(noKeyring, configDir)

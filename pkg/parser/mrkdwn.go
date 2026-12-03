@@ -44,7 +44,7 @@ var (
 )
 
 // ConvertMrkdwn converts Slack mrkdwn to plain text with metadata about formatting.
-// This is a simplified version that returns plain text suitable for Google Docs.
+// This is a simplified version that returns plain text suitable for local archive.
 func ConvertMrkdwn(text string, userResolver *UserResolver, channelResolver *ChannelResolver) string {
 	result, _ := ConvertMrkdwnWithLinks(text, userResolver, channelResolver, nil, nil)
 	return result
@@ -56,9 +56,9 @@ type LinkAnnotation struct {
 	URL  string // The link URL (e.g., "mailto:john@example.com")
 }
 
-// SlackLinkResolver resolves Slack message links to Google Docs URLs.
+// SlackLinkResolver resolves Slack message links to archived URLs.
 // Given a channel ID and message timestamp, it returns the corresponding
-// Google Docs URL, or empty string if the target hasn't been exported.
+// archived URL, or empty string if the target hasn't been exported.
 type SlackLinkResolver func(channelID, messageTS string) string
 
 // resolveUserMention resolves a single user mention match and returns the
@@ -104,12 +104,12 @@ func resolveUserMention(matches []string, userResolver *UserResolver, personReso
 
 // ConvertMrkdwnWithLinks converts Slack mrkdwn to plain text and returns link annotations
 // for @mentions that have Google email mappings via the PersonResolver.
-// If slackLinkResolver is non-nil, Slack archive URLs are replaced with Google Docs URLs.
+// If slackLinkResolver is non-nil, Slack archive URLs are replaced with archived URLs.
 func ConvertMrkdwnWithLinks(text string, userResolver *UserResolver, channelResolver *ChannelResolver, personResolver *PersonResolver, slackLinkResolver SlackLinkResolver) (string, []LinkAnnotation) {
 	result := text
 	var links []LinkAnnotation
 
-	// Replace Slack archive links with Google Docs links (before other URL processing)
+	// Replace Slack archive links with resolved archived links (before other URL processing)
 	if slackLinkResolver != nil {
 		result = ReplaceSlackLinks(result, slackLinkResolver)
 	}

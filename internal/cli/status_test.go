@@ -2,126 +2,119 @@ package cli
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/jflowers/get-out/pkg/exporter"
 )
 
-func TestStatusCore_NoConversations(t *testing.T) {
-	index := exporter.NewExportIndex("")
+// wantCheckpointLine is the exact deterministic status line required by
+// DR-FR-009 Scenario 2 ("Status reports checkpoint unavailable concretely").
+const wantCheckpointLine = "checkpoint: unavailable (Drive removal Phase 0, resume via JSONL in #20-#27)"
+
+// withConfigDir points the package-level configDir at dir for the duration of
+// the test and restores the original value afterwards. Tests using it MUST NOT
+// call t.Parallel (sequential tests never run concurrently with other tests).
+func withConfigDir(t *testing.T, dir string) {
+	t.Helper()
+	orig := configDir
+	configDir = dir
+	t.Cleanup(func() { configDir = orig })
+}
+
+// dirEntryNames returns the sorted names of dir's direct children. Used to
+// prove statusCore performs zero filesystem writes.
+func dirEntryNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("os.ReadDir(%q) error: %v", dir, err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	return names
+}
+
+// TestStatusCore_ExactPhase0Output verifies DR-FR-009 Scenario 2: with an
+// existing config directory, statusCore writes exactly the checkpoint line
+// and nothing else.
+func TestStatusCore_ExactPhase0Output(t *testing.T) {
+	dir := t.TempDir()
+	withConfigDir(t, dir)
 
 	var buf bytes.Buffer
-	total, complete := statusCore(&buf, index)
-	out := buf.String()
+	before := dirEntryNames(t, dir)
+	statusCore(&buf)
 
-	if total != 0 {
-		t.Errorf("expected total=0, got %d", total)
+	want := wantCheckpointLine + "\n"
+	if buf.String() != want {
+		t.Errorf("statusCore() output = %q, want %q", buf.String(), want)
 	}
-	if complete != 0 {
-		t.Errorf("expected complete=0, got %d", complete)
-	}
-	if !strings.Contains(out, "No exports found") {
-		t.Errorf("expected 'No exports found' in output, got:\n%s", out)
+
+	// Zero filesystem writes: the config directory contents MUST be unchanged.
+	after := dirEntryNames(t, dir)
+	if strings.Join(after, ",") != strings.Join(before, ",") {
+		t.Errorf("statusCore() wrote to config dir: before=%v after=%v", before, after)
 	}
 }
 
-func TestStatusCore_WithConversations(t *testing.T) {
-	index := exporter.NewExportIndex("")
-	index.RootFolderURL = "https://drive.google.com/drive/folders/abc123"
-	index.UpdatedAt = time.Date(2025, 6, 15, 10, 30, 0, 0, time.UTC)
-
-	index.SetConversation(&exporter.ConversationExport{
-		ID:           "C001",
-		Name:         "general",
-		Type:         "channel",
-		Status:       "complete",
-		MessageCount: 150,
-		DailyDocs: map[string]*exporter.DocExport{
-			"2025-06-14": {DocID: "doc1"},
-			"2025-06-15": {DocID: "doc2"},
-		},
-		Threads:     map[string]*exporter.ThreadExport{},
-		LastUpdated: time.Date(2025, 6, 15, 9, 0, 0, 0, time.UTC),
-	})
-
-	index.SetConversation(&exporter.ConversationExport{
-		ID:           "D001",
-		Name:         "alice",
-		Type:         "dm",
-		Status:       "in_progress",
-		MessageCount: 42,
-		DailyDocs: map[string]*exporter.DocExport{
-			"2025-06-15": {DocID: "doc3"},
-		},
-		Threads: map[string]*exporter.ThreadExport{
-			"1234.5678": {ThreadTS: "1234.5678", ReplyCount: 5},
-		},
-		LastUpdated: time.Date(2025, 6, 15, 10, 0, 0, 0, time.UTC),
-	})
-
-	index.SetConversation(&exporter.ConversationExport{
-		ID:           "D002",
-		Name:         "bob",
-		Type:         "dm",
-		Status:       "",
-		MessageCount: 0,
-		DailyDocs:    map[string]*exporter.DocExport{},
-		Threads:      map[string]*exporter.ThreadExport{},
-	})
+// TestStatusCore_MissingConfigDirWrappedError verifies DR-FR-009's I/O-error
+// scenario: a missing config directory is reported as a warning line wrapped
+// with "status context:", with no panic and no filesystem writes.
+func TestStatusCore_MissingConfigDirWrappedError(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	withConfigDir(t, missing)
 
 	var buf bytes.Buffer
-	total, complete := statusCore(&buf, index)
-	out := buf.String()
+	statusCore(&buf) // MUST NOT panic
 
-	// Verify return values
-	if total != 3 {
-		t.Errorf("expected total=3, got %d", total)
+	got := buf.String()
+	if !strings.Contains(got, wantCheckpointLine) {
+		t.Errorf("statusCore() output missing checkpoint line %q\ngot: %s", wantCheckpointLine, got)
 	}
-	if complete != 1 {
-		t.Errorf("expected complete=1, got %d", complete)
+	if !strings.Contains(got, "configDir check: status context:") {
+		t.Errorf("statusCore() output missing wrapped configDir error %q\ngot: %s",
+			"configDir check: status context:", got)
 	}
-
-	// Verify root folder URL appears
-	if !strings.Contains(out, "https://drive.google.com/drive/folders/abc123") {
-		t.Errorf("expected root folder URL in output, got:\n%s", out)
-	}
-
-	// Verify conversation names appear
-	for _, name := range []string{"general", "alice", "bob"} {
-		if !strings.Contains(out, name) {
-			t.Errorf("expected conversation name %q in output, got:\n%s", name, out)
-		}
+	// Degraded mode adds exactly one extra line beyond the checkpoint line.
+	if lineCount(got) != 2 {
+		t.Errorf("statusCore() wrote %d lines, want 2 (checkpoint + configDir warning)\ngot: %s", lineCount(got), got)
 	}
 
-	// Verify status icons
-	if !strings.Contains(out, "✅") {
-		t.Errorf("expected complete icon '✅' in output, got:\n%s", out)
+	// Zero filesystem writes: nothing (not even the config dir) is created.
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Errorf("statusCore() created the missing config dir: stat err = %v, want IsNotExist", err)
 	}
-	if !strings.Contains(out, "🔄") {
-		t.Errorf("expected in_progress icon '🔄' in output, got:\n%s", out)
-	}
-	if !strings.Contains(out, "⏸") {
-		t.Errorf("expected unknown/paused icon '⏸' in output, got:\n%s", out)
-	}
+}
 
-	// Verify summary line
-	if !strings.Contains(out, "3 conversations (1 complete)") {
-		t.Errorf("expected summary '3 conversations (1 complete)' in output, got:\n%s", out)
-	}
-	if !strings.Contains(out, "192 messages") {
-		t.Errorf("expected '192 messages' in summary, got:\n%s", out)
-	}
-	if !strings.Contains(out, "3 docs") {
-		t.Errorf("expected '3 docs' in summary, got:\n%s", out)
-	}
-	if !strings.Contains(out, "1 threads") {
-		t.Errorf("expected '1 threads' in summary, got:\n%s", out)
-	}
+// TestRunStatus_ExitsZero verifies DR-FR-009 Scenario 2's exit-status contract:
+// runStatus returns nil (exit 0) in Phase 0, including degraded mode.
+func TestRunStatus_ExitsZero(t *testing.T) {
+	withConfigDir(t, t.TempDir())
 
-	// Verify table header
-	if !strings.Contains(out, "STATUS") {
-		t.Errorf("expected 'STATUS' table header in output, got:\n%s", out)
+	if err := runStatus(statusCmd, nil); err != nil {
+		t.Errorf("runStatus() error = %v, want nil (exit 0 per DR-FR-009)", err)
 	}
+}
+
+// TestStatus_NoDriveImport guards the DR-FR-009 requirement that status MUST
+// NOT import google.golang.org/api: it scans status.go's source text for the
+// forbidden import prefix.
+func TestStatus_NoDriveImport(t *testing.T) {
+	src, err := os.ReadFile("status.go")
+	if err != nil {
+		t.Fatalf("os.ReadFile(status.go) error: %v", err)
+	}
+	if strings.Contains(string(src), "google.golang.org") {
+		t.Error("status.go must not reference google.golang.org (DR-FR-009: no Drive import)")
+	}
+}
+
+// lineCount counts newline-terminated lines in s.
+func lineCount(s string) int {
+	return strings.Count(s, "\n")
 }

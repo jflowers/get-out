@@ -65,7 +65,7 @@ func TestConvertMrkdwn_UserMentions_PersonResolver(t *testing.T) {
 	personResolver := NewPersonResolver(&config.PeopleConfig{
 		People: []config.PersonConfig{
 			{SlackID: "U123ABC", DisplayName: "Alice"},
-			{SlackID: "U456DEF", DisplayName: "Bob", GoogleEmail: "bob@example.com"},
+			{SlackID: "U456DEF", DisplayName: "Bob", Email: "bob@example.com"},
 		},
 	})
 
@@ -538,11 +538,11 @@ func TestReplaceSlackLinks_PartialResolution(t *testing.T) {
 // ConvertMrkdwnWithLinks — additional coverage for CRAP reduction
 // ---------------------------------------------------------------------------
 
-func TestConvertMrkdwnWithLinks_UserMentionWithGoogleEmail(t *testing.T) {
-	// Test the mailto: link annotation path when a PersonResolver has a GoogleEmail
+func TestConvertMrkdwnWithLinks_UserMentionWithEmail(t *testing.T) {
+	// Test the mailto: link annotation path when a PersonResolver has a Email
 	pr := NewPersonResolver(&config.PeopleConfig{
 		People: []config.PersonConfig{
-			{SlackID: "U001", DisplayName: "Alice", GoogleEmail: "alice@example.com"},
+			{SlackID: "U001", DisplayName: "Alice", Email: "alice@example.com"},
 			{SlackID: "U002", DisplayName: "Bob"}, // no email
 		},
 	})
@@ -851,7 +851,7 @@ func TestConvertMrkdwnWithLinks_MultipleAnnotationTypes(t *testing.T) {
 	// Combine user mention with email + URL annotations in one message
 	pr := NewPersonResolver(&config.PeopleConfig{
 		People: []config.PersonConfig{
-			{SlackID: "U001", DisplayName: "Alice", GoogleEmail: "alice@example.com"},
+			{SlackID: "U001", DisplayName: "Alice", Email: "alice@example.com"},
 		},
 	})
 
@@ -918,8 +918,8 @@ func TestFindSlackLinks_ExactlyTenDigitTimestamp(t *testing.T) {
 func TestNewPersonResolver_DuplicateSlackID(t *testing.T) {
 	people := &config.PeopleConfig{
 		People: []config.PersonConfig{
-			{SlackID: "U001", DisplayName: "First", GoogleEmail: "first@example.com"},
-			{SlackID: "U001", DisplayName: "Second", GoogleEmail: "second@example.com"},
+			{SlackID: "U001", DisplayName: "First", Email: "first@example.com"},
+			{SlackID: "U001", DisplayName: "Second", Email: "second@example.com"},
 		},
 	}
 	pr := NewPersonResolver(people)
