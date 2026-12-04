@@ -28,7 +28,11 @@
 // O(page), not O(conversation) (FR-004, FR-020). On incremental runs
 // oldest is set from the stored last-seen ts and boundary messages at
 // or before it are skipped; a first run with no state omits oldest
-// entirely (FR-005).
+// entirely (FR-005). An empty page reporting has_more advances by its
+// next_cursor rather than completing the walk, and out-of-order ts
+// values emit in the order observed while the checkpoint candidate
+// advances from the greatest ts seen across all pages and threads,
+// never from page order (spec edge cases).
 //
 // Threads are fetched inline. A message with reply_count > 0,
 // reply_users present, or thread_ts equal to its own ts triggers
@@ -58,7 +62,9 @@
 // pages and inline thread fetches have been fully emitted — partial
 // work is staged and discarded on failure (FR-013). Authentication
 // failures are the exception: they abort the whole run immediately
-// and leave every checkpoint at its pre-run value. Exhausted
+// and leave every checkpoint at its pre-run value — and credentials
+// are extracted before the collector is constructed (FR-001), so an
+// extraction failure never starts a run at all. Exhausted
 // rate-limit retries surface the endpoint and retry count (FR-016).
 //
 // # Dependencies as interfaces
@@ -108,7 +114,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
+	"time"
 
 	"github.com/jflowers/get-out/pkg/rawrecord"
 	"github.com/jflowers/get-out/pkg/slackapi"
@@ -234,6 +242,27 @@ type Redactor interface {
 	Redact(msg slackapi.Message) (info rawrecord.RedactionInfo, strippedRaw json.RawMessage, text *string)
 }
 
+// unconfiguredClassifier is the redaction.classifier value the collector
+// stamps on records collected with a nil Redactor (FR-011): redaction was
+// not configured, so no model classified the message. The raw-record
+// schema requires every record to carry a non-empty classifier and a
+// date-time classified_at — an unredacted record expresses itself with
+// redacted false, not by omitting the block — so the sentinel keeps the
+// unredacted record schema-valid (FR-009) while identifying exactly why
+// no classification ran. It deliberately avoids "none", which rawrecord
+// reserves for the fail-safe redaction category (CategoryNone).
+const unconfiguredClassifier = "unconfigured"
+
+// subtypeMessageDeleted is the Slack subtype a deletion broadcast carries
+// (FR-018). Observing it is the walk's tombstone signal: record
+// construction switches to the rawrecord contract's tombstone shape —
+// Deleted true, the record's subtype null while raw preserves the event
+// exactly as observed — whose readers resolve tombstones from the flag
+// alone and never interpret Slack subtypes (research.md Decision 7). The
+// string is named once here so the walk's counting and the builder's
+// construction key on one constant rather than two literals.
+const subtypeMessageDeleted = "message_deleted"
+
 // Collector orchestrates incremental streaming collection over the
 // conversations Options.Scope authorizes. New constructs and validates it;
 // Run is the single entry point that drives it — suitable for unattended
@@ -256,6 +285,14 @@ type Collector struct {
 
 	// emitter is where validated MessageRecord values are sent.
 	emitter RecordEmitter
+
+	// configDir is the configuration root Options carried — the resolved
+	// --config flag value, empty when no override was given. Run derives
+	// the default FileStateStore's state-file path from it; an empty
+	// value resolves to the config package default inside the store
+	// constructor, so both the scope loader and the state store honor
+	// the same override.
+	configDir string
 
 	// store persists collector-state.json (FR-012, FR-014): Run loads the
 	// checkpoint from it and saves state after a run that advanced. The
@@ -330,10 +367,561 @@ func New(opts Options) (*Collector, error) {
 		return nil, errors.New("Options.Emitter is nil: the collector requires a record emitter")
 	}
 	return &Collector{
-		client:   opts.Client,
-		scope:    opts.Scope,
-		emitter:  opts.Emitter,
-		redactor: opts.Redactor,
-		teamID:   opts.TeamID,
+		client:    opts.Client,
+		scope:     opts.Scope,
+		emitter:   opts.Emitter,
+		redactor:  opts.Redactor,
+		teamID:    opts.TeamID,
+		configDir: opts.ConfigDir,
 	}, nil
+}
+
+// historyPageLimit is the conversations.history page size the collector
+// requests. The spec's bounded-memory budget — one history page and one
+// thread page resident, nothing proportional to conversation size
+// (FR-020, SC-001) — is stated in terms of 200-message pages, so the
+// page size is part of the contract the memory benchmark asserts
+// against, not a tunable: smaller pages cost extra round trips through
+// the shared rate limiter, and larger ones raise the per-page memory
+// floor without changing the O(page) bound.
+const historyPageLimit = 200
+
+// Run executes one incremental collection pass over every conversation
+// Options.Scope authorizes, in the scope's sorted ID order, and returns
+// the per-conversation summary (FR-004, FR-005). It is the single entry
+// point suitable for unattended launchd scheduling: it starts from the
+// persisted checkpoint, streams each conversation's history one page at
+// a time, and exits with a RunSummary carrying one ConversationResult
+// per in-scope conversation.
+//
+// Run resolves its checkpoint store on first use: an injected store
+// (tests wire MemoryStateStore through the unexported store field) wins,
+// and otherwise the default FileStateStore derives its path from
+// Options.ConfigDir — New performs no I/O and deliberately leaves the
+// store unwired. A checkpoint that cannot be loaded fails the whole run
+// before any conversation is fetched and is never deleted or repaired on
+// the way out (FR-012 fail-fast; classify with IsStateError).
+//
+// Conversations fail independently (FR-013): a fetch or emit error is
+// recorded on that conversation's ConversationResult.Err as a
+// *ConversationError and the remaining scope is still collected. The
+// summary's Err aggregates those failures through errors.Join — nil for
+// a fully successful or fully empty run.
+//
+// Authentication failures are the one global exception (spec auth edge
+// case). Credentials are extracted before the collector is constructed —
+// the caller builds the Slack client from pkg/chrome first (FR-001,
+// FR-002) — so an extraction failure never starts a run. Once the run
+// has begun, an auth failure on any conversation — a 401 or any other
+// condition classifying as IsAuthError through the *ConversationError
+// wrap, first or subsequent, before or after successful conversations —
+// aborts it immediately: no further conversation is fetched, every
+// advancement the run had reported is discarded (NewLastSeenTS and
+// StateAdvanced revert to not-advanced), and no state is written, so
+// every checkpoint remains at its pre-run value and the next run
+// re-fetches from the same boundaries, re-emitting at-least-once
+// (duplicate suppression is the ingest receiver's concern, #24).
+// Records already emitted stay valid — they were fetched while
+// authenticated. The abort surfaces through Run's error return — the
+// auth failure wrapped with run-level context, still classifiable with
+// IsAuthError and carrying no credential material — alongside the
+// partial summary; pre-run failures (state store resolution, checkpoint
+// load, host resolution) keep their shape of a nil summary and a bare
+// error.
+//
+// The walk reads the checkpoint — oldest derives from each conversation's
+// LastSeenTS — and reports the advancement candidate it reached on each
+// ConversationResult (NewLastSeenTS, the greatest ts emitted). Run is the
+// idempotence layer (FR-013, FR-019, research.md Decision 8): it promotes a
+// completed conversation's candidate into the run's in-memory state
+// (promote-after-success — a conversation that failed mid-walk reports no
+// candidate, so its staging is discarded), and after every conversation it
+// persists that state once, atomically, only when at least one checkpoint
+// advanced. An empty run never touches the file, which is what keeps it
+// byte-equal (SC-002), and an aborted run returns before the save, so no
+// checkpoint moves. StateAdvanced aggregates those candidates, so a
+// summary always tells an empty run from one that moved a checkpoint —
+// except an aborted one, which reports no advancement at all. A failed
+// save returns the summary alongside the error: the emitted records stay
+// valid, the checkpoints simply did not persist, and the next run
+// re-emits at-least-once from the prior boundaries.
+//
+// A cancelled context winds the run down the same failure-isolation way:
+// each conversation the walk has not finished stops at its next page
+// boundary with a *ConversationError wrapping the context error — no
+// candidate, no promotion — while conversations that completed before the
+// interruption still save (research.md Decision 8). Cancellation is not
+// run-level: the scope drains with one result per conversation and Run
+// returns a nil error with the interruptions aggregated in
+// RunSummary.Err.
+func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
+	startedAt := time.Now()
+	summary := &RunSummary{
+		StartedAt:     startedAt,
+		Conversations: make([]ConversationResult, 0, len(c.scope.IDs)),
+	}
+
+	store := c.store
+	if store == nil {
+		var err error
+		store, err = NewFileStateStore(c.configDir)
+		if err != nil {
+			return nil, fmt.Errorf("collector: resolving the state store: %w", err)
+		}
+	}
+	state, err := store.Load()
+	if err != nil {
+		return nil, fmt.Errorf("collector: loading checkpoint state: %w", err)
+	}
+	c.state = state
+
+	// Every record identifies the machine that collected it
+	// (collector_host), so the host is resolved once per run. Without it
+	// no record can carry provenance, so the run has nothing to emit and
+	// fails before touching any conversation.
+	host, err := os.Hostname()
+	if err != nil {
+		return nil, fmt.Errorf("collector: resolving the collector host: %w", err)
+	}
+	observedAt := time.Now().UTC()
+	// collectedAt is the RFC 3339 instant every record this run carries —
+	// buildMessageRecord stamps the same value — and the LastSeenAt the
+	// promoted checkpoints record: one formatting decision, one string.
+	collectedAt := observedAt.UTC().Format(time.RFC3339)
+
+	var failed []error
+	for _, id := range c.scope.IDs {
+		result := c.collectConversation(ctx, id, state, observedAt, host)
+		summary.Conversations = append(summary.Conversations, result)
+		if result.Err != nil {
+			failed = append(failed, result.Err)
+		}
+		// Promote-after-success (FR-013): a reported candidate means that
+		// conversation's walk completed and moved past its stored
+		// checkpoint, so its staged mutation is promoted into the run's
+		// in-memory state — the only state a run ever persists, in the
+		// single save below. A conversation that failed mid-walk reports
+		// no candidate, so its staging is discarded (FR-013 edge case).
+		// The aggregate is the signal the save-if-advanced rule and the
+		// CLI's empty-run reporting key on (FR-019, SC-002).
+		if result.NewLastSeenTS != "" {
+			state.promoteConversation(id, result.NewLastSeenTS, collectedAt)
+			summary.StateAdvanced = true
+		}
+		// Global auth fail-fast (spec auth edge case): an auth failure is
+		// not a per-conversation condition — the credentials every
+		// remaining fetch depends on are dead, so isolating the failure
+		// would only harvest more of it. Run aborts before fetching
+		// anything further, discards every advancement the run had staged
+		// (the save-if-advanced rule must never fire for an aborted run),
+		// and surfaces the failure through its error return. The wrap's
+		// text is static, so credential hygiene stays the underlying
+		// error's alone, and IsAuthError sees through the whole chain.
+		if IsAuthError(result.Err) {
+			discardAdvancement(summary)
+			summary.FinishedAt = time.Now()
+			summary.Err = errors.Join(failed...)
+			return summary, fmt.Errorf("collector: aborting the run on authentication failure: %w", result.Err)
+		}
+	}
+
+	// Save-if-advanced (FR-013, FR-019, SC-002): the run persists its
+	// in-memory state once, atomically, after every conversation — never
+	// per conversation — and only when at least one checkpoint advanced. An
+	// empty run does not touch the file at all, which is what keeps it
+	// byte-equal, and an aborted run returned above, before this point, so
+	// its promotions (if any) die with the run's state object and every
+	// checkpoint stays at its pre-run value. A failed save surfaces
+	// through the error return with the summary intact: the records were
+	// already emitted and stay valid, the checkpoints simply did not
+	// persist, and the next run re-emits at-least-once from the prior
+	// boundaries (the documented duplicate-suppression boundary, #24).
+	var runErr error
+	if summary.StateAdvanced {
+		if err := store.Save(state); err != nil {
+			runErr = fmt.Errorf("collector: persisting checkpoint state: %w", err)
+		}
+	}
+	summary.FinishedAt = time.Now()
+	summary.Err = errors.Join(failed...)
+	return summary, runErr
+}
+
+// discardAdvancement reverts every advancement signal summary carries:
+// each conversation's NewLastSeenTS candidate and the StateAdvanced
+// aggregate. The auth fail-fast calls it before returning an aborted run,
+// because an aborted run writes no state — every checkpoint remains at
+// its pre-run value — and a summary still reporting candidates would tell
+// Run's save-if-advanced rule (and the CLI's reporting)
+// that checkpoints moved when none did. Emission counts stay: records
+// already emitted were fetched while authenticated and remain valid (spec
+// auth edge case; the next run re-emits them at-least-once).
+func discardAdvancement(summary *RunSummary) {
+	for i := range summary.Conversations {
+		summary.Conversations[i].NewLastSeenTS = ""
+	}
+	summary.StateAdvanced = false
+}
+
+// collectConversation streams one conversation's history pages through
+// the emitter and returns the conversation's result. It is the
+// conversations.history pagination walk (FR-004): pages are fetched one
+// at a time with cursor pagination, and each page's records are emitted
+// and the page released before the next page is requested, so peak
+// memory is O(page), never O(conversation) (FR-020).
+//
+// oldest derives from the conversation's stored checkpoint (FR-005): the
+// stored LastSeenTS on incremental runs, empty — omitted by the Slack
+// client — on a first run with no state for the conversation.
+//
+// The two pagination edge cases are walk contract (spec edge cases): an
+// empty page reporting has_more advances via its next_cursor instead of
+// completing the walk, and out-of-order ts values within a page emit in
+// the order observed — never re-sorted — while the checkpoint candidate
+// derives from the greatest ts seen across every page, not from the last
+// ts observed. The candidate seeds from the stored LastSeenTS so it only
+// moves forward, and it is reported as the result's NewLastSeenTS only
+// when the walk completes with the candidate past the stored checkpoint.
+//
+// Any failure — a fetch error, a record-construction error, or an emit
+// error — fails only this conversation: it is recorded on the result as
+// a *ConversationError with the conversations.history operation and the
+// walk stops, while Run continues with the remaining scope (FR-013) —
+// unless the failure classifies as authentication (IsAuthError), which
+// Run treats as global and aborts the whole run (spec auth edge case;
+// see Run's auth fail-fast). A cancelled context is the same
+// per-conversation shape: the walk checks the context at every page
+// boundary and stops without promoting, while conversations that
+// completed before the interruption still persist through Run's save
+// (research.md Decision 8). state is read-only here: the walk derives
+// its boundary and its advancement baseline from it but does not
+// advance it.
+func (c *Collector) collectConversation(ctx context.Context, id string, state *CollectorState, observedAt time.Time, host string) ConversationResult {
+	result := ConversationResult{ConversationID: id}
+
+	// FR-005: oldest is the stored last-seen ts on incremental runs and
+	// empty on a first run — a conversation absent from the checkpoint
+	// map has never had a successful emission.
+	lastSeen := ""
+	if checkpoint := state.Conversations[id]; checkpoint != nil {
+		lastSeen = checkpoint.LastSeenTS
+	}
+
+	// greatestSeen is the walk's checkpoint candidate: the greatest ts
+	// emitted so far, seeded from the stored last-seen ts so it can only
+	// move forward (data-model validation rules: last_seen_ts never moves
+	// backward) and so a walk that finds nothing new leaves it exactly
+	// where the previous run did — no advancement to report.
+	greatestSeen := lastSeen
+
+	cursor := ""
+	for {
+		// Interrupt safety (spec interrupt edge case, T023): SIGINT/SIGTERM
+		// cancels ctx. The walk honors the cancellation at every page
+		// boundary — before the first fetch, so conversations the run never
+		// reached stop without any Slack call, and before each next page,
+		// so an in-flight conversation stops without its partial work
+		// promoting: the early return reports no candidate, the staging is
+		// discarded, and the next run resumes from the prior last_seen_ts
+		// (FR-013). The check makes interruption a collector property with
+		// one deterministic home rather than a client translation: the real
+		// client also surfaces a cancelled context through the fetch error
+		// below, but the boundary check is what the ctx-agnostic fakes —
+		// and therefore the contract tests — can observe.
+		if err := ctx.Err(); err != nil {
+			result.Err = &ConversationError{
+				ConversationID: id,
+				Op:             OpConversationHistory,
+				Err:            fmt.Errorf("run interrupted: %w", err),
+			}
+			return result
+		}
+		resp, err := c.client.GetConversationHistory(ctx, id, &slackapi.HistoryOptions{
+			Limit:  historyPageLimit,
+			Cursor: cursor,
+			Oldest: lastSeen,
+		})
+		if err != nil {
+			result.Err = &ConversationError{ConversationID: id, Op: OpConversationHistory, Err: err}
+			return result
+		}
+		result.PagesStreamed++
+
+		for _, msg := range resp.Messages {
+			// Boundary rule (FR-005): skip messages at or before the
+			// stored last-seen ts. Slack ts strings are fixed-width
+			// seconds.microseconds, so lexicographic order is
+			// chronological order — the same comparison FR-007 specifies
+			// for latest_reply. The guard does not apply on a first run
+			// (lastSeen empty): nothing has been seen, so nothing is old.
+			//
+			// FR-017 edit exception: a re-observed message carrying Slack
+			// edit metadata is a message edited since it was last
+			// collected — an edit keeps the original ts, so the
+			// re-observation can only arrive at or before the checkpoint
+			// — and the walk emits it as a new revision rather than
+			// skipping it. The collector does not deduplicate edits away
+			// (research.md Decision 7): the revision's content_sha256
+			// covers the re-observed message, so downstream dedup appends
+			// changed content and no-ops an unchanged re-observation. A
+			// re-observed message without edit metadata is unchanged
+			// history and stays skipped, which is what keeps an empty
+			// re-run at zero emissions (FR-019).
+			reobserved := lastSeen != "" && msg.TS <= lastSeen
+			if reobserved && msg.Edited == nil {
+				continue
+			}
+			record, err := c.buildMessageRecord(id, msg, observedAt, host)
+			if err != nil {
+				result.Err = &ConversationError{
+					ConversationID: id,
+					Op:             OpConversationHistory,
+					Err:            fmt.Errorf("building the record for message %s: %w", msg.TS, err),
+				}
+				return result
+			}
+			if err := c.emitter.Emit(ctx, record); err != nil {
+				result.Err = &ConversationError{
+					ConversationID: id,
+					Op:             OpConversationHistory,
+					Err:            fmt.Errorf("emitting message %s: %w", msg.TS, err),
+				}
+				return result
+			}
+			result.MessagesEmitted++
+			// Edit revisions and deletion tombstones are MessageRecord
+			// emissions too — MessagesEmitted counts every record — and
+			// each also carries its own run-summary counter (FR-017,
+			// FR-018). A new message carrying edit metadata counts only
+			// as a message: it is a first observation, not a revision of
+			// a collected record.
+			switch {
+			case isDeletion(msg):
+				result.DeletesEmitted++
+			case reobserved:
+				result.EditsEmitted++
+			}
+			// Out-of-order edge case: the candidate advances from the
+			// greatest ts seen — recorded only after a successful
+			// emission, matching NewLastSeenTS's greatest-emitted
+			// contract — never from the last ts observed. A revision
+			// emission cannot move it: the revision's ts is at or before
+			// the checkpoint the candidate was seeded from.
+			greatestSeen = laterSlackTS(greatestSeen, msg.TS)
+		}
+
+		// Cursor advancement (FR-004): continue while Slack reports more
+		// and supplies a cursor. A page may be empty yet carry a next
+		// cursor — that advances the walk rather than completing it — and
+		// a page reporting has_more without a cursor ends the walk rather
+		// than re-fetching the same page forever. resp goes out of scope
+		// here, so the page is released before the next fetch and only
+		// the cursor carries forward (FR-020).
+		next := resp.ResponseMetadata.NextCursor
+		if !resp.HasMore || next == "" {
+			break
+		}
+		cursor = next
+	}
+
+	// Checkpoint advancement: the candidate is reported only when the
+	// walk completed and moved past the stored checkpoint — an empty or
+	// fully-skipped walk leaves NewLastSeenTS empty, which is the
+	// no-advancement contract ConversationResult documents. Every failure
+	// path above returns early and never reaches this assignment, so a
+	// conversation that failed mid-walk reports no advancement (FR-013:
+	// its staged work is the idempotence layer's to discard).
+	if greatestSeen > lastSeen {
+		result.NewLastSeenTS = greatestSeen
+	}
+	return result
+}
+
+// laterSlackTS returns the later of two Slack ts strings. Slack pads ts
+// values to a fixed width — seconds.microseconds — so lexicographic order
+// is chronological order (research.md Decision 4); the walk's boundary
+// rule and FR-007's latest_reply comparison rely on the same property.
+// collectConversation advances its checkpoint candidate through this
+// helper after every successful emission, so the candidate is the
+// greatest ts seen rather than the last ts observed (spec out-of-order
+// edge case) and never moves backward (data-model validation rules); the
+// inline thread fetch (FR-006) will advance the same candidate the same
+// way.
+func laterSlackTS(a, b string) string {
+	if b > a {
+		return b
+	}
+	return a
+}
+
+// buildMessageRecord maps one observed Slack message onto its complete
+// rawrecord.MessageRecord form per the #21 record contract: identity from
+// the collector (team, conversation), the message's own observed fields,
+// the run's collection provenance (observedAt, host), content_sha256 over
+// the pre-redaction raw object (FR-010), the redaction block through the
+// Redactor seam (FR-011), and the rawrecord validation gate (FR-009). The
+// record's raw is the message marshaled to JSON — the pre-redaction
+// object the content-hash step digests.
+//
+// The mapping is faithful to what Slack returned: absent optional values
+// (no subtype, no text, no thread parent) map to the record contract's
+// null encoding rather than zero values, nil slices normalize to [] at
+// marshal time, and the user field resolves the message author's
+// identity — see messageAuthor. A message_deleted observation builds a
+// tombstone — Deleted true, the record's subtype null while raw keeps
+// the event — per the rawrecord contract (FR-018). After assembly the
+// record passes the two rawrecord gates before it is returned: RecordPath
+// derives the on-disk identity (FR-010) and Validate enforces the
+// embedded schema at version 1 (FR-009). Both fail the message — and
+// through the walk, its conversation (FR-013) — rather than letting a
+// malformed record reach the emitter.
+func (c *Collector) buildMessageRecord(conversationID string, msg slackapi.Message, observedAt time.Time, host string) (*rawrecord.MessageRecord, error) {
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		// A plain value struct cannot fail to marshal; the branch keeps
+		// the boundary honest if the slackapi shape ever grows a field
+		// encoding/json refuses.
+		return nil, fmt.Errorf("marshaling message %s: %w", msg.TS, err)
+	}
+	// FR-010: the content hash digests the pre-redaction canonical JSON —
+	// what Slack returned, not what redaction leaves behind — so records
+	// of the same message under different redaction policies share an
+	// identity and the (conversation_id, ts, content_sha256) dedup key
+	// stays stable.
+	contentSHA, err := rawrecord.ContentHash(raw)
+	if err != nil {
+		return nil, fmt.Errorf("hashing message %s: %w", msg.TS, err)
+	}
+	user, err := messageAuthor(msg)
+	if err != nil {
+		return nil, err
+	}
+	// FR-018: a message_deleted observation builds a tombstone. The
+	// record's Deleted flag marks it and its subtype stays null — the
+	// rawrecord contract's tombstone shape, whose readers resolve
+	// tombstones from the flag alone and never interpret Slack subtypes —
+	// while raw above preserves the deletion event exactly as observed.
+	// The tombstone keeps the observed ts and the conversation identity
+	// like every record, and the author resolves through the same
+	// messageAuthor rule as any message: the schema requires a non-empty
+	// user on every complete record, so a deletion observation carrying
+	// neither a user nor a bot_id fails construction rather than
+	// inventing an author the schema would reject.
+	deletion := isDeletion(msg)
+	recordSubtype := optionalString(msg.Subtype)
+	if deletion {
+		recordSubtype = nil
+	}
+	record := &rawrecord.MessageRecord{
+		SchemaVersion:  rawrecord.SchemaVersion,
+		TeamID:         c.teamID,
+		ConversationID: conversationID,
+		TS:             msg.TS,
+		ThreadTS:       optionalString(msg.ThreadTS),
+		User:           user,
+		Subtype:        recordSubtype,
+		Text:           optionalString(msg.Text),
+		Deleted:        deletion,
+		// The redaction block is stamped by applyRedaction below
+		// (FR-011).
+		ContentSHA256: contentSHA,
+		Edited:        msg.Edited,
+		Reactions:     msg.Reactions,
+		Files:         msg.Files,
+		Attachments:   msg.Attachments,
+		CollectedAt:   observedAt.UTC().Format(time.RFC3339),
+		CollectorHost: host,
+		Raw:           raw,
+	}
+	// FR-011: the redaction block, the possibly-stripped raw, and the
+	// post-redaction text complete through the Redactor seam.
+	c.applyRedaction(record, msg)
+	// FR-010: derive the on-disk identity — raw/{team}/{conversation}/
+	// {yyyy}/{mm}/{dd}.jsonl, the UTC day bucket of the record's own ts —
+	// and discard it. The path is a pure function of the record's
+	// identity, so the emitter re-derives it when filing; deriving it
+	// here fails a record whose identity cannot produce a safe path
+	// before it reaches the emitter, where the message context would be
+	// lost.
+	if _, err := rawrecord.RecordPath(record); err != nil {
+		return nil, fmt.Errorf("deriving the raw-store path for message %s: %w", msg.TS, err)
+	}
+	// FR-009: every emitted record validates against the embedded schema
+	// at version 1. The gate runs after redaction so it sees the record
+	// exactly as the emitter will receive it.
+	if err := rawrecord.Validate(record); err != nil {
+		return nil, fmt.Errorf("validating the record for message %s: %w", msg.TS, err)
+	}
+	return record, nil
+}
+
+// applyRedaction completes the record's redaction block through the
+// Redactor seam (FR-011). With a nil Redactor — redaction unconfigured —
+// the record passes through unchanged and the block marks it unredacted;
+// with a configured Redactor the block, raw object, and text carry the
+// seam's returns verbatim: info, the possibly-stripped raw (nil leaves
+// the pre-redaction object in place), and the replacement text (nil
+// leaves the observed text). The collector does not call
+// rawrecord.StripRaw itself: stripping is the #22 pipeline's instrument,
+// applied behind the seam, so the strip semantics stay single-sourced
+// there.
+func (c *Collector) applyRedaction(record *rawrecord.MessageRecord, msg slackapi.Message) {
+	if c.redactor == nil {
+		record.Redaction = rawrecord.RedactionInfo{
+			// The unredacted block still carries a classifier and
+			// classified_at — the schema requires both on every record
+			// (FR-009) — so it identifies that no classifier ran and
+			// stamps the moment the record was collected, which is the
+			// moment the unredacted determination was made.
+			Classifier:   unconfiguredClassifier,
+			ClassifiedAt: record.CollectedAt,
+		}
+		return
+	}
+	info, strippedRaw, text := c.redactor.Redact(msg)
+	record.Redaction = info
+	if strippedRaw != nil {
+		record.Raw = strippedRaw
+	}
+	if text != nil {
+		record.Text = text
+	}
+}
+
+// messageAuthor resolves the record's user field: the message author's
+// Slack identity. The raw-record schema requires a non-empty user on
+// every complete record ("nullable only while a record is under
+// construction", FR-009), and Slack gives bot and app messages a bot_id
+// (B prefix) instead of a user. The author identity that exists is the
+// bot, so it carries the field — distinguishable by its B prefix, with
+// the raw object preserving the exact wire form. msg.Username is
+// deliberately not consulted: it is a display name, not an identity. A
+// message with neither identity cannot satisfy the record contract and
+// fails construction rather than inventing an author.
+func messageAuthor(msg slackapi.Message) (*string, error) {
+	if msg.User != "" {
+		return &msg.User, nil
+	}
+	if msg.BotID != "" {
+		return &msg.BotID, nil
+	}
+	return nil, fmt.Errorf("message %s carries no user or bot_id to identify its author", msg.TS)
+}
+
+// isDeletion reports whether msg is a Slack deletion broadcast — subtype
+// message_deleted — the tombstone signal the walk counts and
+// buildMessageRecord constructs against (FR-018).
+func isDeletion(msg slackapi.Message) bool {
+	return msg.Subtype == subtypeMessageDeleted
+}
+
+// optionalString maps Slack's absent-as-empty-string wire convention
+// onto the raw record contract's absent-as-null encoding: it returns a
+// pointer to s when s carries a value and nil when it does not, so an
+// absent subtype serializes as null rather than "".
+func optionalString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
 }

@@ -185,8 +185,10 @@ type ConversationResult struct {
 	// NewLastSeenTS is the conversation's checkpoint after this run: the
 	// greatest ts successfully emitted, matching ^[0-9]+\.[0-9]+$. It is
 	// empty when the checkpoint did not advance — either no new data was
-	// found, or the conversation failed before its staged state was
-	// promoted (FR-013).
+	// found, the conversation failed before its staged state was
+	// promoted (FR-013), or the run aborted on an authentication
+	// failure, which discards every conversation's candidate so no
+	// checkpoint moves (spec auth edge case).
 	NewLastSeenTS string
 
 	// Err is the error that failed this conversation, if any. A non-nil
@@ -201,9 +203,9 @@ type ConversationResult struct {
 // scope's sorted ID order, the user-refresh counts, whether any state
 // advanced, and the overall error. Run returns a summary even on partial
 // failure (failure isolation) so the CLI can format it for the launchd
-// log; the exit code derives from it — zero on success or partial success,
-// non-zero only when the scope or state pre-checks failed or every
-// conversation failed.
+// log; the exit code derives from it — zero on success or partial
+// success, non-zero when the scope or state pre-checks failed, the run
+// aborted on an authentication failure, or every conversation failed.
 //
 // Credential hygiene (spec NFR): no Slack credential material — the xoxc
 // token, the d cookie, or Authorization header material — ever appears in
@@ -231,9 +233,12 @@ type RunSummary struct {
 	UsersEmitted int
 
 	// StateAdvanced reports whether any conversation checkpoint or user
-	// timestamp advanced. When false the run was empty in the SC-002
-	// sense: zero records were emitted, no pushes or appends were made,
-	// and the state file was not touched, so its bytes are unchanged.
+	// timestamp advanced. When false no state was or will be written and
+	// the state file's bytes are unchanged: either the run was empty in
+	// the SC-002 sense — zero records emitted, no pushes or appends — or
+	// it aborted on an authentication failure, whose records may have
+	// been emitted while every checkpoint stays at its pre-run value
+	// (spec auth edge case).
 	StateAdvanced bool
 
 	// Err is the run's overall error: nil on full success, non-nil when
