@@ -290,6 +290,90 @@ func TestLoadCollectionScope_ReadsFileAndAppliesScopeRules(t *testing.T) {
 	}
 }
 
+func TestLoadCollectionScope_NeverAdmitsUnlistedIDs(t *testing.T) {
+	// data-model.md CollectionScope load rule 4 (FR-003, US-5 acceptance
+	// scenario 2): never emit for an unlisted ID even if observed via a
+	// future API surface. The loader's half of that guarantee is
+	// structural: the scope it returns admits only the file's export:true
+	// IDs, through both of its surfaces, so a consumer driving collection
+	// off the scope cannot reach an unlisted conversation to fetch or emit
+	// it — membership is decided by conversations.json alone.
+	dir := t.TempDir()
+	writeScopeFile(t, dir, `{
+		"conversations": [
+			{"id": "C012ABC34D", "name": "engineering", "type": "channel", "export": true},
+			{"id": "C098ZYX76E", "name": "lurker", "type": "channel", "export": false},
+			{"id": "D056QRS12F", "name": "jane", "type": "dm", "export": true}
+		]
+	}`)
+	scope, err := LoadCollectionScope(dir)
+	if err != nil {
+		t.Fatalf("LoadCollectionScope() error = %q, want nil", err)
+	}
+	if scope == nil {
+		t.Fatal("LoadCollectionScope() = nil scope, want non-nil")
+	}
+
+	// Each probe is an ID an observer could surface through any other
+	// channel — a workspace listing, a mention, a future API surface. The
+	// two in-scope rows are the positive control: the scope must hold
+	// exactly the file's export:true entries, which is what makes the
+	// misses below meaningful rather than vacuous.
+	probes := []struct {
+		id       string
+		inScope  bool
+		wantName string // expected ByID entry Name when inScope
+	}{
+		{id: "C012ABC34D", inScope: true, wantName: "engineering"},
+		{id: "D056QRS12F", inScope: true, wantName: "jane"},
+		{id: "C098ZYX76E", inScope: false}, // listed, but export:false
+		{id: "C012ABC34E", inScope: false}, // near-miss of C012ABC34D; never listed
+		{id: "G077UNSEEN", inScope: false}, // never listed
+	}
+	for _, p := range probes {
+		entry, ok := scope.ByID[p.id]
+		if ok != p.inScope {
+			t.Errorf("ByID[%q] lookup ok = %t, want %t", p.id, ok, p.inScope)
+		}
+		if p.inScope && ok {
+			if entry.ID != p.id {
+				t.Errorf("ByID[%q].ID = %q, want %q", p.id, entry.ID, p.id)
+			}
+			if entry.Name != p.wantName {
+				t.Errorf("ByID[%q].Name = %q, want %q", p.id, entry.Name, p.wantName)
+			}
+		}
+		var inIDs bool
+		for _, id := range scope.IDs {
+			if id == p.id {
+				inIDs = true
+				break
+			}
+		}
+		if inIDs != p.inScope {
+			t.Errorf("scope.IDs contains %q = %t, want %t", p.id, inIDs, p.inScope)
+		}
+	}
+
+	// The closed-surface invariant scope.go documents — ByID's keys are
+	// exactly the elements of IDs — leaves no third path: no ByID entry
+	// without an IDs slot, no IDs slot without its metadata entry, so both
+	// surfaces admit the same file-listed, export:true set and nothing
+	// else reaches a consumer.
+	idSet := make(map[string]bool, len(scope.IDs))
+	for _, id := range scope.IDs {
+		idSet[id] = true
+		if _, ok := scope.ByID[id]; !ok {
+			t.Errorf("IDs lists %q but ByID has no entry for it; ByID keys must be exactly the elements of IDs", id)
+		}
+	}
+	for id := range scope.ByID {
+		if !idSet[id] {
+			t.Errorf("ByID has an entry for %q but IDs does not list it; ByID keys must be exactly the elements of IDs", id)
+		}
+	}
+}
+
 func TestLoadCollectionScope_MissingFileFailsFastNamingScope(t *testing.T) {
 	// A missing conversations.json fails fast with an error naming the
 	// missing scope (FR-003, US-5 acceptance scenario 3) — distinct from a

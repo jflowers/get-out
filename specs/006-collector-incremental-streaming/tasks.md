@@ -59,8 +59,8 @@ All paths are repo-relative. New package is `pkg/collector/`; CLI wiring is `int
 
 ### Contract tests for foundational invariants
 
-- [ ] T012 [P] Add tests for `CollectorState` JSON round-trip, reserved `users` key partitioning, corrupt-file fail-fast, missing-file empty state, and `FileStateStore` 0600 + atomic rename in `pkg/collector/state_test.go`
-- [ ] T013 [P] Add tests for `CollectionScope` loader: filter `export:true`, dedup duplicate IDs, fail fast on missing/empty scope, and never emit for unlisted IDs in `pkg/collector/scope_test.go`
+- [x] T012 [P] Add tests for `CollectorState` JSON round-trip, reserved `users` key partitioning, corrupt-file fail-fast, missing-file empty state, and `FileStateStore` 0600 + atomic rename in `pkg/collector/state_test.go`
+- [x] T013 [P] Add tests for `CollectionScope` loader: filter `export:true`, dedup duplicate IDs, fail fast on missing/empty scope, and never emit for unlisted IDs in `pkg/collector/scope_test.go`
 - [x] T051 Add security-control verification tests: `FileStateStore.Save` rejects a symlinked target path; state and scope loads reject a `--config` path containing `..` traversal segments (canonicalization + prefix verification); `New`/state validation rejects `TeamID` outside the safe charset; and typed auth errors carry no `xoxc`/`d` cookie/`Authorization` material in their message or wrapped errors in `pkg/collector/state_test.go` (numbered out of phase order to preserve task IDs referenced across artifacts)
 
 **Checkpoint**: `go test -race -count=1 ./pkg/collector/...` passes for T003–T013 and T051; foundation is ready and user story phases can begin.
