@@ -1,6 +1,6 @@
 # get-out Development Guidelines
 
-Auto-generated from all feature plans. Last updated: 2026-12-03
+Auto-generated from all feature plans. Last updated: 2026-12-04
 
 ## Active Technologies
 - Go 1.25.0 + Chromedp (CDP), cobra v1.10.2 (CLI), charmbracelet/huh (interactive prompts), charmbracelet/lipgloss (styled output), github.com/zalando/go-keyring v0.2.6 (OS keychain)
@@ -9,6 +9,8 @@ Auto-generated from all feature plans. Last updated: 2026-12-03
 - N/A — no persistent storage; `coverage.out` is an ephemeral workspace file (004-gaze-ci-opencode)
 - Go 1.25 + Ollama REST API (HTTP client, `net/http`), `pkg/config/`, `internal/cli/`, cobra v1.10.2 (Drive `pkg/gdrive/` and `pkg/exporter/` removed in #19)
 - YAML frontmatter enrichment in markdown files; `OllamaConfig` struct added to `settings.json` via `pkg/config/types.go` (005-sensitivity-filter)
+- Go 1.25.0 + Chromedp (CDP via `pkg/chrome`), `pkg/slackapi` (`client.go`, `ratelimit.go`, `errors.go`, `types.go`), `pkg/rawrecord` (commit a306e77 — `MessageRecord`, `RecordPath`, `ContentHash`, `StripRaw`, `FilePerm`), `pkg/config` (`conversations.json` scope), `pkg/secrets` (if credential helpers needed), cobra v1.10.2 (CLI), charmbracelet/huh + lipgloss (existing self-service UX) (006-collector-incremental-streaming)
+- JSON files in `~/.get-out/` (no database) — `conversations.json` (scope, read-only for collector), `collector-state.json` (new; single JSON object keyed by conversation ID with `last_seen_ts` + per-thread `latest_reply` map + top-level `users` map per Clarifications; `~/.get-out/` canonical root per 003-distribution, honoring `--config` override), plus `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` day-bucketed JSONL per #21 layout (emitter target; transport to archive host ingest is #24 out of scope) (006-collector-incremental-streaming)
 
 ## Project Structure
 
@@ -18,11 +20,14 @@ get-out/
 ├── internal/cli/             # Command implementations
 │   ├── root.go               # Base command and global flags
 │   ├── selfservice.go        # Self-service commands (init, doctor, setup-browser)
+│   ├── collect.go            # collect command — loads scope, runs collector, prints RunSummary (006, planned)
 │   ├── helpers.go            # Shared formatting helpers
 │   └── status.go             # Show export status (Phase 0: checkpoint unavailable)
 ├── pkg/
 │   ├── chrome/               # Chrome DevTools Protocol client
 │   ├── slackapi/             # Slack API client (browser + bot modes)
+│   ├── rawrecord/            # Raw JSONL record schema + on-disk layout (#21, a306e77)
+│   ├── collector/            # Incremental streaming collection with inline threads (006, planned: collector.go, state.go, scope.go, errors.go)
 │   ├── ollama/               # Ollama REST API client and Granite Guardian classifier
 │   ├── parser/               # Slack mrkdwn conversion (Docs-neutral)
 │   ├── config/               # Configuration loading
@@ -79,6 +84,7 @@ When making changes, always review and update:
 3. **Constitution** - Architectural decisions
 
 ## Recent Changes
+- 006-collector-incremental-streaming: Added Go 1.25.0 + Chromedp (CDP via `pkg/chrome`), `pkg/slackapi` (`client.go`, `ratelimit.go`, `errors.go`, `types.go`), `pkg/rawrecord` (commit a306e77 — `MessageRecord`, `RecordPath`, `ContentHash`, `StripRaw`, `FilePerm`), `pkg/config` (`conversations.json` scope), `pkg/secrets` (if credential helpers needed), cobra v1.10.2 (CLI), charmbracelet/huh + lipgloss (existing self-service UX)
 - 019-remove-drive: Removed pkg/gdrive, pkg/exporter, Drive CLI commands, Google deps; status is Phase 0 stub; orphaned Drive credentials warning only (DR-FR-004/009)
 - 005-sensitivity-filter: Added Go 1.25 + Ollama REST API (HTTP client, `net/http`), pkg/config, internal/cli, cobra v1.10.2
 - 004-gaze-ci-opencode: Added Go 1.25 (existing; no change) + `github.com/unbound-force/gaze/cmd/gaze@latest` (external tool, installed via `go install`); `opencode-ai` npm package (external tool, installed via `npm install -g`)
