@@ -55,10 +55,11 @@ func IsStateError(err error) bool {
 	return errors.As(err, &stateErr)
 }
 
-// Conversation operation names for ConversationError.Op. They match the
-// Slack API method the failing call went through, so a surfaced
-// failure identifies its endpoint (FR-016: exhausted retries name the
-// endpoint and retry count).
+// Operation names for ConversationError.Op and UserError.Op. The
+// conversation and user-fetch names match the Slack API method the
+// failing call went through, so a surfaced failure identifies its
+// endpoint (FR-016: exhausted retries name the endpoint and retry
+// count); OpEmitUser names the one operation that is not an API call.
 const (
 	// OpConversationHistory is the conversations.history pagination
 	// walk.
@@ -70,6 +71,11 @@ const (
 
 	// OpUserInfo is the users.info profile refresh.
 	OpUserInfo = "users.info"
+
+	// OpEmitUser is the user-snapshot emission through the UserEmitter
+	// seam — the one user-refresh operation that is not a Slack API
+	// call.
+	OpEmitUser = "emit user snapshot"
 )
 
 // ConversationError wraps an error from the SlackClient seam — or any
@@ -111,6 +117,42 @@ func (e *ConversationError) Error() string {
 // Unwrap exposes the underlying cause so errors.Is, errors.As, and this
 // package's Is* classifiers reach it through the wrap.
 func (e *ConversationError) Unwrap() error { return e.Err }
+
+// UserError wraps a per-user failure from the user profile refresh
+// (FR-015) — a users.info fetch or a user-snapshot emission — with the
+// user and operation it belongs to. Collector.Run records it on
+// RunSummary.Err under per-user failure isolation: one user's refresh
+// failure is recorded without aborting the remaining refresh or the
+// run's message collection (spec users edge case — profile refresh
+// MUST NOT abort message collection).
+//
+// The wrapper mirrors ConversationError: it adds only the user ID and
+// operation name — never credential material — and Unwrap keeps the
+// chain visible so IsAuthError, IsNotFoundError, and IsRateLimitError
+// classify a wrapped cause. Run's global auth fail-fast applies to the
+// users.info fetch through that visibility: a per-user *UserError is
+// skipped, but an auth failure inside one aborts the run before any
+// state is written (spec auth edge case).
+type UserError struct {
+	// UserID is the Slack user ID (matching ^U[A-Z0-9]+$) the failing
+	// operation concerned.
+	UserID string
+
+	// Op names the failed operation; see the Op constants.
+	Op string
+
+	// Err is the underlying cause.
+	Err error
+}
+
+// Error renders the failure as "<op> <user id>: <cause>".
+func (e *UserError) Error() string {
+	return fmt.Sprintf("%s %s: %v", e.Op, e.UserID, e.Err)
+}
+
+// Unwrap exposes the underlying cause so errors.Is, errors.As, and this
+// package's Is* classifiers reach it through the wrap.
+func (e *UserError) Unwrap() error { return e.Err }
 
 // IsAuthError reports whether err — bare, wrapped in *ConversationError,
 // or wrapped in any other %w chain — is a Slack authentication failure.

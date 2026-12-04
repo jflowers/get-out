@@ -52,8 +52,11 @@
 // history (FR-017, FR-018).
 //
 // User profiles refresh each run for the encountered IDs union the
-// state-tracked set; a snapshot is emitted only when a user's
-// updated timestamp advances (FR-015).
+// state-tracked set — fetched sequentially through the client's shared
+// limiter at Tier 4 once the scope has drained — and a snapshot is
+// emitted only when a user's updated timestamp advances (FR-015). A
+// per-user fetch or emission failure is recorded and skipped: profile
+// refresh never fails the run's message collection.
 //
 // A re-run with no new messages, edits, replies, or profile changes
 // emits zero records and leaves the state file byte-equal (FR-019).
@@ -295,6 +298,13 @@ type Collector struct {
 	// emitter is where validated MessageRecord values are sent.
 	emitter RecordEmitter
 
+	// userEmitter is where user profile snapshots are sent — the
+	// optional companion to emitter (FR-015). It is nil when no user
+	// snapshot surface is wired: the refresh still fetches profiles and
+	// counts them but emits nothing, the same way a nil Redactor means
+	// redaction is unconfigured (FR-011).
+	userEmitter UserEmitter
+
 	// configDir is the configuration root Options carried — the resolved
 	// --config flag value, empty when no override was given. Run derives
 	// the default FileStateStore's state-file path from it; an empty
@@ -323,8 +333,10 @@ type Collector struct {
 // required: New rejects an empty Scope — it authorizes nothing to collect
 // (FR-003) — a TeamID outside the rawrecord safe-ID charset — it could
 // carry traversal bytes into RecordPath's team segment — and nil Client or
-// Emitter values. Redactor is the one optional collaborator: nil means
-// redaction is unconfigured and records emit unredacted (FR-011).
+// Emitter values. Redactor and UserEmitter are the optional collaborators:
+// a nil Redactor means redaction is unconfigured and records emit
+// unredacted (FR-011), and a nil UserEmitter means no user snapshot
+// surface is wired (FR-015).
 type Options struct {
 	// ConfigDir is the configuration root — the resolved --config flag
 	// value or the config package default — that the state file path
@@ -341,6 +353,16 @@ type Options struct {
 
 	// Emitter receives every emitted MessageRecord. It MUST be non-nil.
 	Emitter RecordEmitter
+
+	// UserEmitter receives user profile snapshots whose updated timestamp
+	// advanced past the stored value (FR-015). It is optional: nil means
+	// no user snapshot surface is wired — the collector still refreshes
+	// profiles for the encountered ∪ state-tracked set but has nowhere
+	// to send snapshots — mirroring how a nil Redactor means redaction
+	// is unconfigured. The seam exists so a caller can defer user
+	// ingest (contracts/collector.md, UserEmitter) without a collector
+	// rewrite.
+	UserEmitter UserEmitter
 
 	// Redactor applies the redaction pipeline when configured; nil emits
 	// unredacted records (FR-011).
@@ -376,12 +398,13 @@ func New(opts Options) (*Collector, error) {
 		return nil, errors.New("Options.Emitter is nil: the collector requires a record emitter")
 	}
 	return &Collector{
-		client:    opts.Client,
-		scope:     opts.Scope,
-		emitter:   opts.Emitter,
-		redactor:  opts.Redactor,
-		teamID:    opts.TeamID,
-		configDir: opts.ConfigDir,
+		client:      opts.Client,
+		scope:       opts.Scope,
+		emitter:     opts.Emitter,
+		userEmitter: opts.UserEmitter,
+		redactor:    opts.Redactor,
+		teamID:      opts.TeamID,
+		configDir:   opts.ConfigDir,
 	}, nil
 }
 
@@ -446,6 +469,25 @@ const threadPageLimit = 200
 // load, host resolution) keep their shape of a nil summary and a bare
 // error.
 //
+// After the scope drains, Run refreshes user profiles (FR-015): one
+// sequential users.info fetch per user in the encountered-this-run set —
+// the authors the walks observed — union the state-tracked set,
+// deduplicated, with a snapshot emitted through the optional UserEmitter
+// only for a user whose updated timestamp advanced past the stored
+// value. The refresh cannot fail the run's message collection: a
+// per-user fetch or emission error is recorded as a *UserError, that
+// user is skipped, and the refresh continues (spec users edge case —
+// profile refresh MUST NOT abort message collection, which has already
+// completed). An authentication failure during the refresh is the one
+// exception and follows the global auth fail-fast above — the run aborts
+// before the save with every advancement discarded — and a cancelled
+// context ends the refresh at the next user boundary without per-user
+// errors. The user side of the checkpoint — advancing state.Users after
+// a successful emission — is the User Story 4 wiring task that follows
+// (T033); until it lands the gate compares against the values the run
+// loaded, and the refresh's observable effects are the summary counters,
+// the emitted snapshots, and the skipped-user errors.
+//
 // The walk reads the checkpoint — oldest derives from each conversation's
 // LastSeenTS — and reports the advancement candidate it reached on each
 // ConversationResult (NewLastSeenTS, the greatest ts emitted), plus the
@@ -509,9 +551,16 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 	// promoted checkpoints record: one formatting decision, one string.
 	collectedAt := observedAt.UTC().Format(time.RFC3339)
 
+	// encountered is the run's set of observed user IDs (FR-015): the
+	// walks record every message author they observe, and the user
+	// refresh below fetches this set union the state-tracked set. It is
+	// run-scoped — allocated here, never held on the Collector — so a
+	// second Run starts from a clean set exactly like it reloads state.
+	encountered := make(map[string]struct{})
+
 	var failed []error
 	for _, id := range c.scope.IDs {
-		result := c.collectConversation(ctx, id, state, observedAt, host)
+		result := c.collectConversation(ctx, id, state, observedAt, host, encountered)
 		// A failed walk's staged thread advancements die with it
 		// (FR-013): the summary reports only what promotion can persist,
 		// the same contract NewLastSeenTS follows — the walk never
@@ -553,12 +602,22 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 		// text is static, so credential hygiene stays the underlying
 		// error's alone, and IsAuthError sees through the whole chain.
 		if IsAuthError(result.Err) {
-			discardAdvancement(summary)
-			summary.FinishedAt = time.Now()
-			summary.Err = errors.Join(failed...)
-			return summary, fmt.Errorf("collector: aborting the run on authentication failure: %w", result.Err)
+			return abortRun(summary, failed, result.Err)
 		}
 	}
+
+	// User profile refresh (FR-015): after the scope drains and before
+	// the save, so the user side of the checkpoint can join the same
+	// single write once its advancement lands (T033). Per-user failures
+	// join failed without failing the run; an auth failure aborts
+	// through the same global fail-fast the conversation loop applies,
+	// before any state is written.
+	userSkipped, userAbort := c.refreshUsers(ctx, state, encountered, summary)
+	if userAbort != nil {
+		failed = append(failed, userAbort)
+		return abortRun(summary, failed, userAbort)
+	}
+	failed = append(failed, userSkipped...)
 
 	// Save-if-advanced (FR-013, FR-019, SC-002): the run persists its
 	// in-memory state once, atomically, after every conversation — never
@@ -598,6 +657,148 @@ func discardAdvancement(summary *RunSummary) {
 		summary.Conversations[i].NewThreadLatest = nil
 	}
 	summary.StateAdvanced = false
+}
+
+// abortRun finalizes an aborted run: it discards every advancement the
+// summary carries, stamps FinishedAt, aggregates the failures recorded so
+// far — the aborting cause among them, because the caller appends it to
+// failed first — and builds Run's error return wrapping that cause with
+// static text. Run's two auth fail-fast sites share the shape: a
+// conversation fetch (mid-loop) and a user-refresh fetch (after the scope
+// drains) both abort before any state is written, so every checkpoint
+// remains at its pre-run value (spec auth edge case). The wrap's text is
+// static, so credential hygiene stays the underlying error's alone, and
+// IsAuthError sees through the whole chain.
+func abortRun(summary *RunSummary, failed []error, cause error) (*RunSummary, error) {
+	discardAdvancement(summary)
+	summary.FinishedAt = time.Now()
+	summary.Err = errors.Join(failed...)
+	return summary, fmt.Errorf("collector: aborting the run on authentication failure: %w", cause)
+}
+
+// refreshUsers walks the user profile refresh set once the scope has
+// drained (FR-015, T032): the union of the run's encountered user IDs and
+// the state-tracked set, iterated in sorted order for deterministic
+// summaries and state writes. For each user it fetches the profile
+// through users.info — sequentially, so the real client's shared rate
+// limiter paces the walk at its Tier 4 without the collector owning a
+// second limiter (research.md Decision 2) — and emits a snapshot through
+// the optional userEmitter when the fetched Updated timestamp advances
+// past the stored value; a user absent from the state compares against
+// zero, so a first observation of any positive Updated passes the gate.
+//
+// Per-user failures are isolated, never run-fatal (spec users edge
+// case): a fetch or emission failure is wrapped as a *UserError,
+// appended to skipped, and the refresh continues — message collection
+// has already completed and MUST NOT be aborted by profile refresh. The
+// one exception is an authentication failure inside a users.info fetch:
+// it returns as abort so Run applies the global auth fail-fast before
+// the save, discarding every advancement — the same treatment a
+// conversation fetch's auth failure gets.
+//
+// A cancelled context ends the refresh at the next user boundary: the
+// loop breaks without recording a per-user error, because the walks
+// already reported their interruptions through the conversation results
+// and a cancelled refresh is one of those, not a user failure. The
+// interruption keeps Run's shape — the scope has drained, completed
+// conversations still save, and the users the refresh did not reach
+// simply rejoin the next run's set (research.md Decision 8).
+//
+// The walk does not advance state.Users (T032/T033 split): the gate
+// compares fetched Updated values against the values the run loaded,
+// so within one run a user emits at most one snapshot. The advancement
+// — recording the emitted timestamp, promoting it only after successful
+// emission, and dropping a user_not_found user from the tracked set —
+// is the User Story 4 wiring task that follows (T033); until it lands,
+// the refresh's observable effects are the summary counters, the
+// emitted snapshots, and the skipped errors.
+func (c *Collector) refreshUsers(ctx context.Context, state *CollectorState, encountered map[string]struct{}, summary *RunSummary) (skipped []error, abort error) {
+	// The refresh set: every user the walks observed this run plus every
+	// user the checkpoint already tracks — FR-015's union. A tracked user
+	// who authored nothing this run still refreshes, because profiles
+	// change without new messages (display names, photos) and the
+	// updated-timestamp gate — not authorship — decides emission.
+	refreshSet := make(map[string]struct{}, len(encountered)+len(state.Users))
+	for id := range encountered {
+		refreshSet[id] = struct{}{}
+	}
+	for id := range state.Users {
+		refreshSet[id] = struct{}{}
+	}
+
+	for _, id := range sortedKeys(refreshSet) {
+		// Interrupt discipline, mirroring the walks' page-boundary
+		// checks: a cancelled context ends the refresh at the next user
+		// boundary without a per-user error (research.md Decision 8).
+		if err := ctx.Err(); err != nil {
+			break
+		}
+		// UsersChecked counts fetches issued (its RunSummary contract):
+		// counted before the call because a fetch whose call fails was
+		// still issued, the same way ThreadsFetched counts an issued
+		// thread walk.
+		summary.UsersChecked++
+		user, err := c.client.GetUserInfo(ctx, id)
+		if err != nil {
+			// Global auth fail-fast (spec auth edge case): an auth
+			// failure is not a per-user condition — the credentials
+			// every remaining fetch depends on are dead — so it aborts
+			// the run rather than isolating to this user. The walk
+			// returns the raw error; Run wraps it as the abort cause.
+			if IsAuthError(err) {
+				return skipped, err
+			}
+			// Any other failure — user_not_found (the user left the
+			// workspace since the checkpoint tracked them), an
+			// exhausted rate limit, a transport error — is per-user:
+			// recorded, skipped, and the refresh continues (FR-015
+			// failure isolation). The stored updated value stays
+			// untouched; the next run retries the user.
+			skipped = append(skipped, &UserError{UserID: id, Op: OpUserInfo, Err: err})
+			continue
+		}
+		// The emission gate (FR-015): a snapshot is emitted only when
+		// the fetched Updated advanced past the stored value — a user
+		// absent from the state compares against zero, so a first
+		// observation of any positive Updated passes. A non-advancing
+		// profile counts as checked but emits nothing.
+		if user.Updated <= state.Users[id] {
+			continue
+		}
+		// A nil userEmitter means no user snapshot surface is wired
+		// (FR-015's optional seam): the refresh still fetches and counts
+		// profiles — the set walk and the gate above are the collector's
+		// contract — but has nowhere to send snapshots.
+		if c.userEmitter == nil {
+			continue
+		}
+		if err := c.userEmitter.EmitUser(ctx, user); err != nil {
+			// An emission failure is per-user and isolated like a fetch
+			// failure: recorded, skipped, and the refresh continues.
+			skipped = append(skipped, &UserError{UserID: id, Op: OpEmitUser, Err: err})
+			continue
+		}
+		summary.UsersEmitted++
+	}
+	return skipped, nil
+}
+
+// recordEncounteredUser adds one observed message author to the run's
+// encountered set (FR-015). Recording happens at observation time —
+// before any skip, filter, or emit decision in the walks — because
+// observation, not emission, is what refreshes a profile: an unchanged
+// re-observed message still proves its author's profile worth checking.
+// The set admits only user IDs matching the checkpoint's user ID
+// pattern ^U[A-Z0-9]+$: bot and app authors carry B-prefixed bot_ids
+// (which the raw record stores as the author, distinguishable by
+// prefix) that users.info cannot resolve, and a value that cannot match
+// the pattern could never be tracked in state.Users anyway. Empty
+// values are absent authors on the wire and are ignored.
+func recordEncounteredUser(encountered map[string]struct{}, userID string) {
+	if userID == "" || !userIDPattern.MatchString(userID) {
+		return
+	}
+	encountered[userID] = struct{}{}
 }
 
 // collectConversation streams one conversation's history pages through
@@ -650,7 +851,13 @@ func discardAdvancement(summary *RunSummary) {
 // (research.md Decision 8). state is read-only here: the walk derives
 // its boundary and its advancement baseline from it but does not
 // advance it.
-func (c *Collector) collectConversation(ctx context.Context, id string, state *CollectorState, observedAt time.Time, host string) ConversationResult {
+//
+// encountered accumulates the user IDs of the messages this walk
+// observes — every author on every served history page and thread
+// reply, recorded at observation time regardless of the message's
+// emission outcome — for Run's user profile refresh (FR-015). See
+// recordEncounteredUser for what the set admits.
+func (c *Collector) collectConversation(ctx context.Context, id string, state *CollectorState, observedAt time.Time, host string, encountered map[string]struct{}) ConversationResult {
 	result := ConversationResult{ConversationID: id}
 
 	// FR-005: oldest is the stored last-seen ts on incremental runs and
@@ -702,6 +909,11 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 		result.PagesStreamed++
 
 		for _, msg := range resp.Messages {
+			// FR-015: the author joins the run's encountered set before
+			// any skip or emit decision — observation, not emission, is
+			// what refreshes a profile, so a skipped boundary message's
+			// author still counts.
+			recordEncounteredUser(encountered, msg.User)
 			// Boundary rule (FR-005): skip messages at or before the
 			// stored last-seen ts. Slack ts strings are fixed-width
 			// seconds.microseconds, so lexicographic order is
@@ -735,7 +947,7 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 				// scenario 3) and a late reply to a 30-day-old parent is
 				// not missed (SC-003).
 				if hasThreadReplies(msg) {
-					threadGreatest, err := c.collectParentThread(ctx, id, msg, state, observedAt, host, &result, true)
+					threadGreatest, err := c.collectParentThread(ctx, id, msg, state, observedAt, host, &result, true, encountered)
 					if err != nil {
 						result.Err = err
 						return result
@@ -794,7 +1006,7 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 			// any edited parent (research.md Decision 4: edits stay on
 			// the edit path, not the thread path).
 			if hasThreadReplies(msg) {
-				threadGreatest, err := c.collectParentThread(ctx, id, msg, state, observedAt, host, &result, reobserved)
+				threadGreatest, err := c.collectParentThread(ctx, id, msg, state, observedAt, host, &result, reobserved, encountered)
 				if err != nil {
 					result.Err = err
 					return result
@@ -864,6 +1076,11 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 // already emitted from history, so the walk skips the echo rather than
 // duplicating it.
 //
+// encountered receives the user ID of every reply this fetch observes —
+// the reply-side half of the run's encountered set (FR-015), recorded
+// at observation time the same way the history walk records its
+// authors.
+//
 // Reply records set thread_ts to parentTS after buildMessageRecord
 // returns, so raw and content_sha256 keep the wire form while the
 // record's field carries the FR-006 contract. The assignment is
@@ -900,7 +1117,7 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 // re-fetches the thread at-least-once (FR-013). result accumulates
 // the walk's counters: ThreadsFetched once per thread and
 // MessagesEmitted per reply emitted.
-func (c *Collector) fetchAndEmitThread(ctx context.Context, conversationID, parentTS string, observedAt time.Time, host string, result *ConversationResult, sinceTS string) (string, error) {
+func (c *Collector) fetchAndEmitThread(ctx context.Context, conversationID, parentTS string, observedAt time.Time, host string, result *ConversationResult, sinceTS string, encountered map[string]struct{}) (string, error) {
 	// The walk calls this only after the parent's own record passed
 	// RecordPath and Validate — which enforce the same pattern on ts —
 	// but the helper holds the invariant at its own boundary so any
@@ -960,6 +1177,12 @@ func (c *Collector) fetchAndEmitThread(ctx context.Context, conversationID, pare
 			}
 		}
 		for _, msg := range resp.Messages {
+			// FR-015: reply authors join the encountered set — recorded
+			// before the echo and floor skips below, so the parent's
+			// author (already recorded by the history walk) and the
+			// authors of replies a previous run already emitted still
+			// count as observed.
+			recordEncounteredUser(encountered, msg.User)
 			// The parent echo: conversations.replies leads with the
 			// parent itself, whose record the history walk already
 			// emitted. Skipping it avoids a duplicate emission — and
@@ -1048,9 +1271,9 @@ func (c *Collector) fetchAndEmitThread(ctx context.Context, conversationID, pare
 // the same laterSlackTS rule as every emission. Any fetch failure returns
 // as a *ConversationError through fetchAndEmitThread and fails the
 // conversation exactly like a history failure.
-func (c *Collector) collectParentThread(ctx context.Context, conversationID string, msg slackapi.Message, state *CollectorState, observedAt time.Time, host string, result *ConversationResult, reobserved bool) (string, error) {
+func (c *Collector) collectParentThread(ctx context.Context, conversationID string, msg slackapi.Message, state *CollectorState, observedAt time.Time, host string, result *ConversationResult, reobserved bool, encountered map[string]struct{}) (string, error) {
 	if !reobserved {
-		return c.fetchAndEmitThread(ctx, conversationID, msg.TS, observedAt, host, result, "")
+		return c.fetchAndEmitThread(ctx, conversationID, msg.TS, observedAt, host, result, "", encountered)
 	}
 	// The stored latest_reply for this thread — "" when the state has no
 	// entry yet, in which case any well-formed observed latest_reply
@@ -1062,7 +1285,7 @@ func (c *Collector) collectParentThread(ctx context.Context, conversationID stri
 	if !latestReplyAdvanced(msg.LatestReply, stored) {
 		return "", nil
 	}
-	return c.fetchAndEmitThread(ctx, conversationID, msg.TS, observedAt, host, result, stored)
+	return c.fetchAndEmitThread(ctx, conversationID, msg.TS, observedAt, host, result, stored, encountered)
 }
 
 // latestReplyAdvanced reports whether the latest_reply observed on a
