@@ -142,7 +142,7 @@ All paths are repo-relative. New package is `pkg/collector/`; CLI wiring is `int
 
 ### Implementation for User Story 4
 
-- [ ] T032 [US4] Implement user refresh set: each run fetches `users.info` for `encountered_this_run ∪ state.Users` deduplicated, sequentially through the shared limiter at Tier 4 (600ms), and emits a user snapshot only when `fetched.Updated > stored[uid]`; per-user fetch errors (`user_not_found`, API errors) are recorded/skipped and do not abort message collection in `pkg/collector/collector.go`
+- [x] T032 [US4] Implement user refresh set: each run fetches `users.info` for `encountered_this_run ∪ state.Users` deduplicated, sequentially through the shared limiter at Tier 4 (600ms), and emits a user snapshot only when `fetched.Updated > stored[uid]`; per-user fetch errors (`user_not_found`, API errors) are recorded/skipped and do not abort message collection in `pkg/collector/collector.go`
 - [ ] T033 [US4] Wire user emission surface: multiplex through `RecordEmitter` or companion `UserEmitter` seam so the collector does not force a future ingest rewrite; `state.Users` map is advanced only after successful emission and promoted with per-conversation staging in `pkg/collector/collector.go`
 
 ### Tests for User Story 4

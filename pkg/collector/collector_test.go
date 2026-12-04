@@ -32,8 +32,14 @@ func validOptions(t *testing.T) Options {
 	if err != nil {
 		t.Fatalf("NewCollectionScope() error = %v, want nil", err)
 	}
+	client := NewFakeSlackClient()
+	// FR-015 (T032): every run that observes pageMessage's standard
+	// author fetches the profile once the scope drains. The fake fails
+	// loudly on unseeded users, and a phantom fetch error would pollute
+	// RunSummary.Err with a failure the test never staged.
+	client.Users[cannedUser().ID] = cannedUser()
 	return Options{
-		Client:  NewFakeSlackClient(),
+		Client:  client,
 		Scope:   *scope,
 		Emitter: &FakeRecordEmitter{},
 		TeamID:  "T012ABCD9",
@@ -247,6 +253,23 @@ func pageMessage(ts, text string) slackapi.Message {
 		User: "U012ABC34D",
 		Text: text,
 		TS:   ts,
+	}
+}
+
+// cannedUser returns the standard fixture author's profile — the user
+// pageMessage's messages identify — for the user refresh (FR-015, T032).
+// Updated sits at a fixed epoch, so the emit gate's comparison against
+// the empty stored state is stable: a first observation of any positive
+// Updated passes, and the walk counts the fetch without an emission
+// (the fixtures wire no UserEmitter).
+func cannedUser() *slackapi.User {
+	return &slackapi.User{
+		ID:       "U012ABC34D",
+		TeamID:   "T012ABCD9",
+		Name:     "standard fixture author",
+		RealName: "Standard Fixture Author",
+		Profile:  slackapi.UserProfile{DisplayName: "standard-fixture-author"},
+		Updated:  1712150400,
 	}
 }
 
@@ -974,6 +997,12 @@ func TestCollect_IdempotentReRun_SecondRunEmitsNothingAndStateStaysByteEqual(t *
 	}
 	client := NewFakeSlackClient()
 
+	// FR-015 (T032): run one observes the standard author, so the
+	// post-scope refresh fetches the profile; run two observes nothing
+	// and — with state.Users still unwired (T033) — fetches no one. The
+	// fake fails loudly on unseeded users.
+	client.Users[cannedUser().ID] = cannedUser()
+
 	// Each conversation serves two pages: run one's single terminal page of
 	// messages, then run two's empty terminal page — the response a
 	// window-honoring Slack returns when nothing is newer than the
@@ -1203,6 +1232,13 @@ func TestCollect_StagingIsolation_MidConversationFailureDiscardsStagingAndPromot
 	}
 	client := NewFakeSlackClient()
 	emitter := &FakeRecordEmitter{}
+
+	// FR-015 (T032): the user refresh runs after the scope drains —
+	// including on a run carrying an isolated mid-conversation failure —
+	// and the fake fails loudly on unseeded users, so the standard
+	// author's profile is seeded for the fetch the observed messages
+	// trigger.
+	client.Users[cannedUser().ID] = cannedUser()
 
 	// The conversation before the failure completes on one page. The
 	// failing conversation is mid-walk when the failure lands: page one
@@ -2577,6 +2613,12 @@ func TestCollect_HistoryFailure_IsolatedPerConversation(t *testing.T) {
 			}
 			client := opts.Client.(*FakeSlackClient)
 			emitter := opts.Emitter.(*FakeRecordEmitter)
+			// FR-015 (T032): the walks observe the standard author, so
+			// the post-scope user refresh fetches the seeded profile —
+			// a per-conversation history failure does not stop the
+			// refresh, and an unseeded user would add a phantom
+			// *UserError the table never injected.
+			client.Users[cannedUser().ID] = cannedUser()
 
 			// Every conversation serves one terminal page; the injected
 			// error takes precedence over page serving for the failing
@@ -4094,12 +4136,18 @@ func (l *lazyHistoryClient) GetConversationReplies(ctx context.Context, channelI
 	return nil, fmt.Errorf("lazy history client: unexpected conversations.replies call for thread %s in %s — the benchmark's messages carry no thread markers", threadTS, channelID)
 }
 
-// GetUserInfo is never called by this benchmark's walk — user refresh is
-// the User Story 4 phase's concern — so it fails loudly rather than
-// inventing a profile; the fixture grows a canned user when that phase
-// lands.
+// GetUserInfo serves the standard fixture author's canned profile
+// (FR-015, T032): the walk observes that one author across every
+// generated page, so the post-scope refresh issues exactly one fetch —
+// through the benchmark's Options, which wire no UserEmitter, the
+// profile counts as checked and emits nothing. Any other ID means a
+// generated message escaped the fixture's single-author shape, which
+// fails loudly rather than inventing a profile.
 func (l *lazyHistoryClient) GetUserInfo(ctx context.Context, userID string) (*slackapi.User, error) {
-	return nil, fmt.Errorf("lazy history client: unexpected users.info call for %s — user refresh is the User Story 4 phase's concern", userID)
+	if user := cannedUser(); user.ID == userID {
+		return user, nil
+	}
+	return nil, fmt.Errorf("lazy history client: unexpected users.info call for %s — the benchmark's messages carry only the standard fixture author", userID)
 }
 
 // countingEmitter is the T021 benchmark's RecordEmitter. FakeRecordEmitter
