@@ -262,6 +262,20 @@ func historyPage(msgs []slackapi.Message, hasMore bool, nextCursor string) *slac
 	}
 }
 
+// repliesPage returns one canned conversations.replies page carrying msgs in
+// the order the fake serves them — the order the thread walk observes — plus
+// the has_more flag and next_cursor that drive the thread's own cursor
+// advancement (FR-008). It is the RepliesResponse face of historyPage: thread
+// tests seed pages the same way history tests do.
+func repliesPage(msgs []slackapi.Message, hasMore bool, nextCursor string) *slackapi.RepliesResponse {
+	return &slackapi.RepliesResponse{
+		OK:               true,
+		Messages:         msgs,
+		HasMore:          hasMore,
+		ResponseMetadata: slackapi.ResponseMetadata{NextCursor: nextCursor},
+	}
+}
+
 // runCollectorWithStore runs one collection pass over opts' scope with
 // store injected through the unexported field — the sanctioned test path
 // Run's documentation names — and returns the summary. It fails the test
@@ -1437,6 +1451,833 @@ func TestCollect_StagingIsolation_MidConversationFailureDiscardsStagingAndPromot
 	}
 	if got := emittedTSs(emitter); !slices.Equal(got, wantTSs) {
 		t.Errorf("emitted ts = %v, want %v (scope order, and the failed conversation's page two never fetched)", got, wantTSs)
+	}
+}
+
+func TestCollect_InlineThread_ReplyCountParent_TriggersRepliesAndStampsThreadTS(t *testing.T) {
+	// US-3 acceptance scenario 1 (FR-006, T030): a parent message with
+	// reply_count 3 encountered during history pagination triggers exactly one
+	// conversations.replies fetch for that parent's ts, and every reply emits
+	// as a MessageRecord with thread_ts set to the parent ts. reply_count is
+	// the parent's only thread signal — no reply_users, no self-referential
+	// thread_ts — so the fetch is attributable to that signal alone, and the
+	// seeded page leads with the parent echo conversations.replies serves
+	// (specs/001 contracts/slack-api): the walk skips the echo rather than
+	// duplicating the parent's record or marking it its own reply. A plain
+	// message after the parent pins that history processing within the page
+	// resumes once the inline fetch completes.
+	const parentTS = "1712150400.000200"
+	replyTSs := []string{"1712150400.000250", "1712150400.000300", "1712150400.000350"}
+
+	opts := validOptions(t)
+	client := opts.Client.(*FakeSlackClient)
+	emitter := opts.Emitter.(*FakeRecordEmitter)
+
+	parent := pageMessage(parentTS, "the parent message three replies attach to")
+	parent.ReplyCount = 3
+
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000100", "a plain message before the thread parent"),
+			parent,
+			pageMessage("1712150400.000400", "a plain message after the thread parent"),
+		}, false, ""),
+	}
+
+	threadMsgs := []slackapi.Message{parent} // the parent echo leads the thread
+	for i, ts := range replyTSs {
+		reply := pageMessage(ts, fmt.Sprintf("thread reply %d", i+1))
+		reply.ThreadTS = parentTS
+		threadMsgs = append(threadMsgs, reply)
+	}
+	client.Replies["C012ABC34D"] = map[string][]*slackapi.RepliesResponse{
+		parentTS: {repliesPage(threadMsgs, false, "")},
+	}
+
+	summary := runCollectorWithStore(t, opts, &MemoryStateStore{})
+	result := summary.Conversations[0]
+
+	if result.Err != nil {
+		t.Fatalf("conversation err = %v, want nil", result.Err)
+	}
+
+	// FR-006's trigger: exactly one conversations.replies call, for the
+	// parent's ts, at the spec's thread page budget, with a fresh cursor.
+	if got, want := len(client.RepliesCalls), 1; got != want {
+		t.Fatalf("replies calls = %d, want %d (a parent with reply_count 3 must fetch its thread inline)", got, want)
+	}
+	call := client.RepliesCalls[0]
+	if got, want := call.ChannelID, "C012ABC34D"; got != want {
+		t.Errorf("replies call channel = %q, want %q", got, want)
+	}
+	if got, want := call.ThreadTS, parentTS; got != want {
+		t.Errorf("replies call thread ts = %q, want %q (the parent's ts)", got, want)
+	}
+	if got, want := call.Limit, threadPageLimit; got != want {
+		t.Errorf("replies call limit = %d, want %d (the spec's thread page budget)", got, want)
+	}
+	if got, want := call.Cursor, ""; got != want {
+		t.Errorf("replies call cursor = %q, want %q (a fresh thread walk)", got, want)
+	}
+
+	// Emission order: the parent's own record from history, then each reply
+	// once — the echo never emits — then the page's later message.
+	wantTSs := []string{"1712150400.000100", parentTS}
+	wantTSs = append(wantTSs, replyTSs...)
+	wantTSs = append(wantTSs, "1712150400.000400")
+	if got := emittedTSs(emitter); !slices.Equal(got, wantTSs) {
+		t.Fatalf("emitted ts = %v, want %v (the parent from history, its three replies, then the rest of the page)", got, wantTSs)
+	}
+
+	// FR-006's record contract: each reply carries thread_ts set to the parent
+	// ts, while the parent's own record and the plain messages stay
+	// top-level — thread_ts nil.
+	for i, r := range emitter.Records {
+		if !slices.Contains(replyTSs, r.TS) {
+			if r.ThreadTS != nil {
+				t.Errorf("record %d (ts %s) thread_ts = %q, want nil (only thread replies carry a parent)", i, r.TS, *r.ThreadTS)
+			}
+			continue
+		}
+		if r.ThreadTS == nil || *r.ThreadTS != parentTS {
+			t.Errorf("reply record %d (ts %s) thread_ts = %v, want the parent ts %q (FR-006)", i, r.TS, r.ThreadTS, parentTS)
+		}
+	}
+
+	// The summary counts the walk: one thread fetch (not per page), every
+	// emission, the checkpoint candidate spanning the replies, and the staged
+	// thread advancement the promotion seam persists.
+	if got, want := result.ThreadsFetched, 1; got != want {
+		t.Errorf("ThreadsFetched = %d, want %d (one fetch per thread walk)", got, want)
+	}
+	if got, want := result.PagesStreamed, 1; got != want {
+		t.Errorf("PagesStreamed = %d, want %d (the thread's page is not a history page)", got, want)
+	}
+	if got, want := result.MessagesEmitted, len(wantTSs); got != want {
+		t.Errorf("MessagesEmitted = %d, want %d (the parent, its three replies, and two plain messages)", got, want)
+	}
+	if got, want := result.NewLastSeenTS, "1712150400.000400"; got != want {
+		t.Errorf("NewLastSeenTS = %q, want %q (the greatest ts emitted)", got, want)
+	}
+	if got, want := result.NewThreadLatest[parentTS], replyTSs[len(replyTSs)-1]; got != want {
+		t.Errorf("NewThreadLatest[%s] = %q, want %q (the thread's greatest reply ts)", parentTS, got, want)
+	}
+	if !summary.StateAdvanced {
+		t.Error("StateAdvanced = false, want true (the walk advanced the checkpoint)")
+	}
+}
+
+func TestCollect_InlineThread_PaginatedReplies_FollowsNextCursorToExhaustion(t *testing.T) {
+	// US-3 acceptance scenario 4 (FR-008, T030): a thread whose replies
+	// arrive across three cursor-linked conversations.replies pages is walked
+	// to has_more exhaustion — each page's next_cursor carried to the
+	// following request — and every reply emits exactly once. History spans
+	// two pages with the parent on page one, so the emission order also pins
+	// FR-008's sequencing: history page two's message emits only after the
+	// thread's final page, proving the walk returned to history pagination
+	// after exhaustion rather than interleaving the two. The parent echo leads
+	// thread page one — the shape conversations.replies serves — and is
+	// skipped, not emitted.
+	const (
+		parentTS  = "1712150400.000200"
+		wantPages = 3
+		perPage   = 2
+	)
+	replyTSs := []string{
+		"1712150400.000250", "1712150400.000300",
+		"1712150400.000350", "1712150400.000400",
+		"1712150400.000450", "1712150400.000500",
+	}
+
+	opts := validOptions(t)
+	client := opts.Client.(*FakeSlackClient)
+	emitter := opts.Emitter.(*FakeRecordEmitter)
+
+	parent := pageMessage(parentTS, "the parent of a six-reply thread paginated across three pages")
+	parent.ReplyCount = len(replyTSs)
+
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000100", "history page one, before the thread parent"),
+			parent,
+		}, true, "cursor-history-page-two"),
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000900", "history page two, reached only after the thread exhausted"),
+		}, false, ""),
+	}
+
+	threadPages := make([]*slackapi.RepliesResponse, 0, wantPages)
+	for p := 0; p < wantPages; p++ {
+		msgs := make([]slackapi.Message, 0, perPage+1)
+		if p == 0 {
+			msgs = append(msgs, parent) // the echo conversations.replies leads with
+		}
+		for m := 0; m < perPage; m++ {
+			reply := pageMessage(replyTSs[p*perPage+m], fmt.Sprintf("thread page %d reply %d", p+1, m+1))
+			reply.ThreadTS = parentTS
+			msgs = append(msgs, reply)
+		}
+		hasMore := p < wantPages-1
+		next := ""
+		if hasMore {
+			next = fmt.Sprintf("cursor-thread-page-%d", p+1)
+		}
+		threadPages = append(threadPages, repliesPage(msgs, hasMore, next))
+	}
+	client.Replies["C012ABC34D"] = map[string][]*slackapi.RepliesResponse{
+		parentTS: threadPages,
+	}
+
+	summary := runCollectorWithStore(t, opts, &MemoryStateStore{})
+	result := summary.Conversations[0]
+
+	if result.Err != nil {
+		t.Fatalf("conversation err = %v, want nil", result.Err)
+	}
+
+	// FR-008's cursor chain: exactly one conversations.replies request per
+	// page — three for this thread — each carrying the previous page's
+	// next_cursor, the parent's ts, and the spec's thread page budget.
+	if got, want := len(client.RepliesCalls), wantPages; got != want {
+		t.Fatalf("replies calls = %d, want %d (one request per thread page, to has_more exhaustion)", got, want)
+	}
+	wantCursors := []string{"", "cursor-thread-page-1", "cursor-thread-page-2"}
+	for i, call := range client.RepliesCalls {
+		if got, want := call.ChannelID, "C012ABC34D"; got != want {
+			t.Errorf("replies call %d channel = %q, want %q", i, got, want)
+		}
+		if got, want := call.ThreadTS, parentTS; got != want {
+			t.Errorf("replies call %d thread ts = %q, want %q (every page of one thread fetch)", i, got, want)
+		}
+		if got, want := call.Limit, threadPageLimit; got != want {
+			t.Errorf("replies call %d limit = %d, want %d (the spec's thread page budget)", i, got, want)
+		}
+		if got, want := call.Cursor, wantCursors[i]; got != want {
+			t.Errorf("replies call %d cursor = %q, want %q (the previous page's next_cursor)", i, got, want)
+		}
+	}
+
+	// Every reply exactly once, in the order the pages served them, with the
+	// parent's own record from history first and the echo never emitted;
+	// history page two's message closes the run — the exhaustion-then-resume
+	// sequencing FR-008 states.
+	wantTSs := []string{"1712150400.000100", parentTS}
+	wantTSs = append(wantTSs, replyTSs...)
+	wantTSs = append(wantTSs, "1712150400.000900")
+	if got := emittedTSs(emitter); !slices.Equal(got, wantTSs) {
+		t.Fatalf("emitted ts = %v, want %v (every reply exactly once in page order, then history page two)", got, wantTSs)
+	}
+	for i, r := range emitter.Records {
+		if !slices.Contains(replyTSs, r.TS) {
+			if r.ThreadTS != nil {
+				t.Errorf("record %d (ts %s) thread_ts = %q, want nil (only thread replies carry a parent)", i, r.TS, *r.ThreadTS)
+			}
+			continue
+		}
+		if r.ThreadTS == nil || *r.ThreadTS != parentTS {
+			t.Errorf("reply record %d (ts %s) thread_ts = %v, want the parent ts %q (FR-006)", i, r.TS, r.ThreadTS, parentTS)
+		}
+	}
+
+	// The walk's counts: one thread fetch — a thread paginated across three
+	// pages is one fetch, not three — two history pages, and every emission.
+	if got, want := result.ThreadsFetched, 1; got != want {
+		t.Errorf("ThreadsFetched = %d, want %d (one fetch per thread walk, not per page)", got, want)
+	}
+	if got, want := result.PagesStreamed, 2; got != want {
+		t.Errorf("PagesStreamed = %d, want %d (the thread's pages are not history pages)", got, want)
+	}
+	if got, want := len(client.HistoryCalls), 2; got != want {
+		t.Errorf("history calls = %d, want %d (the thread walk must not consume history pages)", got, want)
+	}
+	if got, want := result.MessagesEmitted, len(wantTSs); got != want {
+		t.Errorf("MessagesEmitted = %d, want %d (three history messages and the thread's six replies)", got, want)
+	}
+	if got, want := result.NewLastSeenTS, "1712150400.000900"; got != want {
+		t.Errorf("NewLastSeenTS = %q, want %q (history page two's message is the greatest ts)", got, want)
+	}
+	if got, want := result.NewThreadLatest[parentTS], replyTSs[len(replyTSs)-1]; got != want {
+		t.Errorf("NewThreadLatest[%s] = %q, want %q (the thread's greatest reply ts)", parentTS, got, want)
+	}
+	if !summary.StateAdvanced {
+		t.Error("StateAdvanced = false, want true (the walk advanced the checkpoint)")
+	}
+}
+
+// TestCollect_LateReplyReCheck_NewerLatestReplyRefetchesAndEmitsOnlyNewReplies
+// pins US-3 acceptance scenario 2 (FR-007, T031; T028's gate implements it)
+// and runs the story's independent test verbatim: "seed a conversation with
+// two threads, advance only one thread's latest_reply, run the collector,
+// and verify it fetches exactly the updated thread." The conversation's
+// checkpoint sits well past both thread parents, and the history page
+// re-serves both old parents unedited — the loose-Slack shape where
+// re-observation happens at all, and the only place a thread's advancement
+// is visible, because conversations.history never carries thread replies.
+// The advanced thread's parent serves a latest_reply newer than the ts an
+// earlier run staged; the unchanged thread's serves exactly its stored value.
+//
+// The contract, end to end: exactly one conversations.replies call, for the
+// advanced thread's parent alone; only replies beyond the stored
+// latest_reply emit (the parent echo and the old replies stay skipped, so
+// the re-check cannot re-emit what an earlier run archived); the late
+// reply's record carries the parent's thread_ts (SC-003); and the thread's
+// stored entry advances to the late reply's ts while the conversation
+// checkpoint — already past the late reply — stays put. That thread-only
+// advancement is still save-worthy: FR-019's rule keys on any advancement,
+// and promoteConversation guards the checkpoint fields behind a non-empty
+// last_seen_ts, so the save merges the Threads entry alone. (A late reply
+// newer than the checkpoint folds into greatestSeen through the same rule
+// the inline-thread tests pin; this fixture deliberately places the reply
+// below it, the shape where state advances while the checkpoint cannot.)
+func TestCollect_LateReplyReCheck_NewerLatestReplyRefetchesAndEmitsOnlyNewReplies(t *testing.T) {
+	// Fixture ts values — six-digit fractions keep lexicographic order
+	// chronological (research.md Decision 4). The advanced thread's
+	// earlier run emitted its replies through advancedStored and staged
+	// that ts as the thread's latest_reply; advancedNewReply is both the
+	// latest_reply history now serves on that parent and the late reply's
+	// own ts, which is how Slack maintains the field.
+	const (
+		lastSeen          = "1712150400.000500"
+		seededAt          = "2026-12-03T17:30:35Z"
+		advancedParentTS  = "1712140000.000200"
+		advancedOldReply  = "1712140000.000250"
+		advancedStored    = "1712140000.000300"
+		advancedNewReply  = "1712140000.000450"
+		unchangedParentTS = "1712140100.000100"
+		unchangedLatest   = "1712140100.000400"
+	)
+
+	opts := validOptions(t)
+	client := opts.Client.(*FakeSlackClient)
+	emitter := opts.Emitter.(*FakeRecordEmitter)
+
+	advancedParent := pageMessage(advancedParentTS, "the parent whose thread gained a late reply")
+	advancedParent.ReplyCount = 3
+	advancedParent.LatestReply = advancedNewReply
+
+	unchangedParent := pageMessage(unchangedParentTS, "the parent of a quiet thread")
+	unchangedParent.ReplyCount = 2
+	unchangedParent.LatestReply = unchangedLatest
+
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{advancedParent, unchangedParent}, false, ""),
+	}
+
+	// The advanced thread as conversations.replies serves it now: the
+	// parent echo leads, the two replies the earlier run emitted sit at
+	// or before the stored floor, and the late reply follows. Nothing is
+	// seeded for the unchanged thread — the fake fails loudly on an
+	// unseeded fetch, so a gate that leaks would fail the conversation
+	// rather than pass vacuously.
+	threadMsgs := []slackapi.Message{advancedParent} // the parent echo leads the thread
+	for _, ts := range []string{advancedOldReply, advancedStored, advancedNewReply} {
+		reply := pageMessage(ts, "thread reply")
+		reply.ThreadTS = advancedParentTS
+		threadMsgs = append(threadMsgs, reply)
+	}
+	client.Replies["C012ABC34D"] = map[string][]*slackapi.RepliesResponse{
+		advancedParentTS: {repliesPage(threadMsgs, false, "")},
+	}
+
+	store := &MemoryStateStore{}
+	seed := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {
+				LastSeenTS: lastSeen,
+				LastSeenAt: seededAt,
+				Threads: map[string]string{
+					advancedParentTS:  advancedStored,
+					unchangedParentTS: unchangedLatest,
+				},
+			},
+		},
+	}
+	if err := store.Save(seed); err != nil {
+		t.Fatalf("seeding MemoryStateStore: %v", err)
+	}
+
+	summary := runCollectorWithStore(t, opts, store)
+	result := summary.Conversations[0]
+
+	if result.Err != nil {
+		t.Fatalf("conversation err = %v, want nil", result.Err)
+	}
+
+	// FR-007's gate: exactly one conversations.replies call, for the
+	// advanced thread's parent — the independent test's "fetches exactly
+	// the updated thread", with the unchanged parent sharing the page so
+	// the discrimination is observable.
+	if got, want := len(client.RepliesCalls), 1; got != want {
+		t.Fatalf("replies calls = %d, want %d (only the thread whose latest_reply advanced)", got, want)
+	}
+	call := client.RepliesCalls[0]
+	if got, want := call.ThreadTS, advancedParentTS; got != want {
+		t.Errorf("replies call thread ts = %q, want %q (the advanced thread's parent)", got, want)
+	}
+	if got, want := call.Limit, threadPageLimit; got != want {
+		t.Errorf("replies call limit = %d, want %d (the spec's thread page budget)", got, want)
+	}
+	if got, want := call.Cursor, ""; got != want {
+		t.Errorf("replies call cursor = %q, want %q (a fresh thread walk)", got, want)
+	}
+
+	// Only the new replies emit: the re-served parents are skipped as
+	// unchanged history, the parent echo never emits, and the floor at the
+	// stored latest_reply holds back the replies an earlier run archived —
+	// the late reply is the sole emission, stamped with its parent's ts.
+	if got, want := emittedTSs(emitter), []string{advancedNewReply}; !slices.Equal(got, want) {
+		t.Fatalf("emitted ts = %v, want %v (only the reply beyond the stored latest_reply)", got, want)
+	}
+	if r := emitter.Records[0]; r.ThreadTS == nil || *r.ThreadTS != advancedParentTS {
+		t.Errorf("late reply record thread_ts = %v, want the parent ts %q (SC-003: the correct thread_ts)", r.ThreadTS, advancedParentTS)
+	}
+
+	// The walk's counters: one re-check fetch (not per page), one
+	// emission, and the single re-served history page both parents rode in
+	// on.
+	if got, want := result.ThreadsFetched, 1; got != want {
+		t.Errorf("ThreadsFetched = %d, want %d (one re-check fetch)", got, want)
+	}
+	if got, want := result.PagesStreamed, 1; got != want {
+		t.Errorf("PagesStreamed = %d, want %d (the single re-served history page)", got, want)
+	}
+	if got, want := result.MessagesEmitted, 1; got != want {
+		t.Errorf("MessagesEmitted = %d, want %d (the late reply only)", got, want)
+	}
+
+	// The late reply interleaved with later channel messages, so it sits
+	// below the checkpoint: greatestSeen never passes lastSeen, the
+	// checkpoint reports no advancement, and the thread's staging is the
+	// run's only candidate — still a save-worthy advancement.
+	if got := result.NewLastSeenTS; got != "" {
+		t.Errorf("NewLastSeenTS = %q, want empty (the late reply is below the checkpoint; only thread state advanced)", got)
+	}
+	if got, want := len(result.NewThreadLatest), 1; got != want {
+		t.Errorf("NewThreadLatest has %d entries, want %d (the unchanged thread stages nothing)", got, want)
+	}
+	if got, want := result.NewThreadLatest[advancedParentTS], advancedNewReply; got != want {
+		t.Errorf("NewThreadLatest[%s] = %q, want %q (the greatest reply ts emitted past the floor)", advancedParentTS, got, want)
+	}
+	if !summary.StateAdvanced {
+		t.Error("StateAdvanced = false, want true (thread advancement alone is save-worthy)")
+	}
+
+	// What the file would have held: the checkpoint and its diagnostic
+	// timestamp untouched, the advanced thread's entry at the late reply's
+	// ts, the unchanged thread's exactly as seeded.
+	if got, want := store.Writes, 2; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed and the run's save)", got, want)
+	}
+	after, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the run: %v", err)
+	}
+	entry := after.Conversations["C012ABC34D"]
+	if entry == nil {
+		t.Fatal("state after the run has no entry for C012ABC34D")
+	}
+	if got, want := entry.LastSeenTS, lastSeen; got != want {
+		t.Errorf("LastSeenTS = %q, want %q (unchanged; the advancement was thread-only)", got, want)
+	}
+	if got, want := entry.LastSeenAt, seededAt; got != want {
+		t.Errorf("LastSeenAt = %q, want %q (unchanged; the advancement was thread-only)", got, want)
+	}
+	wantThreads := map[string]string{
+		advancedParentTS:  advancedNewReply,
+		unchangedParentTS: unchangedLatest,
+	}
+	if !maps.Equal(entry.Threads, wantThreads) {
+		t.Errorf("Threads = %v, want %v (the advanced thread moved; the unchanged thread did not)", entry.Threads, wantThreads)
+	}
+}
+
+// TestCollect_LateReplyReCheck_UnchangedLatestReplyIsNotRefetched pins US-3
+// acceptance scenario 3 (FR-007's MUST NOT, T031): a thread whose
+// latest_reply has not changed since the last run draws no
+// conversations.replies call. The observed value equals the stored one — the
+// exact boundary of "newer", since the stored value is whatever the previous
+// run itself staged — and the history page re-serves the parent so the gate
+// genuinely runs and holds. No replies pages are seeded: the fake fails
+// loudly on an unseeded fetch, so a regression that re-fetches unchanged
+// threads fails the conversation (and this test) rather than passing
+// vacuously. The run owes nothing else either — the re-served parent is
+// unchanged history, skipped without emission — so no advancement, no save
+// (FR-019), and the stored entry comes back exactly as seeded.
+func TestCollect_LateReplyReCheck_UnchangedLatestReplyIsNotRefetched(t *testing.T) {
+	const (
+		lastSeen     = "1712150400.000500"
+		seededAt     = "2026-12-03T17:30:35Z"
+		parentTS     = "1712140000.000200"
+		storedLatest = "1712140000.000300"
+	)
+
+	opts := validOptions(t)
+	client := opts.Client.(*FakeSlackClient)
+	emitter := opts.Emitter.(*FakeRecordEmitter)
+
+	parent := pageMessage(parentTS, "the parent of a thread whose latest_reply has not changed")
+	parent.ReplyCount = 2
+	parent.LatestReply = storedLatest
+
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{parent}, false, ""),
+	}
+
+	store := &MemoryStateStore{}
+	seed := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {
+				LastSeenTS: lastSeen,
+				LastSeenAt: seededAt,
+				Threads:    map[string]string{parentTS: storedLatest},
+			},
+		},
+	}
+	if err := store.Save(seed); err != nil {
+		t.Fatalf("seeding MemoryStateStore: %v", err)
+	}
+
+	summary := runCollectorWithStore(t, opts, store)
+	result := summary.Conversations[0]
+
+	if result.Err != nil {
+		t.Fatalf("conversation err = %v, want nil", result.Err)
+	}
+
+	// FR-007's MUST NOT: zero conversations.replies calls. ThreadsFetched
+	// stays 0 because the gate holds before any fetch is issued — the
+	// observable difference between "gate held" and "fetched and found
+	// nothing".
+	if got := len(client.RepliesCalls); got != 0 {
+		t.Errorf("replies calls = %d, want 0 (a thread whose latest_reply has not advanced is not re-fetched)", got)
+	}
+	if got, want := result.ThreadsFetched, 0; got != want {
+		t.Errorf("ThreadsFetched = %d, want %d (the gate holds before a fetch is issued)", got, want)
+	}
+	if got := len(emitter.Records); got != 0 {
+		t.Errorf("emitted %d records, want 0 (the re-served parent is skipped as unchanged history)", got)
+	}
+	if got, want := result.PagesStreamed, 1; got != want {
+		t.Errorf("PagesStreamed = %d, want %d (the re-served page still streams)", got, want)
+	}
+	if got := result.NewLastSeenTS; got != "" {
+		t.Errorf("NewLastSeenTS = %q, want empty (nothing advanced)", got)
+	}
+	if got := len(result.NewThreadLatest); got != 0 {
+		t.Errorf("NewThreadLatest has %d entries, want 0 (nothing staged)", got)
+	}
+	if summary.StateAdvanced {
+		t.Error("StateAdvanced = true, want false (no advancement means no save)")
+	}
+	if got, want := store.Writes, 1; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed only; the run must not save)", got, want)
+	}
+
+	// What the file would have held: the entry exactly as seeded.
+	after, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the run: %v", err)
+	}
+	entry := after.Conversations["C012ABC34D"]
+	if entry == nil {
+		t.Fatal("state after the run has no entry for C012ABC34D")
+	}
+	if got, want := entry.LastSeenTS, lastSeen; got != want {
+		t.Errorf("LastSeenTS = %q, want %q (unchanged)", got, want)
+	}
+	if got, want := entry.LastSeenAt, seededAt; got != want {
+		t.Errorf("LastSeenAt = %q, want %q (unchanged)", got, want)
+	}
+	if got, want := len(entry.Threads), 1; got != want {
+		t.Errorf("Threads has %d entries, want %d", got, want)
+	}
+	if got, want := entry.Threads[parentTS], storedLatest; got != want {
+		t.Errorf("Threads[%s] = %q, want %q (unchanged)", parentTS, got, want)
+	}
+}
+
+// TestCollect_LateReplyReCheck_ThreadNotFoundIsNoOp pins the spec's
+// deleted-parent edge case through the FR-007 re-check path (T031; T029
+// implemented the behavior): a thread parent deleted between history
+// pagination and the conversations.replies call — Slack answering
+// thread_not_found or message_not_found — MUST be a no-op that continues
+// without error. The parent's latest_reply advances past the stored value so
+// the re-check fetch is genuinely issued, the fake answers with the
+// not-found error in the shape pkg/slackapi's classifier builds
+// (*slackapi.NotFoundError, the production form), and a genuinely new
+// message after the parent on the same page proves history pagination
+// resumes once the no-op returns. The no-op's observable shape: the
+// conversation succeeds, nothing from the thread emits or stages, and the
+// thread's stored latest_reply stays at its pre-run value while the
+// checkpoint moves with the page's new message — the save that follows is
+// the history advancement's, not the thread's.
+func TestCollect_LateReplyReCheck_ThreadNotFoundIsNoOp(t *testing.T) {
+	// The two parent-gone signals the edge case names, in the
+	// NotFoundError form the real client's classifier builds.
+	tests := []struct {
+		name         string
+		resourceType string
+	}{
+		{name: "ThreadNotFound", resourceType: "thread"},
+		{name: "MessageNotFound", resourceType: "message"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const (
+				lastSeen       = "1712150400.000500"
+				parentTS       = "1712140000.000200"
+				storedLatest   = "1712140000.000300"
+				observedLatest = "1712140000.000450"
+				newMessageTS   = "1712150400.000600"
+			)
+
+			opts := validOptions(t)
+			client := opts.Client.(*FakeSlackClient)
+			emitter := opts.Emitter.(*FakeRecordEmitter)
+
+			parent := pageMessage(parentTS, "the parent Slack deleted before the re-check fetched it")
+			parent.ReplyCount = 2
+			parent.LatestReply = observedLatest
+
+			client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+				historyPage([]slackapi.Message{
+					parent,
+					pageMessage(newMessageTS, "a message after the parent, still collected"),
+				}, false, ""),
+			}
+			client.RepliesErrors["C012ABC34D"] = map[string][]error{
+				parentTS: {&slackapi.NotFoundError{ResourceType: tt.resourceType, ResourceID: parentTS}},
+			}
+
+			store := &MemoryStateStore{}
+			seed := &CollectorState{
+				Conversations: map[string]*ConversationState{
+					"C012ABC34D": {
+						LastSeenTS: lastSeen,
+						LastSeenAt: "2026-12-03T17:30:35Z",
+						Threads:    map[string]string{parentTS: storedLatest},
+					},
+				},
+			}
+			if err := store.Save(seed); err != nil {
+				t.Fatalf("seeding MemoryStateStore: %v", err)
+			}
+
+			summary := runCollectorWithStore(t, opts, store)
+			result := summary.Conversations[0]
+
+			if result.Err != nil {
+				t.Fatalf("conversation err = %v, want nil (a deleted parent is a no-op, not a failure)", result.Err)
+			}
+
+			// The re-check fired — the advanced latest_reply passed the
+			// gate — and the fetch came back with the injected not-found
+			// error, which the walk consumed as a no-op.
+			if got, want := len(client.RepliesCalls), 1; got != want {
+				t.Fatalf("replies calls = %d, want %d (the re-check fired before the parent vanished)", got, want)
+			}
+			if client.RepliesCalls[0].Err == nil {
+				t.Errorf("replies call err = nil, want the injected not-found error (the no-op consumed a failed fetch)")
+			}
+			if got, want := result.ThreadsFetched, 1; got != want {
+				t.Errorf("ThreadsFetched = %d, want %d (the fetch was issued)", got, want)
+			}
+
+			// History pagination resumed: the page's new message emits —
+			// the sole emission, because the vanished thread yields
+			// nothing.
+			if got, want := emittedTSs(emitter), []string{newMessageTS}; !slices.Equal(got, want) {
+				t.Fatalf("emitted ts = %v, want %v (the page's new message only; the vanished thread yields nothing)", got, want)
+			}
+			if got, want := result.MessagesEmitted, 1; got != want {
+				t.Errorf("MessagesEmitted = %d, want %d (the new message only)", got, want)
+			}
+			if got, want := result.PagesStreamed, 1; got != want {
+				t.Errorf("PagesStreamed = %d, want %d (the walk finished the page)", got, want)
+			}
+
+			// The conversation advances only through history: the
+			// checkpoint moves to the new message while the thread stages
+			// nothing.
+			if got, want := result.NewLastSeenTS, newMessageTS; got != want {
+				t.Errorf("NewLastSeenTS = %q, want %q (history advanced; the thread did not)", got, want)
+			}
+			if got := len(result.NewThreadLatest); got != 0 {
+				t.Errorf("NewThreadLatest has %d entries, want 0 (the vanished thread stages nothing)", got)
+			}
+			if !summary.StateAdvanced {
+				t.Error("StateAdvanced = false, want true (the history advancement is save-worthy)")
+			}
+			if got, want := store.Writes, 2; got != want {
+				t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed and the run's save)", got, want)
+			}
+
+			// What the file would have held: the checkpoint moved with the
+			// new message, and the thread's stored latest_reply is exactly
+			// as seeded — the no-op left no trace on the thread's state.
+			after, err := store.Load()
+			if err != nil {
+				t.Fatalf("store.Load() after the run: %v", err)
+			}
+			entry := after.Conversations["C012ABC34D"]
+			if entry == nil {
+				t.Fatal("state after the run has no entry for C012ABC34D")
+			}
+			if got, want := entry.LastSeenTS, newMessageTS; got != want {
+				t.Errorf("LastSeenTS = %q, want %q (the new message advanced the checkpoint)", got, want)
+			}
+			if got, want := len(entry.Threads), 1; got != want {
+				t.Errorf("Threads has %d entries, want %d (no phantom thread entry)", got, want)
+			}
+			if got, want := entry.Threads[parentTS], storedLatest; got != want {
+				t.Errorf("Threads[%s] = %q, want %q (a deleted parent is a no-op without state change)", parentTS, got, want)
+			}
+		})
+	}
+}
+
+// TestCollect_LateReplyReCheck_MalformedLatestReplyTreatedAsNewer pins the
+// spec's malformed-wire edge case (T031; T028's gate implements it): a
+// latest_reply that does not match ^[0-9]+\.[0-9]+$ cannot be proven
+// unchanged, so the collector MUST treat it as newer than stored, re-check
+// the thread, and MUST NOT crash the run — the run completing below, with a
+// summary and no conversation error, is that no-crash assertion. Two wire
+// shapes fail the pattern: a garbage string, and an absent value (the
+// omitempty field Slack leaves off). The re-check that follows behaves like
+// any other: the stored latest_reply — never the malformed observation — is
+// the emission floor, the staged advancement is the greatest reply ts
+// actually emitted (a validated ts), and the malformed value never reaches
+// the state file in any field (data-model validation rules: garbage is
+// never persisted).
+func TestCollect_LateReplyReCheck_MalformedLatestReplyTreatedAsNewer(t *testing.T) {
+	tests := []struct {
+		name        string
+		latestReply string
+	}{
+		{name: "GarbageString", latestReply: "not-a-slack-ts"},
+		{name: "AbsentEmptyString", latestReply: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const (
+				lastSeen     = "1712150400.000500"
+				parentTS     = "1712140000.000200"
+				storedLatest = "1712140000.000300"
+				newReplyTS   = "1712140000.000450"
+			)
+
+			opts := validOptions(t)
+			client := opts.Client.(*FakeSlackClient)
+			emitter := opts.Emitter.(*FakeRecordEmitter)
+
+			parent := pageMessage(parentTS, "the parent carrying a malformed latest_reply")
+			parent.ReplyCount = 2
+			parent.LatestReply = tt.latestReply
+
+			client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+				historyPage([]slackapi.Message{parent}, false, ""),
+			}
+
+			// The thread's actual contents: the parent echo, the replies
+			// an earlier run emitted through the stored floor, and one
+			// reply beyond it. The malformed observation selects none of
+			// this — the stored floor governs what emits.
+			threadMsgs := []slackapi.Message{parent} // the parent echo leads the thread
+			for _, ts := range []string{"1712140000.000250", storedLatest, newReplyTS} {
+				reply := pageMessage(ts, "thread reply")
+				reply.ThreadTS = parentTS
+				threadMsgs = append(threadMsgs, reply)
+			}
+			client.Replies["C012ABC34D"] = map[string][]*slackapi.RepliesResponse{
+				parentTS: {repliesPage(threadMsgs, false, "")},
+			}
+
+			store := &MemoryStateStore{}
+			seed := &CollectorState{
+				Conversations: map[string]*ConversationState{
+					"C012ABC34D": {
+						LastSeenTS: lastSeen,
+						LastSeenAt: "2026-12-03T17:30:35Z",
+						Threads:    map[string]string{parentTS: storedLatest},
+					},
+				},
+			}
+			if err := store.Save(seed); err != nil {
+				t.Fatalf("seeding MemoryStateStore: %v", err)
+			}
+
+			summary := runCollectorWithStore(t, opts, store)
+			result := summary.Conversations[0]
+
+			if result.Err != nil {
+				t.Fatalf("conversation err = %v, want nil (a malformed latest_reply must not crash the run)", result.Err)
+			}
+
+			// Treated as newer: the re-check fired — one
+			// conversations.replies call for the parent, despite the
+			// observation being unparseable.
+			if got, want := len(client.RepliesCalls), 1; got != want {
+				t.Fatalf("replies calls = %d, want %d (a malformed latest_reply triggers the re-check)", got, want)
+			}
+			if got, want := result.ThreadsFetched, 1; got != want {
+				t.Errorf("ThreadsFetched = %d, want %d (the re-check was issued)", got, want)
+			}
+
+			// Only the reply beyond the stored floor emits; the floor is
+			// the stored latest_reply, never the malformed observation.
+			if got, want := emittedTSs(emitter), []string{newReplyTS}; !slices.Equal(got, want) {
+				t.Fatalf("emitted ts = %v, want %v (only the reply beyond the stored latest_reply)", got, want)
+			}
+			if got, want := result.MessagesEmitted, 1; got != want {
+				t.Errorf("MessagesEmitted = %d, want %d (the new reply only)", got, want)
+			}
+
+			// The staged advancement is the emitted reply's validated ts —
+			// the value the state file will hold — and the checkpoint
+			// stays put, the late reply sitting below it.
+			if got, want := len(result.NewThreadLatest), 1; got != want {
+				t.Errorf("NewThreadLatest has %d entries, want %d (only the re-checked thread)", got, want)
+			}
+			if got, want := result.NewThreadLatest[parentTS], newReplyTS; got != want {
+				t.Errorf("NewThreadLatest[%s] = %q, want %q (the greatest emitted reply ts, a validated one)", parentTS, got, want)
+			}
+			if got := result.NewLastSeenTS; got != "" {
+				t.Errorf("NewLastSeenTS = %q, want empty (the late reply is below the checkpoint)", got)
+			}
+			if !summary.StateAdvanced {
+				t.Error("StateAdvanced = false, want true (the thread advanced past its stored floor)")
+			}
+			if got, want := store.Writes, 2; got != want {
+				t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed and the run's save)", got, want)
+			}
+
+			// What the file would have held: the thread's entry at the
+			// emitted reply's ts, and the malformed observation absent —
+			// from the entry, and from the marshaled state anywhere.
+			after, err := store.Load()
+			if err != nil {
+				t.Fatalf("store.Load() after the run: %v", err)
+			}
+			entry := after.Conversations["C012ABC34D"]
+			if entry == nil {
+				t.Fatal("state after the run has no entry for C012ABC34D")
+			}
+			if got, want := entry.Threads[parentTS], newReplyTS; got != want {
+				t.Errorf("Threads[%s] = %q, want %q (the emitted reply's ts, never the malformed observation)", parentTS, got, want)
+			}
+			if got, want := entry.LastSeenTS, lastSeen; got != want {
+				t.Errorf("LastSeenTS = %q, want %q (unchanged; the late reply is below the checkpoint)", got, want)
+			}
+			marshaled, err := json.Marshal(after)
+			if err != nil {
+				t.Fatalf("marshaling the loaded state: %v", err)
+			}
+			if tt.latestReply != "" && bytes.Contains(marshaled, []byte(tt.latestReply)) {
+				t.Errorf("marshaled state contains the malformed latest_reply %q, want it absent (malformed values are never persisted)", tt.latestReply)
+			}
+		})
 	}
 }
 
