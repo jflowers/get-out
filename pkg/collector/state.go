@@ -291,6 +291,37 @@ func (s *CollectorState) promoteConversation(id, lastSeenTS, lastSeenAt string, 
 	}
 }
 
+// promoteUsers merges staged user advancements into s — the user-side half
+// of the promote-after-success staging pattern (FR-013, FR-015, T033). Each
+// staged entry carries a user ID and the updated timestamp of a snapshot
+// the run successfully emitted through the UserEmitter seam; the merge
+// creates a user the checkpoint does not track yet — the first snapshot's
+// entry, the same first-successful-emission rule a conversation's entry
+// follows — and moves a tracked user's value only forward, the same
+// never-backward rule promoteConversation applies to LastSeenTS, because
+// Updated is monotonically increasing per the spec assumption. The
+// emission gate already guarantees every staged value advanced past the
+// value the run loaded, so the guard is defense in depth against a caller
+// promoting twice or out of order, not a second gate the walk depends on.
+//
+// The method mutates only the in-memory state — persistence is the
+// caller's single save-if-advanced write, never a per-user one, exactly
+// like promoteConversation.
+func (s *CollectorState) promoteUsers(staged UserState) {
+	if len(staged) == 0 {
+		return
+	}
+	if s.Users == nil {
+		s.Users = make(UserState, len(staged))
+	}
+	for _, id := range sortedKeys(staged) {
+		if existing, ok := s.Users[id]; ok && existing >= staged[id] {
+			continue
+		}
+		s.Users[id] = staged[id]
+	}
+}
+
 // MarshalJSON implements json.Marshaler so the reserved "users" key and the
 // conversation keys serialize into one flat JSON object (FR-012,
 // data-model.md): each Conversations entry becomes a top-level key holding

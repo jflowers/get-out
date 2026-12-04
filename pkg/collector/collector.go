@@ -56,7 +56,12 @@
 // limiter at Tier 4 once the scope has drained — and a snapshot is
 // emitted only when a user's updated timestamp advances (FR-015). A
 // per-user fetch or emission failure is recorded and skipped: profile
-// refresh never fails the run's message collection.
+// refresh never fails the run's message collection. Each emitted
+// snapshot stages its user's advanced timestamp and is promoted through
+// the same promote-after-success discipline the conversation checkpoints
+// follow — emit-before-advance, so a failed snapshot leaves the user's
+// checkpoint unchanged for the next run to re-attempt, and a run whose
+// only change was a profile still saves while an empty one does not.
 //
 // A re-run with no new messages, edits, replies, or profile changes
 // emits zero records and leaves the state file byte-equal (FR-019).
@@ -207,7 +212,13 @@ type RecordEmitter interface {
 // through its own seam rather than the record schema. The interface exists
 // so the ingest receiver (#24) can choose a distinct user path, multiplex
 // users through RecordEmitter with a sentinel conversation ID, or defer
-// user ingest entirely, without forcing a collector rewrite.
+// user ingest entirely, without forcing a collector rewrite. The
+// collector's own wiring is the companion seam: the raw-record schema at
+// version 1 is messages-only (FR-009's validation cannot honestly carry a
+// profile — no ts, no text, no message content to hash), so the collector
+// never fabricates message-shaped user records; a caller wanting one
+// record-shaped transport adapts EmitUser onto its own receiver, which is
+// exactly the wiring decision the seam keeps out of the collector.
 //
 // Emission is change-gated (FR-015): EmitUser is called only for a user
 // whose fetched Updated timestamp is newer than the stored value, so a run
@@ -301,8 +312,8 @@ type Collector struct {
 	// userEmitter is where user profile snapshots are sent — the
 	// optional companion to emitter (FR-015). It is nil when no user
 	// snapshot surface is wired: the refresh still fetches profiles and
-	// counts them but emits nothing, the same way a nil Redactor means
-	// redaction is unconfigured (FR-011).
+	// counts them but emits nothing and stages no advancement, the same
+	// way a nil Redactor means redaction is unconfigured (FR-011).
 	userEmitter UserEmitter
 
 	// configDir is the configuration root Options carried — the resolved
@@ -359,9 +370,14 @@ type Options struct {
 	// no user snapshot surface is wired — the collector still refreshes
 	// profiles for the encountered ∪ state-tracked set but has nowhere
 	// to send snapshots — mirroring how a nil Redactor means redaction
-	// is unconfigured. The seam exists so a caller can defer user
-	// ingest (contracts/collector.md, UserEmitter) without a collector
-	// rewrite.
+	// is unconfigured. Deferring is total: nothing emits, so nothing
+	// stages and no user checkpoint advances, which means wiring an
+	// emitter later emits the then-current snapshot of every observed
+	// user rather than finding interim changes already marked seen. The
+	// seam exists so a caller can defer user ingest, keep a distinct
+	// user path, or multiplex onto a record-shaped transport behind an
+	// EmitUser adapter (contracts/collector.md, UserEmitter) without a
+	// collector rewrite.
 	UserEmitter UserEmitter
 
 	// Redactor applies the redaction pipeline when configured; nil emits
@@ -482,11 +498,15 @@ const threadPageLimit = 200
 // exception and follows the global auth fail-fast above — the run aborts
 // before the save with every advancement discarded — and a cancelled
 // context ends the refresh at the next user boundary without per-user
-// errors. The user side of the checkpoint — advancing state.Users after
-// a successful emission — is the User Story 4 wiring task that follows
-// (T033); until it lands the gate compares against the values the run
-// loaded, and the refresh's observable effects are the summary counters,
-// the emitted snapshots, and the skipped-user errors.
+// errors. A successfully emitted snapshot stages its user's advanced
+// updated timestamp, and Run promotes that staging into the run's
+// in-memory state beside the conversation promotions — emit-before-
+// advance (FR-015): a user's stored value moves only after the snapshot
+// was accepted, so a failed fetch or emission leaves the checkpoint
+// unchanged and the next run re-attempts it, and an aborted run promotes
+// nothing. User advancement counts toward StateAdvanced, so a run whose
+// only change was a profile still saves — and an empty one still does
+// not (FR-019).
 //
 // The walk reads the checkpoint — oldest derives from each conversation's
 // LastSeenTS — and reports the advancement candidate it reached on each
@@ -496,9 +516,11 @@ const threadPageLimit = 200
 // research.md Decision 8): it promotes a completed conversation's
 // candidate and thread staging into the run's in-memory state
 // (promote-after-success — a conversation that failed mid-walk reports no
-// candidate and has its thread staging discarded), and after every
-// conversation it persists that state once, atomically, only when
-// something advanced — a checkpoint or a thread's latest_reply. An empty
+// candidate and has its thread staging discarded), it promotes the user
+// staging the profile refresh staged once the scope has drained, and it
+// persists that state once, atomically, after every conversation only
+// when something advanced — a checkpoint, a thread's latest_reply, or a
+// user's updated timestamp. An empty
 // run never touches the file, which is what keeps it byte-equal (SC-002),
 // and an aborted run returns before the save, so no checkpoint moves.
 // StateAdvanced aggregates those candidates, so a summary always tells an
@@ -607,17 +629,35 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 	}
 
 	// User profile refresh (FR-015): after the scope drains and before
-	// the save, so the user side of the checkpoint can join the same
-	// single write once its advancement lands (T033). Per-user failures
-	// join failed without failing the run; an auth failure aborts
-	// through the same global fail-fast the conversation loop applies,
-	// before any state is written.
-	userSkipped, userAbort := c.refreshUsers(ctx, state, encountered, summary)
+	// the save, so the user side of the checkpoint joins the same single
+	// write as the conversation promotions. Per-user failures join
+	// failed without failing the run; an auth failure aborts through
+	// the same global fail-fast the conversation loop applies, before
+	// any state is written — the staged user advancements die with the
+	// run, never promoted, never saved.
+	userStaged, userSkipped, userAbort := c.refreshUsers(ctx, state, encountered, summary)
 	if userAbort != nil {
 		failed = append(failed, userAbort)
 		return abortRun(summary, failed, userAbort)
 	}
 	failed = append(failed, userSkipped...)
+
+	// Promote-after-success, the user side (FR-015, T033): every staged
+	// entry is one snapshot the refresh successfully emitted, so
+	// promoting them here — beside the conversation promotions, ahead of
+	// the single save — is what makes a profile change durable, and
+	// staging only after a successful emission is what keeps it honest:
+	// a user whose fetch or emission failed is absent from the staging
+	// and re-attempts next run from the unchanged checkpoint. A run
+	// whose only advancement was a profile change — no new messages, no
+	// thread replies — still saves and reports StateAdvanced, and the
+	// advanced user checkpoint is what keeps the next run from
+	// re-emitting the same snapshot (SC-007's next-run observation made
+	// durable).
+	if len(userStaged) > 0 {
+		state.promoteUsers(userStaged)
+		summary.StateAdvanced = true
+	}
 
 	// Save-if-advanced (FR-013, FR-019, SC-002): the run persists its
 	// in-memory state once, atomically, after every conversation — never
@@ -701,18 +741,34 @@ func abortRun(summary *RunSummary, failed []error, cause error) (*RunSummary, er
 // already reported their interruptions through the conversation results
 // and a cancelled refresh is one of those, not a user failure. The
 // interruption keeps Run's shape — the scope has drained, completed
-// conversations still save, and the users the refresh did not reach
-// simply rejoin the next run's set (research.md Decision 8).
+// conversations still save, the snapshots emitted before the
+// interruption are staged and promote with them, and the users the
+// refresh did not reach simply rejoin the next run's set (research.md
+// Decision 8).
 //
-// The walk does not advance state.Users (T032/T033 split): the gate
-// compares fetched Updated values against the values the run loaded,
-// so within one run a user emits at most one snapshot. The advancement
-// — recording the emitted timestamp, promoting it only after successful
-// emission, and dropping a user_not_found user from the tracked set —
-// is the User Story 4 wiring task that follows (T033); until it lands,
-// the refresh's observable effects are the summary counters, the
-// emitted snapshots, and the skipped errors.
-func (c *Collector) refreshUsers(ctx context.Context, state *CollectorState, encountered map[string]struct{}, summary *RunSummary) (skipped []error, abort error) {
+// The walk stages its advancements instead of advancing state (T033):
+// state is read-only through the refresh — the gate compares fetched
+// Updated values against the values the run loaded, so within one run a
+// user emits at most one snapshot — and each successful emission stages
+// the user's advanced timestamp in the returned UserState, which Run
+// promotes beside the conversation staging once the refresh completes
+// without an abort. Emit-before-advance holds per user: a failed fetch
+// or emission stages nothing, leaves the stored value untouched, and
+// the next run re-attempts the snapshot — user_not_found included,
+// which research.md Decision 2 keeps as record-skip-retry rather than a
+// drop from the tracked set. A user fetched with no UserEmitter wired
+// emits nothing and stages nothing: deferring user ingest defers its
+// checkpoint too, so wiring an emitter later emits the then-current
+// snapshot of every observed user rather than finding interim changes
+// already marked seen.
+func (c *Collector) refreshUsers(ctx context.Context, state *CollectorState, encountered map[string]struct{}, summary *RunSummary) (staged UserState, skipped []error, abort error) {
+	// staged is the user-side staging (T033): one entry per snapshot the
+	// refresh successfully emits, promoted by Run after the walk
+	// completes — the same stage-then-promote discipline the
+	// conversation results carry their NewLastSeenTS and NewThreadLatest
+	// through.
+	staged = make(UserState)
+
 	// The refresh set: every user the walks observed this run plus every
 	// user the checkpoint already tracks — FR-015's union. A tracked user
 	// who authored nothing this run still refreshes, because profiles
@@ -746,7 +802,7 @@ func (c *Collector) refreshUsers(ctx context.Context, state *CollectorState, enc
 			// the run rather than isolating to this user. The walk
 			// returns the raw error; Run wraps it as the abort cause.
 			if IsAuthError(err) {
-				return skipped, err
+				return staged, skipped, err
 			}
 			// Any other failure — user_not_found (the user left the
 			// workspace since the checkpoint tracked them), an
@@ -779,8 +835,15 @@ func (c *Collector) refreshUsers(ctx context.Context, state *CollectorState, enc
 			continue
 		}
 		summary.UsersEmitted++
+		// Emit-before-advance (FR-015, T033): the checkpoint moves only
+		// after the snapshot was accepted, and it moves into staging —
+		// state stays read-only until Run promotes — so the single
+		// save-if-advanced write persists it with the conversation
+		// promotions. A user whose emission failed above never reaches
+		// this assignment; the next run re-attempts the snapshot.
+		staged[id] = user.Updated
 	}
-	return skipped, nil
+	return staged, skipped, nil
 }
 
 // recordEncounteredUser adds one observed message author to the run's

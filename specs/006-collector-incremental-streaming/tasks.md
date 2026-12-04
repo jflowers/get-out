@@ -143,11 +143,11 @@ All paths are repo-relative. New package is `pkg/collector/`; CLI wiring is `int
 ### Implementation for User Story 4
 
 - [x] T032 [US4] Implement user refresh set: each run fetches `users.info` for `encountered_this_run ∪ state.Users` deduplicated, sequentially through the shared limiter at Tier 4 (600ms), and emits a user snapshot only when `fetched.Updated > stored[uid]`; per-user fetch errors (`user_not_found`, API errors) are recorded/skipped and do not abort message collection in `pkg/collector/collector.go`
-- [ ] T033 [US4] Wire user emission surface: multiplex through `RecordEmitter` or companion `UserEmitter` seam so the collector does not force a future ingest rewrite; `state.Users` map is advanced only after successful emission and promoted with per-conversation staging in `pkg/collector/collector.go`
+- [x] T033 [US4] Wire user emission surface: multiplex through `RecordEmitter` or companion `UserEmitter` seam so the collector does not force a future ingest rewrite; `state.Users` map is advanced only after successful emission and promoted with per-conversation staging in `pkg/collector/collector.go`
 
 ### Tests for User Story 4
 
-- [ ] T034 [US4] Add user-refresh tests: full state-tracked set is fetched (encountered + state users), emission gated on `updated` advancing, unchanged users emit nothing, and per-user `users.info` failure does not abort message collection in `pkg/collector/collector_test.go`
+- [x] T034 [US4] Add user-refresh tests: full state-tracked set is fetched (encountered + state users), emission gated on `updated` advancing, unchanged users emit nothing, and per-user `users.info` failure does not abort message collection in `pkg/collector/collector_test.go`
 
 **Checkpoint**: Profile changes are observed in the next run without a separate `discover` command — SC-007 passes with fake client.
 
