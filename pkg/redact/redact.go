@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 	"unicode/utf8"
 
@@ -210,6 +211,28 @@ func WithMaxTextBytes(bytes int) Option {
 	}
 }
 
+// isNilClassifier reports whether classifier is nil in any form: the untyped
+// nil interface (classifier == nil) or a typed nil concrete value boxed as
+// Classifier — for example (*GuardianClassifier)(nil). The plain == nil
+// comparison misses the typed-nil form: the interface value is non-nil while
+// the concrete pointer inside it is nil, so construction would succeed and
+// the first RedactBatch would panic on r.classifier.Classify instead of
+// failing closed with (nil, error) as MR-FR-005 requires. Reflection on the
+// boxed concrete value closes the bypass for every Classifier
+// implementation whose nilable kind (pointer, func, map, slice, channel, or
+// unsafe pointer) can hide behind a non-nil interface.
+func isNilClassifier(classifier Classifier) bool {
+	if classifier == nil {
+		return true
+	}
+	switch rv := reflect.ValueOf(classifier); rv.Kind() {
+	case reflect.Ptr, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan, reflect.UnsafePointer:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 // NewRedactor creates a Redactor that classifies message texts with the
 // given Classifier and carries the default model identifier
 // (granite-guardian:8b) and the system clock for output-record provenance.
@@ -221,16 +244,20 @@ func WithMaxTextBytes(bytes int) Option {
 //
 // The classifier MUST NOT be nil — a nil Classifier would panic on the first
 // batch instead of failing closed — so NewRedactor returns an error and no
-// Redactor rather than constructing a broken one. The clock MUST NOT be nil
-// either: a nil clock injected through WithClock would panic inside the
-// first classified_at stamp, so NewRedactor rejects it too. Batch-tuning
+// Redactor rather than constructing a broken one. That includes a typed nil
+// boxed as Classifier, such as (*GuardianClassifier)(nil) from a caller that
+// ignored NewGuardianClassifier's error: isNilClassifier inspects the
+// concrete value behind the interface with reflection, so a nil pointer
+// hiding inside a non-nil interface is rejected the same way. The clock MUST
+// NOT be nil either: a nil clock injected through WithClock would panic inside
+// the first classified_at stamp, so NewRedactor rejects it too. Batch-tuning
 // overrides MUST be positive: NewRedactor also returns an error for a non-positive
 // chunk size, classify timeout, or max text bytes, which would otherwise
 // make the chunk loop spin forever, expire instantly, or truncate every
 // text to nothing. The errors are static text and carry no message content
 // (MR-FR-001 error sanitization).
 func NewRedactor(classifier Classifier, opts ...Option) (*Redactor, error) {
-	if classifier == nil {
+	if isNilClassifier(classifier) {
 		return nil, errors.New("redact: classifier must not be nil")
 	}
 	r := &Redactor{
