@@ -40,7 +40,11 @@
 // pagination is independently cursor-driven to exhaustion (FR-006,
 // FR-008). Old threads are re-checked whenever latest_reply advances
 // past the stored value, compared as Slack ts strings, so late
-// replies to old parents are not missed (FR-007).
+// replies to old parents are not missed (FR-007). A thread whose
+// parent was deleted between history pagination and the inline fetch
+// — thread_not_found or message_not_found from conversations.replies
+// — is a no-op: skipped without error and without state change (spec
+// edge case).
 //
 // Edits append new revisions — same ts, different content_sha256,
 // newer collected_at — and deletes append deleted tombstones; the raw
@@ -161,7 +165,12 @@ type SlackClient interface {
 
 	// GetConversationReplies returns one page of conversations.replies for
 	// the thread rooted at threadTS in channelID. The collector follows
-	// NextCursor until HasMore is false (FR-008).
+	// NextCursor until HasMore is false (FR-008). A return error carrying
+	// the deleted-parent signal — thread_not_found or message_not_found,
+	// the parent deleted between history pagination and this call — is a
+	// no-op: the collector skips the thread and resumes history pagination
+	// without failing the conversation (spec edge case). Every other error
+	// follows the per-conversation failure contract above.
 	GetConversationReplies(ctx context.Context, channelID, threadTS string, opts *slackapi.RepliesOptions) (*slackapi.RepliesResponse, error)
 
 	// GetUserInfo returns the user profile for userID, including the
@@ -872,8 +881,20 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 // emitted nothing new stages nothing, which keeps the unchanged-thread
 // re-run free of state writes.
 //
-// Any failure — a fetch, record-construction, or emit error — fails
-// only this conversation, exactly like a history failure: the error
+// A deleted parent is a no-op (spec thread edge case): the parent existed
+// when history served it — reply_count or reply_users was right there on
+// the page — but is gone by the time the thread is fetched, and Slack
+// answers with thread_not_found or message_not_found. The walk treats
+// that response as though the thread had nothing to yield: no error, no
+// emission, no staging, and history pagination resumes. The return also
+// discards any partial advancement from earlier pages of the same fetch,
+// matching the promote-after-success discipline — a thread whose fetch
+// did not run to exhaustion promotes nothing, and the next run
+// re-fetches it at-least-once from the prior floor.
+//
+// Any failure other than the deleted-parent no-op — a fetch,
+// record-construction, or emit error — fails only this conversation,
+// exactly like a history failure: the error
 // returns as a *ConversationError carrying the conversations.replies
 // operation, the walk stops without promoting, and the next run
 // re-fetches the thread at-least-once (FR-013). result accumulates
@@ -921,6 +942,17 @@ func (c *Collector) fetchAndEmitThread(ctx context.Context, conversationID, pare
 			Cursor: cursor,
 		})
 		if err != nil {
+			// Deleted-parent no-op (spec thread edge case):
+			// thread_not_found or message_not_found means the parent was
+			// deleted between history pagination and this fetch. No error,
+			// no emission, no staging — history pagination resumes as
+			// though the thread had nothing to yield. The empty return
+			// also discards partial advancement from earlier pages of this
+			// fetch (FR-013 promote-after-success: the next run re-fetches
+			// at-least-once).
+			if isDeletedParentResponse(err) {
+				return "", nil
+			}
 			return "", &ConversationError{
 				ConversationID: conversationID,
 				Op:             OpConversationReplies,
@@ -1066,6 +1098,59 @@ func laterSlackTS(a, b string) string {
 		return b
 	}
 	return a
+}
+
+// The ResourceType values pkg/slackapi's classifyError assigns to the
+// thread_not_found and message_not_found Slack codes — the two codes that
+// mean a thread's parent is gone. pkg/slackapi does not export them, so
+// this package mirrors the literals the same way teamIDPattern mirrors
+// rawrecord's idPattern and state.go mirrors pkg/config's patterns: each
+// package restates the externally defined contract it depends on at its
+// own boundary rather than reaching into another package's internals.
+const (
+	notFoundResourceThread  = "thread"
+	notFoundResourceMessage = "message"
+)
+
+// isDeletedParentResponse reports whether err carries the deleted-parent
+// signal the spec's thread edge case names: conversations.replies
+// surfacing — as thread_not_found or message_not_found — that the thread's
+// parent no longer exists, because it was deleted between history
+// pagination and the inline fetch. fetchAndEmitThread treats such a
+// response as a no-op and resumes history pagination without error.
+//
+// The classification is deliberately narrower than IsNotFoundError: that
+// classifier also covers channel_not_found and user_not_found, which from
+// a replies call are conversation-level conditions — a channel that
+// vanished mid-walk must surface as this conversation's failure under
+// FR-013, not be silently skipped the way a deleted thread parent is.
+// Only the two parent-gone codes are the no-op. Like this package's
+// exported classifiers, the check walks the full error chain; the
+// per-link predicate below inspects only the immediate error, the same
+// immediate-type contract the slackapi classifiers it complements follow.
+func isDeletedParentResponse(err error) bool {
+	return anyChainLink(err, isDeletedParentSignal)
+}
+
+// isDeletedParentSignal classifies one error-chain link for
+// isDeletedParentResponse. pkg/slackapi's classifyError builds a
+// *slackapi.NotFoundError with ResourceType thread or message from the two
+// parent-gone Slack codes — what the real client returns — while a fake
+// or an unwrapped transport may surface the *slackapi.APIError carrying
+// the code directly, so both shapes classify. It inspects only the
+// immediate error and never unwraps: anyChainLink owns the walk.
+func isDeletedParentSignal(err error) bool {
+	notFound, ok := err.(*slackapi.NotFoundError)
+	if ok {
+		return notFound.ResourceType == notFoundResourceThread ||
+			notFound.ResourceType == notFoundResourceMessage
+	}
+	apiErr, ok := err.(*slackapi.APIError)
+	if !ok {
+		return false
+	}
+	return apiErr.Code == slackapi.ErrCodeThreadNotFound ||
+		apiErr.Code == slackapi.ErrCodeMessageNotFound
 }
 
 // buildMessageRecord maps one observed Slack message onto its complete

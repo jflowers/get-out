@@ -123,12 +123,12 @@ All paths are repo-relative. New package is `pkg/collector/`; CLI wiring is `int
 
 - [x] T027 [US3] Implement thread detection and inline fetch: when a streamed message has `reply_count > 0`, `reply_users` present, or `thread_ts == ts`, call `GetConversationReplies` with parent `ts`, follow `next_cursor` until `has_more` is false (independently cursor-driven per FR-008), and emit each reply as `MessageRecord` with `thread_ts` set to parent `ts` in `pkg/collector/collector.go`
 - [x] T028 [US3] Implement late-reply re-check via `latest_reply` string comparison: if `latest_reply` on the history parent is lexicographically `>` stored `Threads[thread_ts]`, re-fetch the thread and emit only replies with `ts > stored_latest_reply`; if `latest_reply` is malformed (`!^[0-9]+\.[0-9]+$`) treat as newer than stored and re-check without crashing; do not re-fetch threads whose `latest_reply` has not advanced in `pkg/collector/collector.go`
-- [ ] T029 [US3] Handle thread edge cases: `thread_not_found` / deleted-parent response is a no-op without error, and thread reply pagination exhaustion returns to history pagination only after `has_more` is false in `pkg/collector/collector.go`
+- [x] T029 [US3] Handle thread edge cases: `thread_not_found` / deleted-parent response is a no-op without error, and thread reply pagination exhaustion returns to history pagination only after `has_more` is false in `pkg/collector/collector.go`
 
 ### Tests for User Story 3
 
-- [ ] T030 [US3] Add inline thread tests: parent with `reply_count:3` triggers `conversations.replies` and replies are emitted with `thread_ts` set to parent `ts`; thread with paginated replies (3 pages) follows `next_cursor` to exhaustion and emits every reply exactly once in `pkg/collector/collector_test.go`
-- [ ] T031 [US3] Add late-reply re-check tests: parent older than `last_seen_ts` but with newer `latest_reply` is re-fetched and only new replies emitted; unchanged `latest_reply` is not re-fetched; `thread_not_found` is a no-op; malformed `latest_reply` is treated as newer and triggers re-check without panic in `pkg/collector/collector_test.go`
+- [x] T030 [US3] Add inline thread tests: parent with `reply_count:3` triggers `conversations.replies` and replies are emitted with `thread_ts` set to parent `ts`; thread with paginated replies (3 pages) follows `next_cursor` to exhaustion and emits every reply exactly once in `pkg/collector/collector_test.go`
+- [x] T031 [US3] Add late-reply re-check tests: parent older than `last_seen_ts` but with newer `latest_reply` is re-fetched and only new replies emitted; unchanged `latest_reply` is not re-fetched; `thread_not_found` is a no-op; malformed `latest_reply` is treated as newer and triggers re-check without panic in `pkg/collector/collector_test.go`
 
 **Checkpoint**: US1 + US2 + US3 all pass independently — late replies to 30-day-old threads are collected in the next incremental run with correct `thread_ts` (SC-003, SC-004).
 
