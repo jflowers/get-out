@@ -273,6 +273,21 @@ func cannedUser() *slackapi.User {
 	}
 }
 
+// seededUser returns a users.info profile fixture for id at the given
+// updated epoch carrying displayName — cannedUser's shape, generalized
+// for the multi-user refresh sets the T034 tests stage (FR-015, SC-006).
+// Distinct display names keep each snapshot's identity assertable.
+func seededUser(id, displayName string, updated int64) *slackapi.User {
+	return &slackapi.User{
+		ID:       id,
+		TeamID:   "T012ABCD9",
+		Name:     displayName,
+		RealName: displayName,
+		Profile:  slackapi.UserProfile{DisplayName: displayName},
+		Updated:  updated,
+	}
+}
+
 // historyPage returns one canned conversations.history page carrying
 // msgs in the order the fake serves them — the order the walk observes —
 // plus the has_more flag and next_cursor that drive cursor advancement.
@@ -326,6 +341,27 @@ func emittedTSs(emitter *FakeRecordEmitter) []string {
 		tss = append(tss, r.TS)
 	}
 	return tss
+}
+
+// emittedUserIDs returns the ID of every recorded user snapshot, in
+// emission order — the UserEmitter face of emittedTSs.
+func emittedUserIDs(emitter *FakeUserEmitter) []string {
+	ids := make([]string, 0, len(emitter.Users))
+	for _, u := range emitter.Users {
+		ids = append(ids, u.ID)
+	}
+	return ids
+}
+
+// fetchedUserIDs returns the ID of every GetUserInfo call, in call order —
+// including calls that returned injected errors, which UserCalls records —
+// so refresh-set tests assert exactly which users the run fetched.
+func fetchedUserIDs(client *FakeSlackClient) []string {
+	ids := make([]string, 0, len(client.UserCalls))
+	for _, call := range client.UserCalls {
+		ids = append(ids, call.UserID)
+	}
+	return ids
 }
 
 func TestCollect_Stream_FiftyPageCursorChain_EmitsAllMessagesInOrder(t *testing.T) {
@@ -997,10 +1033,11 @@ func TestCollect_IdempotentReRun_SecondRunEmitsNothingAndStateStaysByteEqual(t *
 	}
 	client := NewFakeSlackClient()
 
-	// FR-015 (T032): run one observes the standard author, so the
-	// post-scope refresh fetches the profile; run two observes nothing
-	// and — with state.Users still unwired (T033) — fetches no one. The
-	// fake fails loudly on unseeded users.
+	// FR-015 (T032/T033): run one observes the standard author, so the
+	// post-scope refresh fetches the profile — and, with no UserEmitter
+	// wired, emits and stages nothing, so no user is tracked in state
+	// and run two's refresh set is empty. The fake fails loudly on
+	// unseeded users.
 	client.Users[cannedUser().ID] = cannedUser()
 
 	// Each conversation serves two pages: run one's single terminal page of
@@ -1487,6 +1524,810 @@ func TestCollect_StagingIsolation_MidConversationFailureDiscardsStagingAndPromot
 	}
 	if got := emittedTSs(emitter); !slices.Equal(got, wantTSs) {
 		t.Errorf("emitted ts = %v, want %v (scope order, and the failed conversation's page two never fetched)", got, wantTSs)
+	}
+}
+
+// TestCollect_UserCheckpoint_EmittedSnapshotAdvancesAndGatesNextRun pins
+// T033 — the user side of the checkpoint. The refresh's emission gate only
+// stays honest across runs if an emitted snapshot advances state.Users, so
+// this three-run cadence is SC-007 made durable: run one observes the
+// author and emits the profile snapshot (an untracked user passes the gate
+// against zero), run two faces an unchanged message window but a renamed
+// profile — a user-only advancement — and emits the new snapshot with no
+// MessageRecord at all, and run three faces the fully unchanged workspace
+// and emits nothing.
+//
+// The advancement assertions are the staging contract (FR-013, FR-015):
+// runs one and two each save exactly once — the user promotion joins the
+// same save-if-advanced write the conversation checkpoints use, and a run
+// whose only advancement was a profile (run two) still saves and still
+// reports StateAdvanced — while run three's byte-equal re-run proves the
+// advanced user checkpoint is what keeps the gate closed: without it, run
+// three would re-emit the same snapshot every run forever.
+func TestCollect_UserCheckpoint_EmittedSnapshotAdvancesAndGatesNextRun(t *testing.T) {
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v", err)
+	}
+	client := NewFakeSlackClient()
+
+	// The author's profile at run one: Updated 1712150400. Run two
+	// renames the display name and advances Updated; run three changes
+	// nothing. The fake serves the map's current value, so replacing the
+	// seeded user between runs is the workspace's profile change.
+	client.Users[cannedUser().ID] = cannedUser()
+
+	// Three pages, one per run: run one's single terminal message page,
+	// then the empty terminal pages a window-honoring Slack serves runs
+	// two and three for oldest = the checkpoint run one wrote.
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000100", "the author's only message"),
+		}, false, ""),
+		historyPage(nil, false, ""),
+		historyPage(nil, false, ""),
+	}
+
+	// Run one: the message emits, the untracked author passes the gate,
+	// the snapshot emits through the UserEmitter seam, and the promotion
+	// creates the user's checkpoint entry.
+	store := &MemoryStateStore{}
+	firstUsers := &FakeUserEmitter{}
+	firstRecords := &FakeRecordEmitter{}
+	opts := Options{
+		Client:      client,
+		Scope:       *scope,
+		Emitter:     firstRecords,
+		UserEmitter: firstUsers,
+		TeamID:      "T012ABCD9",
+	}
+	first := runCollectorWithStore(t, opts, store)
+
+	if got, want := first.UsersChecked, 1; got != want {
+		t.Fatalf("first run UsersChecked = %d, want %d (the encountered author)", got, want)
+	}
+	if got, want := first.UsersEmitted, 1; got != want {
+		t.Fatalf("first run UsersEmitted = %d, want %d (an untracked user's first observation passes the gate)", got, want)
+	}
+	if got, want := len(firstUsers.Users), 1; got != want {
+		t.Fatalf("first run emitted %d user snapshots, want %d", got, want)
+	}
+	if got, want := firstUsers.Users[0].Updated, int64(1712150400); got != want {
+		t.Errorf("first run snapshot Updated = %d, want %d (the data-model contract is the slackapi.User itself)", got, want)
+	}
+	if got, want := len(firstRecords.Records), 1; got != want {
+		t.Fatalf("first run emitted %d records, want %d (the one observed message)", got, want)
+	}
+	if !first.StateAdvanced {
+		t.Fatal("first run StateAdvanced = false, want true (message and user checkpoints advanced)")
+	}
+	if got, want := store.Writes, 1; got != want {
+		t.Fatalf("MemoryStateStore.Writes after the first run = %d, want %d (the promotion's single save)", got, want)
+	}
+	tracked, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the first run: %v", err)
+	}
+	if got, want := tracked.Users, (UserState{"U012ABC34D": 1712150400}); !maps.Equal(got, want) {
+		t.Fatalf("state.Users after the first run = %v, want %v (the emitted snapshot's Updated, promoted after successful emission)", got, want)
+	}
+
+	// The profile change between runs: a rename with an advanced
+	// Updated. Run two's message window is empty — the user advancement
+	// is the run's only change.
+	renamed := cannedUser()
+	renamed.Profile.DisplayName = "renamed-author"
+	renamed.Updated = 1712160000
+	client.Users[renamed.ID] = renamed
+
+	secondUsers := &FakeUserEmitter{}
+	secondRecords := &FakeRecordEmitter{}
+	opts.Emitter = secondRecords
+	opts.UserEmitter = secondUsers
+	second := runCollectorWithStore(t, opts, store)
+
+	if got, want := second.UsersChecked, 1; got != want {
+		t.Fatalf("second run UsersChecked = %d, want %d (the state-tracked set carries the author with no new authorship)", got, want)
+	}
+	if got, want := second.UsersEmitted, 1; got != want {
+		t.Fatalf("second run UsersEmitted = %d, want %d (the renamed profile's Updated advanced past the stored value)", got, want)
+	}
+	if got, want := len(secondUsers.Users), 1; got != want {
+		t.Fatalf("second run emitted %d user snapshots, want %d", got, want)
+	}
+	if got, want := secondUsers.Users[0].Profile.DisplayName, "renamed-author"; got != want {
+		t.Errorf("second run snapshot DisplayName = %q, want %q (SC-007: the rename is the observed change)", got, want)
+	}
+	if got := len(secondRecords.Records); got != 0 {
+		t.Errorf("second run emitted %d records, want %d (a user snapshot is not a MessageRecord; the record seam is not invoked)", got, 0)
+	}
+	if !second.StateAdvanced {
+		t.Fatal("second run StateAdvanced = false, want true (a user-only advancement still advances state)")
+	}
+	if got, want := store.Writes, 2; got != want {
+		t.Fatalf("MemoryStateStore.Writes after the second run = %d, want %d (the user-only advancement saved)", got, want)
+	}
+	tracked, err = store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the second run: %v", err)
+	}
+	if got, want := tracked.Users, (UserState{"U012ABC34D": 1712160000}); !maps.Equal(got, want) {
+		t.Fatalf("state.Users after the second run = %v, want %v (the checkpoint followed the emitted snapshot)", got, want)
+	}
+
+	// Run three: the fully unchanged workspace. The user checkpoint run
+	// two advanced is what keeps the gate closed — no snapshot, no save,
+	// and the state bytes are byte-equal across the run (FR-019).
+	before, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() before the third run: %v", err)
+	}
+	beforeBytes, err := json.Marshal(before)
+	if err != nil {
+		t.Fatalf("marshaling state before the third run: %v", err)
+	}
+	thirdUsers := &FakeUserEmitter{}
+	thirdRecords := &FakeRecordEmitter{}
+	opts.Emitter = thirdRecords
+	opts.UserEmitter = thirdUsers
+	third := runCollectorWithStore(t, opts, store)
+
+	if got, want := third.UsersChecked, 1; got != want {
+		t.Fatalf("third run UsersChecked = %d, want %d (the state-tracked user still refreshes)", got, want)
+	}
+	if got, want := third.UsersEmitted, 0; got != want {
+		t.Errorf("third run UsersEmitted = %d, want %d (unchanged Updated does not pass the gate)", got, want)
+	}
+	if got := len(thirdUsers.Users); got != 0 {
+		t.Errorf("third run emitted %d user snapshots, want 0", got)
+	}
+	if got := len(thirdRecords.Records); got != 0 {
+		t.Errorf("third run emitted %d records, want 0", got)
+	}
+	if third.StateAdvanced {
+		t.Error("third run StateAdvanced = true, want false (no checkpoint moved)")
+	}
+	if got, want := store.Writes, 2; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the empty run must not call Save)", got, want)
+	}
+	after, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the third run: %v", err)
+	}
+	afterBytes, err := json.Marshal(after)
+	if err != nil {
+		t.Fatalf("marshaling state after the third run: %v", err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Errorf("state bytes changed across the third run: before %s, after %s", beforeBytes, afterBytes)
+	}
+}
+
+// TestCollect_UserCheckpoint_FailedEmissionLeavesCheckpointForRetry pins
+// the failure half of T033's emit-before-advance ordering (FR-015): a
+// snapshot the UserEmitter rejects leaves the stored updated value
+// untouched — recorded as a per-user *UserError that does not fail the run
+// — so the next run re-attempts the same advancement. The fixture seeds
+// the user's checkpoint at an older Updated and serves empty message
+// windows both runs, isolating the user side of the checkpoint from the
+// conversation side entirely: run one's only work is the rejected
+// snapshot, run two's only work is its re-attempt.
+func TestCollect_UserCheckpoint_FailedEmissionLeavesCheckpointForRetry(t *testing.T) {
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v", err)
+	}
+	client := NewFakeSlackClient()
+
+	// The author's current profile sits past the seeded checkpoint, so
+	// the gate passes both runs; only the emission outcome differs.
+	client.Users[cannedUser().ID] = cannedUser()
+
+	// Empty terminal pages both runs: the seeded conversation checkpoint
+	// admits nothing new, so encountered stays empty and the refresh set
+	// is exactly the state-tracked author.
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage(nil, false, ""),
+		historyPage(nil, false, ""),
+	}
+
+	// The seed: a conversation checkpoint at rest and a user tracked at
+	// an older Updated than the profile the fake serves.
+	seed := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {
+				LastSeenTS: "1712150400.000100",
+				LastSeenAt: "2026-12-03T17:30:35Z",
+			},
+		},
+		Users: UserState{"U012ABC34D": 1712000000},
+	}
+	store := &MemoryStateStore{}
+	if err := store.Save(seed); err != nil {
+		t.Fatalf("seeding MemoryStateStore: %v", err)
+	}
+	writesAfterSeed := store.Writes
+
+	// Run one: the emitter rejects the snapshot. The fetch passes, the
+	// gate passes (1712150400 > 1712000000), and EmitUser fails — so
+	// nothing stages, nothing promotes, and no save fires.
+	rejected := errors.New("user emitter rejected the snapshot")
+	opts := Options{
+		Client:      client,
+		Scope:       *scope,
+		Emitter:     &FakeRecordEmitter{},
+		UserEmitter: &FakeUserEmitter{Errs: []error{rejected}},
+		TeamID:      "T012ABCD9",
+	}
+	first := runCollectorWithStore(t, opts, store)
+
+	if got, want := first.UsersChecked, 1; got != want {
+		t.Fatalf("first run UsersChecked = %d, want %d (the state-tracked author)", got, want)
+	}
+	if got, want := first.UsersEmitted, 0; got != want {
+		t.Fatalf("first run UsersEmitted = %d, want %d (the emission was rejected)", got, want)
+	}
+	// The rejection is a per-user failure, not a run failure: summary.Err
+	// carries the *UserError naming the operation and user, while Run
+	// itself returns no error (runCollectorWithStore fails the test if it
+	// does) and the conversation side is untouched.
+	var userErr *UserError
+	if !errors.As(first.Err, &userErr) {
+		t.Fatalf("first run summary.Err = %v, want a *UserError wrapping the rejected emission", first.Err)
+	}
+	if got, want := userErr.UserID, "U012ABC34D"; got != want {
+		t.Errorf("UserError.UserID = %q, want %q", got, want)
+	}
+	if got, want := userErr.Op, OpEmitUser; got != want {
+		t.Errorf("UserError.Op = %q, want %q (the emission, not the fetch, failed)", got, want)
+	}
+	if got, want := userErr.Err.Error(), rejected.Error(); got != want {
+		t.Errorf("UserError.Err = %q, want %q (the injected rejection, wrapped)", got, want)
+	}
+	if first.StateAdvanced {
+		t.Error("first run StateAdvanced = true, want false (nothing advanced: no messages, no accepted snapshot)")
+	}
+	if got, want := store.Writes, writesAfterSeed; got != want {
+		t.Errorf("MemoryStateStore.Writes after the first run = %d, want %d (a rejected emission saves nothing)", got, want)
+	}
+	tracked, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the first run: %v", err)
+	}
+	if got, want := tracked.Users, (UserState{"U012ABC34D": 1712000000}); !maps.Equal(got, want) {
+		t.Fatalf("state.Users after the first run = %v, want %v (emit-before-advance: the stored value is untouched by the rejected snapshot)", got, want)
+	}
+
+	// Run two: a working emitter re-attempts the same advancement — the
+	// gate still passes because the checkpoint never moved — and this
+	// time the snapshot is accepted, staged, promoted, and saved.
+	secondUsers := &FakeUserEmitter{}
+	opts.Emitter = &FakeRecordEmitter{}
+	opts.UserEmitter = secondUsers
+	second := runCollectorWithStore(t, opts, store)
+
+	if got, want := second.UsersChecked, 1; got != want {
+		t.Fatalf("second run UsersChecked = %d, want %d (the re-attempt fetches the same profile)", got, want)
+	}
+	if got, want := second.UsersEmitted, 1; got != want {
+		t.Fatalf("second run UsersEmitted = %d, want %d (the re-attempt passes the unchanged gate)", got, want)
+	}
+	if got, want := len(secondUsers.Users), 1; got != want {
+		t.Fatalf("second run emitted %d user snapshots, want %d", got, want)
+	}
+	if !second.StateAdvanced {
+		t.Error("second run StateAdvanced = false, want true (the accepted snapshot advanced the user checkpoint)")
+	}
+	if got, want := store.Writes, writesAfterSeed+1; got != want {
+		t.Errorf("MemoryStateStore.Writes after the second run = %d, want %d (the re-attempted advancement saved)", got, want)
+	}
+	tracked, err = store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the second run: %v", err)
+	}
+	if got, want := tracked.Users, (UserState{"U012ABC34D": 1712150400}); !maps.Equal(got, want) {
+		t.Fatalf("state.Users after the second run = %v, want %v (the accepted snapshot's Updated, promoted after successful emission)", got, want)
+	}
+}
+
+// TestCollect_UserRefresh_FetchesEncounteredAndStateTrackedUsers pins the
+// first T034 property of the refresh set (FR-015): the users the run fetches
+// are exactly the union of this run's encountered authors and the
+// checkpoint's tracked users — never the whole workspace, never a subset.
+// The fixture makes the two halves disjoint and stages the author shapes
+// that must NOT join the set: a bot_id-authored message (the encountered
+// set admits only U-pattern user IDs) and the loud fake's unseeded profile
+// (any over-collection fetches an unseeded ID and fails the run), so the
+// exact UserCalls sequence is the whole proof. The gate then splits the
+// fetched four: the unchanged tracked user is checked but emits nothing,
+// while the two encountered authors (untracked, first observation) and the
+// advanced tracked user each emit one snapshot.
+func TestCollect_UserRefresh_FetchesEncounteredAndStateTrackedUsers(t *testing.T) {
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v", err)
+	}
+	client := NewFakeSlackClient()
+
+	// Four profiles: the standard fixture author and a second author the
+	// window introduces (both untracked — a first observation passes the
+	// gate against zero), plus two users only the checkpoint tracks — one
+	// unchanged, one advanced past the stored value.
+	client.Users[cannedUser().ID] = cannedUser()
+	client.Users["U098ZYX76W"] = seededUser("U098ZYX76W", "window-author", 1712160600)
+	client.Users["U034JKL56F"] = seededUser("U034JKL56F", "unchanged-author", 1712150400)
+	client.Users["U078MNO90G"] = seededUser("U078MNO90G", "renamed-author", 1712170000)
+
+	// The window: a message from each encountered author plus a
+	// bot_id-authored message — a record with a bot author identity, but
+	// never a member of the encountered set (the B prefix fails the
+	// U-pattern admission rule).
+	bot := pageMessage("1712150400.000300", "a bot-authored message whose author is a bot_id, not a user")
+	bot.User = ""
+	bot.BotID = "B012BOT00X"
+	windowAuthor := pageMessage("1712150400.000200", "a message from an author the window introduces")
+	windowAuthor.User = "U098ZYX76W"
+
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000100", "the standard fixture author's message"),
+			windowAuthor,
+			bot,
+		}, false, ""),
+	}
+
+	// The seed: a conversation checkpoint older than the window (so all
+	// three messages emit) and the two tracked-only users. The tracked
+	// users authored nothing this run — the state-tracked half of the
+	// union exists only in state.Users.
+	seed := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {
+				LastSeenTS: "1712150400.000050",
+				LastSeenAt: "2026-12-03T17:30:35Z",
+			},
+		},
+		Users: UserState{
+			"U034JKL56F": 1712150400, // the value the fake still serves: unchanged
+			"U078MNO90G": 1712000000, // the fake now serves 1712170000: advanced
+		},
+	}
+	store := &MemoryStateStore{}
+	if err := store.Save(seed); err != nil {
+		t.Fatalf("seeding MemoryStateStore: %v", err)
+	}
+
+	users := &FakeUserEmitter{}
+	records := &FakeRecordEmitter{}
+	opts := Options{
+		Client:      client,
+		Scope:       *scope,
+		Emitter:     records,
+		UserEmitter: users,
+		TeamID:      "T012ABCD9",
+	}
+	summary := runCollectorWithStore(t, opts, store)
+
+	// The union, fetched in the refresh's sorted order: the two
+	// encountered authors and the two tracked users, one fetch each, and
+	// no fifth ID — the bot author never joined the set, and the fake
+	// fails loudly on any unseeded ID, so the exact slice proves the set
+	// is neither larger nor smaller than the union.
+	wantFetched := []string{"U012ABC34D", "U034JKL56F", "U078MNO90G", "U098ZYX76W"}
+	if got := fetchedUserIDs(client); !slices.Equal(got, wantFetched) {
+		t.Fatalf("fetched user IDs = %v, want %v (the encountered ∪ state-tracked union, sorted)", got, wantFetched)
+	}
+	if got, want := summary.UsersChecked, 4; got != want {
+		t.Fatalf("UsersChecked = %d, want %d (one fetch per union member)", got, want)
+	}
+
+	// The gate splits the four: the unchanged tracked user emits nothing;
+	// the other three pass — two first observations, one advancement.
+	if got, want := summary.UsersEmitted, 3; got != want {
+		t.Fatalf("UsersEmitted = %d, want %d (the unchanged tracked user fails the gate)", got, want)
+	}
+	wantEmitted := []string{"U012ABC34D", "U078MNO90G", "U098ZYX76W"}
+	if got := emittedUserIDs(users); !slices.Equal(got, wantEmitted) {
+		t.Errorf("emitted user IDs = %v, want %v (refresh order minus the unchanged user)", got, wantEmitted)
+	}
+	if summary.Err != nil {
+		t.Fatalf("summary.Err = %v, want nil (every union member fetched cleanly)", summary.Err)
+	}
+
+	// The bot-authored message still collected: the record seam saw all
+	// three messages regardless of who authored them.
+	wantTSs := []string{"1712150400.000100", "1712150400.000200", "1712150400.000300"}
+	if got := emittedTSs(records); !slices.Equal(got, wantTSs) {
+		t.Errorf("emitted record ts = %v, want %v (all three window messages in page order, the bot-authored message included)", got, wantTSs)
+	}
+	if !summary.StateAdvanced {
+		t.Error("StateAdvanced = false, want true (messages and three user snapshots advanced)")
+	}
+	if got, want := store.Writes, 2; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed plus the run's single save)", got, want)
+	}
+
+	// The state after: the three emitted users' fetched Updated values,
+	// the unchanged user's stored value kept — and no bot entry.
+	tracked, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the run: %v", err)
+	}
+	wantUsers := UserState{
+		"U012ABC34D": 1712150400,
+		"U034JKL56F": 1712150400,
+		"U078MNO90G": 1712170000,
+		"U098ZYX76W": 1712160600,
+	}
+	if got := tracked.Users; !maps.Equal(got, wantUsers) {
+		t.Errorf("state.Users after the run = %v, want %v (emitted users promoted; the unchanged user and the bot author not)", got, wantUsers)
+	}
+}
+
+// TestCollect_UserRefresh_EmissionGate_RequiresUpdatedToAdvance pins the
+// second T034 property (FR-015): the snapshot gate compares the fetched
+// Updated against the stored value and passes only a strict advance. The
+// table walks the comparison's whole decision surface — first observation
+// (absent from state, compared against zero), strictly newer, exactly
+// equal, and older — because a gate off by one boundary (< versus <=) or
+// off by direction would either re-emit every unchanged profile every run
+// or drop real changes. Slack's updated timestamps are monotonically
+// increasing per the spec assumption, so the OlderThanStored case is
+// defensive, but its assertion pins the gate's direction: a regressing
+// wire value can never pass.
+//
+// Every case serves the author's one message and tracks the author in
+// state only where the case names a stored value, so UsersChecked == 1
+// also pins that the encountered author and the tracked user dedup into
+// a single fetch.
+func TestCollect_UserRefresh_EmissionGate_RequiresUpdatedToAdvance(t *testing.T) {
+	// cannedUser().Updated (1712150400) is the fetched value every case
+	// faces; the stored value is what varies.
+	tests := []struct {
+		name           string
+		tracked        bool
+		stored         int64
+		wantEmitted    int
+		wantUsersAfter UserState
+	}{
+		{
+			name:           "UntrackedFirstObservationEmits",
+			tracked:        false,
+			wantEmitted:    1,
+			wantUsersAfter: UserState{"U012ABC34D": 1712150400},
+		},
+		{
+			name:           "NewerThanStoredEmits",
+			tracked:        true,
+			stored:         1712000000,
+			wantEmitted:    1,
+			wantUsersAfter: UserState{"U012ABC34D": 1712150400},
+		},
+		{
+			name:           "EqualToStoredEmitsNothing",
+			tracked:        true,
+			stored:         1712150400,
+			wantEmitted:    0,
+			wantUsersAfter: UserState{"U012ABC34D": 1712150400},
+		},
+		{
+			name:           "OlderThanStoredEmitsNothing",
+			tracked:        true,
+			stored:         1712200000,
+			wantEmitted:    0,
+			wantUsersAfter: UserState{"U012ABC34D": 1712200000},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			scope, err := NewCollectionScope([]config.ConversationConfig{
+				convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+			})
+			if err != nil {
+				t.Fatalf("NewCollectionScope() error = %v", err)
+			}
+			client := NewFakeSlackClient()
+			client.Users[cannedUser().ID] = cannedUser()
+			client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+				historyPage([]slackapi.Message{
+					pageMessage("1712150400.000100", "the author's message of the run"),
+				}, false, ""),
+			}
+
+			store := &MemoryStateStore{}
+			if tt.tracked {
+				seed := &CollectorState{Users: UserState{"U012ABC34D": tt.stored}}
+				if err := store.Save(seed); err != nil {
+					t.Fatalf("seeding MemoryStateStore: %v", err)
+				}
+			}
+
+			users := &FakeUserEmitter{}
+			records := &FakeRecordEmitter{}
+			opts := Options{
+				Client:      client,
+				Scope:       *scope,
+				Emitter:     records,
+				UserEmitter: users,
+				TeamID:      "T012ABCD9",
+			}
+			summary := runCollectorWithStore(t, opts, store)
+
+			if got, want := summary.UsersChecked, 1; got != want {
+				t.Fatalf("UsersChecked = %d, want %d (the encountered author and the tracked user dedup into one fetch)", got, want)
+			}
+			if got, want := summary.UsersEmitted, tt.wantEmitted; got != want {
+				t.Fatalf("UsersEmitted = %d, want %d", got, want)
+			}
+			if got, want := len(users.Users), tt.wantEmitted; got != want {
+				t.Errorf("emitted user snapshots = %d, want %d (the gate is the only emission authority)", got, want)
+			}
+			if got, want := len(records.Records), 1; got != want {
+				t.Errorf("emitted records = %d, want %d (the user gate never gates messages)", got, want)
+			}
+			tracked, err := store.Load()
+			if err != nil {
+				t.Fatalf("store.Load() after the run: %v", err)
+			}
+			if got := tracked.Users; !maps.Equal(got, tt.wantUsersAfter) {
+				t.Errorf("state.Users after the run = %v, want %v (the stored value moves only through an emitted snapshot)", got, tt.wantUsersAfter)
+			}
+		})
+	}
+}
+
+// TestCollect_UserRefresh_UnchangedUsersAreCheckedButEmitNothing pins the
+// third T034 property (FR-015, and the user side of the SC-002 idempotent
+// re-run): unchanged profiles are still fetched — the refresh set is not
+// gated on authorship or change — but emit nothing, advance nothing, and
+// save nothing. Three tracked users at rest with a conversation window at
+// rest is the fully unchanged workspace; if an unchanged snapshot leaked
+// through the gate, the run would emit, stage, and save, breaking the
+// FR-019 byte-equal invariant the conversation side already pins.
+func TestCollect_UserRefresh_UnchangedUsersAreCheckedButEmitNothing(t *testing.T) {
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v", err)
+	}
+	client := NewFakeSlackClient()
+
+	// Three tracked users, each served the exact Updated the checkpoint
+	// stores — the unchanged workspace.
+	client.Users[cannedUser().ID] = cannedUser()
+	client.Users["U034JKL56F"] = seededUser("U034JKL56F", "tracked-author", 1712150400)
+	client.Users["U098ZYX76W"] = seededUser("U098ZYX76W", "another-tracked-author", 1712150400)
+
+	// The window is at rest: an empty terminal page honors the seeded
+	// checkpoint, so encountered stays empty and the refresh set is
+	// exactly the three tracked users.
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage(nil, false, ""),
+	}
+
+	seed := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {
+				LastSeenTS: "1712150400.000100",
+				LastSeenAt: "2026-12-03T17:30:35Z",
+			},
+		},
+		Users: UserState{
+			"U012ABC34D": 1712150400,
+			"U034JKL56F": 1712150400,
+			"U098ZYX76W": 1712150400,
+		},
+	}
+	store := &MemoryStateStore{}
+	if err := store.Save(seed); err != nil {
+		t.Fatalf("seeding MemoryStateStore: %v", err)
+	}
+	writesAfterSeed := store.Writes
+
+	before, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() before the run: %v", err)
+	}
+	beforeBytes, err := json.Marshal(before)
+	if err != nil {
+		t.Fatalf("marshaling state before the run: %v", err)
+	}
+
+	users := &FakeUserEmitter{}
+	records := &FakeRecordEmitter{}
+	opts := Options{
+		Client:      client,
+		Scope:       *scope,
+		Emitter:     records,
+		UserEmitter: users,
+		TeamID:      "T012ABCD9",
+	}
+	summary := runCollectorWithStore(t, opts, store)
+
+	// Checked: the refresh still fetched every tracked user — being
+	// unchanged skips nothing.
+	wantFetched := []string{"U012ABC34D", "U034JKL56F", "U098ZYX76W"}
+	if got := fetchedUserIDs(client); !slices.Equal(got, wantFetched) {
+		t.Fatalf("fetched user IDs = %v, want %v (the state-tracked set, sorted)", got, wantFetched)
+	}
+	if got, want := summary.UsersChecked, 3; got != want {
+		t.Fatalf("UsersChecked = %d, want %d (every tracked user fetched)", got, want)
+	}
+
+	// But nothing emitted: no snapshot, no record, no error, no
+	// advancement, no save — and the state bytes are byte-equal across
+	// the run (FR-019).
+	if got, want := summary.UsersEmitted, 0; got != want {
+		t.Errorf("UsersEmitted = %d, want %d (unchanged Updated fails the gate)", got, want)
+	}
+	if got := len(users.Users); got != 0 {
+		t.Errorf("emitted user snapshots = %d, want 0", got)
+	}
+	if got := len(records.Records); got != 0 {
+		t.Errorf("emitted records = %d, want 0 (the window is at rest)", got)
+	}
+	if summary.Err != nil {
+		t.Fatalf("summary.Err = %v, want nil (an unchanged profile is not a failure)", summary.Err)
+	}
+	if summary.StateAdvanced {
+		t.Error("StateAdvanced = true, want false (no checkpoint moved)")
+	}
+	if got, want := store.Writes, writesAfterSeed; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the unchanged run must not call Save)", got, want)
+	}
+	after, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the run: %v", err)
+	}
+	afterBytes, err := json.Marshal(after)
+	if err != nil {
+		t.Fatalf("marshaling state after the run: %v", err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Errorf("state bytes changed across the unchanged run: before %s, after %s", beforeBytes, afterBytes)
+	}
+}
+
+// TestCollect_UserRefresh_FetchFailure_SkipsUserWithoutAbortingCollection
+// pins the fourth T034 property (FR-015 failure isolation): a users.info
+// failure — user_not_found, the spec's named edge, is the injected error —
+// is per-user. The failed user is recorded as a *UserError (Op users.info)
+// in summary.Err and its checkpoint is left untouched for the next run's
+// retry, while the refresh continues past the failure to the users sorted
+// after it and message collection proceeds untouched: every message,
+// including the failed user's own, still emits. An aborting refresh would
+// fail runCollectorWithStore's Run-error gate; the assertions here cover
+// everything short of that.
+func TestCollect_UserRefresh_FetchFailure_SkipsUserWithoutAbortingCollection(t *testing.T) {
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v", err)
+	}
+	client := NewFakeSlackClient()
+
+	// Three authors in sorted refresh order — U012ABC34D fetches clean,
+	// U056QRS78E fails users.info mid-set, U098ZYX76W fetches clean — so
+	// the emitted set proves the refresh walked past the failure.
+	client.Users[cannedUser().ID] = cannedUser()
+	client.Users["U098ZYX76W"] = seededUser("U098ZYX76W", "author-after-the-failure", 1712160600)
+	notFound := &slackapi.NotFoundError{ResourceType: "user", ResourceID: "U056QRS78E"}
+	client.UserErrors["U056QRS78E"] = []error{notFound}
+
+	// Each author's message, the failing user's included: message
+	// collection must not abort for a profile the walk cannot fetch.
+	failingAuthor := pageMessage("1712150400.000200", "the failing user's own message still collects")
+	failingAuthor.User = "U056QRS78E"
+	afterAuthor := pageMessage("1712150400.000300", "a message from the author sorted after the failure")
+	afterAuthor.User = "U098ZYX76W"
+
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000100", "the standard fixture author's message"),
+			failingAuthor,
+			afterAuthor,
+		}, false, ""),
+	}
+
+	// The seed: only the failing user is tracked, at an older Updated —
+	// so the untouched-checkpoint assertion below proves the retry
+	// posture (the next run re-attempts the same user).
+	seed := &CollectorState{Users: UserState{"U056QRS78E": 1712000000}}
+	store := &MemoryStateStore{}
+	if err := store.Save(seed); err != nil {
+		t.Fatalf("seeding MemoryStateStore: %v", err)
+	}
+
+	users := &FakeUserEmitter{}
+	records := &FakeRecordEmitter{}
+	opts := Options{
+		Client:      client,
+		Scope:       *scope,
+		Emitter:     records,
+		UserEmitter: users,
+		TeamID:      "T012ABCD9",
+	}
+	summary := runCollectorWithStore(t, opts, store)
+
+	// Message collection was not aborted: all three records emitted, in
+	// page order, and the conversation completed cleanly.
+	if result := summary.Conversations[0]; result.Err != nil {
+		t.Fatalf("conversation err = %v, want nil (the fetch failure is not a conversation failure)", result.Err)
+	}
+	wantTSs := []string{"1712150400.000100", "1712150400.000200", "1712150400.000300"}
+	if got := emittedTSs(records); !slices.Equal(got, wantTSs) {
+		t.Fatalf("emitted record ts = %v, want %v (all three window messages in page order, the failed user's message included)", got, wantTSs)
+	}
+
+	// The refresh issued every fetch — the failed one counted, because
+	// UsersChecked counts issued fetches — and continued past the
+	// failure.
+	if got, want := summary.UsersChecked, 3; got != want {
+		t.Fatalf("UsersChecked = %d, want %d (the failed fetch was issued and counted)", got, want)
+	}
+	wantFetched := []string{"U012ABC34D", "U056QRS78E", "U098ZYX76W"}
+	if got := fetchedUserIDs(client); !slices.Equal(got, wantFetched) {
+		t.Errorf("fetched user IDs = %v, want %v (the refresh continued past the failing user)", got, wantFetched)
+	}
+
+	// The two clean fetches passed the gate and emitted; the failed user
+	// did not.
+	if got, want := summary.UsersEmitted, 2; got != want {
+		t.Fatalf("UsersEmitted = %d, want %d (the clean authors only)", got, want)
+	}
+	wantEmitted := []string{"U012ABC34D", "U098ZYX76W"}
+	if got := emittedUserIDs(users); !slices.Equal(got, wantEmitted) {
+		t.Errorf("emitted user IDs = %v, want %v (the failing user's snapshot never reached the emitter)", got, wantEmitted)
+	}
+
+	// The failure is recorded as a per-user *UserError naming users.info,
+	// wrapping the injected user_not_found.
+	var userErr *UserError
+	if !errors.As(summary.Err, &userErr) {
+		t.Fatalf("summary.Err = %v, want a *UserError wrapping the failed users.info fetch", summary.Err)
+	}
+	if got, want := userErr.UserID, "U056QRS78E"; got != want {
+		t.Errorf("UserError.UserID = %q, want %q", got, want)
+	}
+	if got, want := userErr.Op, OpUserInfo; got != want {
+		t.Errorf("UserError.Op = %q, want %q (the fetch, not the emission, failed)", got, want)
+	}
+	var nfErr *slackapi.NotFoundError
+	if !errors.As(userErr.Err, &nfErr) {
+		t.Errorf("UserError.Err = %v, want the injected *slackapi.NotFoundError (user_not_found), wrapped", userErr.Err)
+	} else if got, want := nfErr.ResourceID, "U056QRS78E"; got != want {
+		t.Errorf("NotFoundError.ResourceID = %q, want %q", got, want)
+	}
+
+	// The clean advancements still saved, and the failed user's
+	// checkpoint is frozen at the seeded value for the next run's retry
+	// while the clean authors' promotions persisted beside it.
+	if !summary.StateAdvanced {
+		t.Error("StateAdvanced = false, want true (messages and two clean user promotions advanced)")
+	}
+	if got, want := store.Writes, 2; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed plus the run's save: the isolated failure did not block the clean promotions)", got, want)
+	}
+	tracked, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the run: %v", err)
+	}
+	wantUsers := UserState{
+		"U012ABC34D": 1712150400,
+		"U056QRS78E": 1712000000,
+		"U098ZYX76W": 1712160600,
+	}
+	if got := tracked.Users; !maps.Equal(got, wantUsers) {
+		t.Errorf("state.Users after the run = %v, want %v (the failed user's checkpoint frozen for retry)", got, wantUsers)
 	}
 }
 
