@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/models"
@@ -743,6 +745,698 @@ func TestCollect_NoNewMessages_CheckpointDoesNotAdvance(t *testing.T) {
 				t.Errorf("MemoryStateStore.Writes = %d, want %d (Run must not save when nothing advanced)", got, want)
 			}
 		})
+	}
+}
+
+// TestCollect_OldestWindow_EmptyReRunEmitsNothingAndWritesNoState pins the
+// US-2 window contract on the empty re-run — the data-model's "Empty re-run
+// (no new Slack activity)" transition. Every in-scope conversation carries a
+// stored checkpoint, Slack honors the oldest window and returns a 0-message
+// page, and the run must come back empty: one history request per
+// conversation carrying that conversation's stored last_seen_ts as oldest
+// (FR-005 — the request that makes Slack return 0 messages and threads), no
+// emissions, no conversations.replies call, no checkpoint advancement, and
+// no state write (FR-019; the save-if-advanced rule's skip is SC-002's
+// byte-equal precondition, which T025's two-run test proves end to end).
+//
+// The window's mechanics landed with T014's walk — oldest derives from the
+// stored LastSeenTS, boundary messages are skipped locally — and T022's
+// staging; this test certifies them together against the response shape
+// they exist for. TestCollect_NoNewMessages_CheckpointDoesNotAdvance covers
+// the complementary loose-Slack cases (a window that ignores oldest and
+// returns old messages, and an empty first run); this one models a Slack
+// that honors the window. Thread re-checks gated on latest_reply are US3's
+// and user refreshes gated on updated are US4's — an empty window owes
+// neither — so the seeded thread's latest_reply is deliberately older than
+// its conversation's checkpoint: an unchanged thread stays unfetched even
+// once the US3 gate lands.
+func TestCollect_OldestWindow_EmptyReRunEmitsNothingAndWritesNoState(t *testing.T) {
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+		convEntry("C056QRS78E", "design", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v", err)
+	}
+	client := NewFakeSlackClient()
+	emitter := &FakeRecordEmitter{}
+
+	// One empty terminal page per conversation: the window-honoring
+	// Slack. Nothing is newer than either checkpoint, so
+	// conversations.history returns 0 messages with has_more false.
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{historyPage(nil, false, "")}
+	client.History["C056QRS78E"] = []*slackapi.HistoryResponse{historyPage(nil, false, "")}
+
+	// Both conversations carry full checkpoints — the greatest ts, the
+	// diagnostic timestamp, and (for the first) one open thread — so
+	// "updates no state" (US-2 scenario 1) is asserted against real
+	// entry contents, not against absence.
+	seed := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {
+				LastSeenTS: "1712150400.000200",
+				LastSeenAt: "2026-12-03T17:30:35Z",
+				Threads: map[string]string{
+					"1712140000.000900": "1712150100.000500",
+				},
+			},
+			"C056QRS78E": {
+				LastSeenTS: "1712150700.000150",
+				LastSeenAt: "2026-12-03T17:45:10Z",
+			},
+		},
+	}
+	store := &MemoryStateStore{}
+	if err := store.Save(seed); err != nil {
+		t.Fatalf("seeding MemoryStateStore: %v", err)
+	}
+
+	opts := Options{
+		Client:  client,
+		Scope:   *scope,
+		Emitter: emitter,
+		TeamID:  "T012ABCD9",
+	}
+	summary := runCollectorWithStore(t, opts, store)
+
+	// The run drains the scope — one result per conversation in
+	// scope-sorted order — and a fully empty run is not an error.
+	if got, want := len(summary.Conversations), 2; got != want {
+		t.Fatalf("summary.Conversations = %d entries, want %d (the empty re-run still drains the scope)", got, want)
+	}
+	if got, want := summary.Conversations[0].ConversationID, "C012ABC34D"; got != want {
+		t.Errorf("summary.Conversations[0] = %q, want %q (scope-sorted order)", got, want)
+	}
+	if got, want := summary.Conversations[1].ConversationID, "C056QRS78E"; got != want {
+		t.Errorf("summary.Conversations[1] = %q, want %q (scope-sorted order)", got, want)
+	}
+	if summary.Err != nil {
+		t.Errorf("summary.Err = %v, want nil (a fully empty run is not an error)", summary.Err)
+	}
+
+	// Per conversation: one page streamed — the single window probe an
+	// empty re-run costs — and nothing emitted, fetched, or advanced.
+	for _, result := range summary.Conversations {
+		if result.Err != nil {
+			t.Errorf("conversation %s err = %v, want nil", result.ConversationID, result.Err)
+		}
+		if got, want := result.PagesStreamed, 1; got != want {
+			t.Errorf("conversation %s PagesStreamed = %d, want %d (one window probe; the empty terminal page ends the walk)", result.ConversationID, got, want)
+		}
+		if got, want := result.ThreadsFetched, 0; got != want {
+			t.Errorf("conversation %s ThreadsFetched = %d, want %d (0 messages means no parent surfaced)", result.ConversationID, got, want)
+		}
+		if got, want := result.MessagesEmitted, 0; got != want {
+			t.Errorf("conversation %s MessagesEmitted = %d, want %d", result.ConversationID, got, want)
+		}
+		if got := result.NewLastSeenTS; got != "" {
+			t.Errorf("conversation %s NewLastSeenTS = %q, want empty (nothing advanced)", result.ConversationID, got)
+		}
+	}
+
+	// The request shape the window exists for: exactly one history call
+	// per conversation, each carrying that conversation's stored
+	// last_seen_ts as oldest, the spec's 200-message page budget, and a
+	// fresh cursor — the bounded work an empty re-run performs.
+	if got, want := len(client.HistoryCalls), 2; got != want {
+		t.Fatalf("history calls = %d, want %d (one per conversation)", got, want)
+	}
+	wantOldest := map[string]string{
+		"C012ABC34D": "1712150400.000200",
+		"C056QRS78E": "1712150700.000150",
+	}
+	for i, call := range client.HistoryCalls {
+		if got, want := call.Oldest, wantOldest[call.ChannelID]; got != want {
+			t.Errorf("history call %d (%s) oldest = %q, want %q (the stored last_seen_ts; FR-005)", i, call.ChannelID, got, want)
+		}
+		if got, want := call.Limit, historyPageLimit; got != want {
+			t.Errorf("history call %d (%s) limit = %d, want %d (the spec's page budget)", i, call.ChannelID, got, want)
+		}
+		if got, want := call.Cursor, ""; got != want {
+			t.Errorf("history call %d (%s) cursor = %q, want %q (a fresh walk)", i, call.ChannelID, got, want)
+		}
+	}
+
+	// Zero emissions and zero thread fetches: the push/append path is
+	// not invoked for any conversation (US-2 scenario 2), and no
+	// conversations.replies call exists to make — "Slack returns 0
+	// messages and threads".
+	if got := len(emitter.Records); got != 0 {
+		t.Errorf("emitted %d records, want 0 (the emitter is not invoked for any conversation)", got)
+	}
+	if got := len(client.RepliesCalls); got != 0 {
+		t.Errorf("replies calls = %d, want 0 (no thread work on an empty window)", got)
+	}
+
+	// No advancement means no save: StateAdvanced is the
+	// save-if-advanced rule's key and Writes is its observable — the
+	// seed save is still the only one.
+	if summary.StateAdvanced {
+		t.Error("StateAdvanced = true, want false (no checkpoint moved)")
+	}
+	if got, want := store.Writes, 1; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed only; the empty re-run must not touch state)", got, want)
+	}
+
+	// What the file would have held: both entries come back exactly as
+	// seeded — greatest ts, diagnostic timestamp, and the open-thread
+	// map untouched.
+	after, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the run: %v", err)
+	}
+	for _, id := range []string{"C012ABC34D", "C056QRS78E"} {
+		got, want := after.Conversations[id], seed.Conversations[id]
+		if got == nil {
+			t.Fatalf("state after the run has no entry for %s", id)
+		}
+		if got.LastSeenTS != want.LastSeenTS {
+			t.Errorf("conversation %s LastSeenTS = %q, want %q (unchanged)", id, got.LastSeenTS, want.LastSeenTS)
+		}
+		if got.LastSeenAt != want.LastSeenAt {
+			t.Errorf("conversation %s LastSeenAt = %q, want %q (unchanged)", id, got.LastSeenAt, want.LastSeenAt)
+		}
+		if !maps.Equal(got.Threads, want.Threads) {
+			t.Errorf("conversation %s Threads = %v, want %v (unchanged)", id, got.Threads, want.Threads)
+		}
+	}
+}
+
+// TestCollect_IdempotentReRun_SecondRunEmitsNothingAndStateStaysByteEqual pins
+// T025 — US-2's two-run acceptance gate for the 15-minute schedule (FR-019,
+// SC-002). Run one is a genuine first run: the store starts empty, the walk
+// omits oldest (FR-005), and every seeded message is candidate-new, so the
+// checkpoints run two loads are the ones the production promote-and-save path
+// actually wrote — not a test-seeded stand-in. Run two then faces the
+// unchanged workspace: each conversation's second seeded page is the empty
+// terminal response a window-honoring Slack returns for oldest =
+// last_seen_ts (data-model.md's "Empty re-run" transition; fake_client.go's
+// serving rule names this exact case), and the run MUST come back empty —
+// zero records (US-2 scenarios 1 and 2: the push/append path is not invoked
+// for any conversation), zero thread fetches, no advancement, no Save, and
+// state byte-equal across the run (scenario 3).
+//
+// Byte-equality is pinned through both observables the state layer exposes:
+// the unchanged Writes counter proves Save was never invoked (FR-019 skips
+// the save entirely rather than rewriting identical bytes), and the marshaled
+// store.Load() bytes from before and after run two compare equal —
+// CollectorState.MarshalJSON emits exactly the bytes FileStateStore.Save
+// writes and encoding/json sorts map keys, so equal bytes are the in-memory
+// form of SC-002's file comparison.
+// TestCollect_OldestWindow_EmptyReRunEmitsNothingAndWritesNoState pins the
+// same window-honoring response against a test-seeded store in a single run;
+// this test's addition is the cadence — run one's own promotion supplies run
+// two's window — while the loose-Slack complements (a window that ignores
+// oldest and re-serves old messages, skipped locally by the ts <= last_seen_ts
+// rule) live in TestCollect_NoNewMessages_CheckpointDoesNotAdvance and
+// TestCollect_Stream_BoundaryMessage_SkippedViaLastSeenComparison.
+func TestCollect_IdempotentReRun_SecondRunEmitsNothingAndStateStaysByteEqual(t *testing.T) {
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+		convEntry("C056QRS78E", "design", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+	}
+	client := NewFakeSlackClient()
+
+	// Each conversation serves two pages: run one's single terminal page of
+	// messages, then run two's empty terminal page — the response a
+	// window-honoring Slack returns when nothing is newer than the
+	// checkpoint run one wrote. Slack's own state is unchanged; the empty
+	// page is what the oldest window makes of it.
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000100", "engineering, collected by the first run"),
+			pageMessage("1712150400.000200", "engineering, collected by the first run too"),
+			pageMessage("1712150400.000300", "engineering, the first run's greatest ts"),
+		}, false, ""),
+		historyPage(nil, false, ""),
+	}
+	client.History["C056QRS78E"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150600.000100", "design, collected by the first run"),
+			pageMessage("1712150600.000200", "design, the first run's greatest ts"),
+		}, false, ""),
+		historyPage(nil, false, ""),
+	}
+
+	// Run one: the first run over the fresh store — the emitted count the
+	// re-run is measured against, and the one save that establishes the
+	// checkpoints run two must leave untouched.
+	firstEmitter := &FakeRecordEmitter{}
+	opts := Options{
+		Client:  client,
+		Scope:   *scope,
+		Emitter: firstEmitter,
+		TeamID:  "T012ABCD9",
+	}
+	store := &MemoryStateStore{}
+	first := runCollectorWithStore(t, opts, store)
+
+	if got, want := len(first.Conversations), 2; got != want {
+		t.Fatalf("first run Conversations = %d entries, want %d (one per in-scope conversation)", got, want)
+	}
+	firstEng, firstDesign := first.Conversations[0], first.Conversations[1]
+	if firstEng.ConversationID != "C012ABC34D" || firstDesign.ConversationID != "C056QRS78E" {
+		t.Fatalf("first run order = [%s, %s], want [C012ABC34D, C056QRS78E] (scope-sorted)", firstEng.ConversationID, firstDesign.ConversationID)
+	}
+	for _, result := range []struct {
+		got          ConversationResult
+		wantEmitted  int
+		wantLastSeen string
+	}{
+		{firstEng, 3, "1712150400.000300"},
+		{firstDesign, 2, "1712150600.000200"},
+	} {
+		if result.got.Err != nil {
+			t.Fatalf("first run conversation %s err = %v, want nil", result.got.ConversationID, result.got.Err)
+		}
+		if got, want := result.got.PagesStreamed, 1; got != want {
+			t.Errorf("first run conversation %s PagesStreamed = %d, want %d", result.got.ConversationID, got, want)
+		}
+		if got, want := result.got.MessagesEmitted, result.wantEmitted; got != want {
+			t.Errorf("first run conversation %s MessagesEmitted = %d, want %d", result.got.ConversationID, got, want)
+		}
+		if got, want := result.got.NewLastSeenTS, result.wantLastSeen; got != want {
+			t.Errorf("first run conversation %s NewLastSeenTS = %q, want %q", result.got.ConversationID, got, want)
+		}
+	}
+	if got, want := len(firstEmitter.Records), 5; got != want {
+		t.Fatalf("first run emitted %d records, want %d (the captured count the second run is measured against)", got, want)
+	}
+	if !first.StateAdvanced {
+		t.Fatal("first run StateAdvanced = false, want true (both conversations advanced)")
+	}
+	if got, want := store.Writes, 1; got != want {
+		t.Fatalf("MemoryStateStore.Writes after the first run = %d, want %d (the fresh store's only write is the first run's save)", got, want)
+	}
+
+	// What the state file would hold entering run two: the loaded state's
+	// marshaled bytes, and the checkpoints run two's window derives from —
+	// asserted against real entry contents, not against absence.
+	stateBefore, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() before the second run: %v", err)
+	}
+	beforeBytes, err := json.Marshal(stateBefore)
+	if err != nil {
+		t.Fatalf("marshaling state before the second run: %v", err)
+	}
+	for id, wantTS := range map[string]string{
+		"C012ABC34D": "1712150400.000300",
+		"C056QRS78E": "1712150600.000200",
+	} {
+		checkpoint := stateBefore.Conversations[id]
+		if checkpoint == nil || checkpoint.LastSeenTS != wantTS {
+			t.Fatalf("checkpoint %s before the second run = %+v, want LastSeenTS %q (promoted by the first run's save)", id, checkpoint, wantTS)
+		}
+		if checkpoint.LastSeenAt == "" {
+			t.Errorf("checkpoint %s LastSeenAt = empty, want the first run's diagnostic timestamp", id)
+		}
+	}
+	writesBeforeSecondRun := store.Writes
+	callsBeforeSecondRun := len(client.HistoryCalls)
+
+	// Run two: the launchd cadence's next 15-minute invocation — a fresh
+	// collector and emitter over the same client and store, with the
+	// workspace unchanged since run one.
+	secondEmitter := &FakeRecordEmitter{}
+	opts.Emitter = secondEmitter
+	second := runCollectorWithStore(t, opts, store)
+
+	// The re-run still drains the scope — one result per conversation in
+	// scope-sorted order — and a fully empty run is not an error.
+	if got, want := len(second.Conversations), 2; got != want {
+		t.Fatalf("second run Conversations = %d entries, want %d (the empty re-run still drains the scope)", got, want)
+	}
+	if got, want := second.Conversations[0].ConversationID, "C012ABC34D"; got != want {
+		t.Errorf("second run Conversations[0] = %q, want %q (scope-sorted order)", got, want)
+	}
+	if got, want := second.Conversations[1].ConversationID, "C056QRS78E"; got != want {
+		t.Errorf("second run Conversations[1] = %q, want %q (scope-sorted order)", got, want)
+	}
+	if second.Err != nil {
+		t.Errorf("second run summary.Err = %v, want nil (a fully empty run is not an error)", second.Err)
+	}
+	for _, result := range second.Conversations {
+		if result.Err != nil {
+			t.Errorf("second run conversation %s err = %v, want nil", result.ConversationID, result.Err)
+		}
+		if got, want := result.PagesStreamed, 1; got != want {
+			t.Errorf("second run conversation %s PagesStreamed = %d, want %d (one window probe; the empty terminal page ends the walk)", result.ConversationID, got, want)
+		}
+		if got, want := result.ThreadsFetched, 0; got != want {
+			t.Errorf("second run conversation %s ThreadsFetched = %d, want %d (0 messages means no parent surfaced)", result.ConversationID, got, want)
+		}
+		if got, want := result.MessagesEmitted, 0; got != want {
+			t.Errorf("second run conversation %s MessagesEmitted = %d, want %d", result.ConversationID, got, want)
+		}
+		if got := result.NewLastSeenTS; got != "" {
+			t.Errorf("second run conversation %s NewLastSeenTS = %q, want empty (nothing advanced)", result.ConversationID, got)
+		}
+	}
+
+	// US-2 scenarios 1 and 2: the second run emits zero records — the
+	// push/append path is not invoked for any conversation — and no thread
+	// work exists to make ("Slack returns 0 messages and threads").
+	if got := len(secondEmitter.Records); got != 0 {
+		t.Errorf("second run emitted %d records, want 0 (the emitter is not invoked for any conversation)", got)
+	}
+	if got := len(client.RepliesCalls); got != 0 {
+		t.Errorf("replies calls = %d, want 0 (no thread work on an empty window)", got)
+	}
+
+	// The window run two asked for is the checkpoint run one promoted: one
+	// history request per conversation carrying that conversation's
+	// first-run greatest ts as oldest, the spec's page budget, and a fresh
+	// cursor — the bounded work an empty re-run performs.
+	secondRunCalls := client.HistoryCalls[callsBeforeSecondRun:]
+	if got, want := len(secondRunCalls), 2; got != want {
+		t.Fatalf("second run history calls = %d, want %d (one per conversation)", got, want)
+	}
+	wantOldest := map[string]string{
+		"C012ABC34D": "1712150400.000300",
+		"C056QRS78E": "1712150600.000200",
+	}
+	for i, call := range secondRunCalls {
+		if got, want := call.Oldest, wantOldest[call.ChannelID]; got != want {
+			t.Errorf("second run history call %d (%s) oldest = %q, want %q (the checkpoint the first run promoted; FR-005)", i, call.ChannelID, got, want)
+		}
+		if got, want := call.Limit, historyPageLimit; got != want {
+			t.Errorf("second run history call %d (%s) limit = %d, want %d (the spec's page budget)", i, call.ChannelID, got, want)
+		}
+		if got, want := call.Cursor, ""; got != want {
+			t.Errorf("second run history call %d (%s) cursor = %q, want %q (a fresh walk)", i, call.ChannelID, got, want)
+		}
+	}
+
+	// No advancement means no save (FR-019): StateAdvanced is the
+	// save-if-advanced rule's key and the unchanged Writes counter is its
+	// observable — the first run's save is still the only one.
+	if second.StateAdvanced {
+		t.Error("second run StateAdvanced = true, want false (no checkpoint moved)")
+	}
+	if got, want := store.Writes, writesBeforeSecondRun; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the second run must not call Save)", got, want)
+	}
+
+	// US-2 scenario 3, SC-002: the state the file would hold is byte-equal
+	// across the second run — the marshaled bytes compare equal before and
+	// after, the in-memory form of the file comparison.
+	after, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the second run: %v", err)
+	}
+	afterBytes, err := json.Marshal(after)
+	if err != nil {
+		t.Fatalf("marshaling state after the second run: %v", err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Errorf("state bytes changed across the second run: before %s, after %s", beforeBytes, afterBytes)
+	}
+}
+
+// TestCollect_StagingIsolation_MidConversationFailureDiscardsStagingAndPromotesOthers
+// pins the T026 contract — FR-013's staging half, from the failure side. A
+// typed failure landing mid-conversation — page one served and emitted, page
+// two's fetch in flight — discards only that conversation's staging: the
+// stored checkpoint does not advance, and the persisted entry keeps its
+// pre-run last_seen_ts, diagnostic last_seen_at, and threads untouched. The
+// conversations before and after it in scope order still collect and
+// promote — failure isolation continues the run where an interrupt stops it
+// — and the run's single save carries both promotions. RunSummary records
+// the failure per-conversation: the failed entry wraps the injected typed
+// error with its classification intact, summary.Err joins it, and Run
+// itself returns no error on partial success (runCollectorWithStore fails
+// this test if it does).
+//
+// The injected failure is an exhausted rate limit on page two's fetch: the
+// shared limiter already retried the 429 honoring Retry-After, so the walk
+// sees the terminal *slackapi.RateLimitError mid-walk (FR-016) — a failure
+// that can land on any page, not only the first, unlike the not_in_channel
+// lane TestCollect_HistoryFailure_IsolatedPerConversation pins, and a typed
+// failure rather than the context cancellation
+// TestCollect_Interrupt_InFlightConversationDiscardsStaging pins.
+func TestCollect_StagingIsolation_MidConversationFailureDiscardsStagingAndPromotesOthers(t *testing.T) {
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+		convEntry("C056QRS78E", "design", models.ConversationTypeChannel, true),
+		convEntry("D056QRS12F", "jane", models.ConversationTypeDM, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+	}
+	client := NewFakeSlackClient()
+	emitter := &FakeRecordEmitter{}
+
+	// The conversation before the failure completes on one page. The
+	// failing conversation is mid-walk when the failure lands: page one
+	// serves and emits, and page two's fetch is the one that fails — the
+	// candidate page one reached is the staging the failure must discard.
+	// The conversation after the failure is the run-continuation proof:
+	// failure isolation collects it where an interrupt would not reach.
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000100", "collected to completion before the failure"),
+			pageMessage("1712150400.000200", "the conversation before the failure promotes"),
+		}, false, ""),
+	}
+	client.History["C056QRS78E"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000150", "emitted from the page before the failing fetch"),
+			pageMessage("1712150400.000250", "emitted too; the candidate it reached is the staging the failure discards"),
+		}, true, "cursor-page-two"),
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000350", "never fetched; the walk stopped at the failed fetch"),
+			pageMessage("1712150400.000450", "never fetched either"),
+		}, false, ""),
+	}
+	client.History["D056QRS12F"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000300", "collected after the failure; the run continued"),
+			pageMessage("1712150400.000400", "the conversation after the failure promotes too"),
+		}, false, ""),
+	}
+
+	// The failure lands on C056QRS78E's second fetch: the sequence's nil
+	// entry lets page one serve, then the terminal rate limit — the shared
+	// limiter's exhausted 429 retries (FR-016) — fails page two's fetch
+	// without consuming it.
+	client.HistoryErrors["C056QRS78E"] = []error{
+		nil,
+		&slackapi.RateLimitError{RetryAfter: time.Second},
+	}
+
+	// Every conversation carries a stored checkpoint — and the failing one
+	// a diagnostic timestamp and thread entry — so "did not advance" is
+	// asserted against the pre-run entry contents, not against absence.
+	store := &MemoryStateStore{}
+	if err := store.Save(&CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {LastSeenTS: "1712150400.000050", LastSeenAt: "2026-12-03T17:00:00Z"},
+			"C056QRS78E": {
+				LastSeenTS: "1712150400.000060",
+				LastSeenAt: "2026-12-03T17:30:00Z",
+				Threads:    map[string]string{"1712140000.000100": "1712140000.000200"},
+			},
+			"D056QRS12F": {LastSeenTS: "1712150400.000070", LastSeenAt: "2026-12-03T18:00:00Z"},
+		},
+	}); err != nil {
+		t.Fatalf("seeding MemoryStateStore: %v", err)
+	}
+
+	opts := Options{
+		Client:  client,
+		Scope:   *scope,
+		Emitter: emitter,
+		TeamID:  "T012ABCD9",
+	}
+	summary := runCollectorWithStore(t, opts, store)
+
+	// The scope drains — one result per conversation in the scope's sorted
+	// order — and partial success is not a run error (the helper fails the
+	// test if Run returns one).
+	wantOrder := []string{"C012ABC34D", "C056QRS78E", "D056QRS12F"}
+	if got, want := len(summary.Conversations), len(wantOrder); got != want {
+		t.Fatalf("summary.Conversations = %d entries, want %d (one per in-scope conversation)", got, want)
+	}
+	for i, id := range wantOrder {
+		if summary.Conversations[i].ConversationID != id {
+			t.Fatalf("summary.Conversations[%d] = %q, want %q (scope-sorted order)", i, summary.Conversations[i].ConversationID, id)
+		}
+	}
+	before, failed, after := summary.Conversations[0], summary.Conversations[1], summary.Conversations[2]
+
+	// The conversation before the failure collected and promoted.
+	if before.Err != nil {
+		t.Errorf("conversation before the failure err = %v, want nil", before.Err)
+	}
+	if got, want := before.PagesStreamed, 1; got != want {
+		t.Errorf("conversation before the failure PagesStreamed = %d, want %d", got, want)
+	}
+	if got, want := before.MessagesEmitted, 2; got != want {
+		t.Errorf("conversation before the failure MessagesEmitted = %d, want %d", got, want)
+	}
+	if got, want := before.NewLastSeenTS, "1712150400.000200"; got != want {
+		t.Errorf("conversation before the failure NewLastSeenTS = %q, want %q", got, want)
+	}
+
+	// The failed conversation: partial work emitted, staging discarded, no
+	// advancement — and the recorded error is the typed mid-walk failure
+	// with its classification intact through the wrap.
+	if failed.Err == nil {
+		t.Fatal("failed conversation err = nil, want the page-two fetch failure")
+	}
+	var convErr *ConversationError
+	if !errors.As(failed.Err, &convErr) || convErr.ConversationID != "C056QRS78E" || convErr.Op != OpConversationHistory {
+		t.Errorf("failed conversation err = %v, want *ConversationError for C056QRS78E with op %q", failed.Err, OpConversationHistory)
+	}
+	var rateLimitErr *slackapi.RateLimitError
+	if !errors.As(failed.Err, &rateLimitErr) || rateLimitErr.RetryAfter != time.Second {
+		t.Errorf("failed conversation err = %v, want a wrapped *slackapi.RateLimitError with RetryAfter %v", failed.Err, time.Second)
+	}
+	if got, want := failed.PagesStreamed, 1; got != want {
+		t.Errorf("failed conversation PagesStreamed = %d, want %d (page one was served and emitted before the failure)", got, want)
+	}
+	if got, want := failed.MessagesEmitted, 2; got != want {
+		t.Errorf("failed conversation MessagesEmitted = %d, want %d (partial work is emitted, at-least-once)", got, want)
+	}
+	if got := failed.NewLastSeenTS; got != "" {
+		t.Errorf("failed conversation NewLastSeenTS = %q, want empty (the mid-walk failure discards its staging; FR-013)", got)
+	}
+
+	// The conversation after the failure collected and promoted too — the
+	// continuation an interrupt would not have reached.
+	if after.Err != nil {
+		t.Errorf("conversation after the failure err = %v, want nil (failure isolation continues the run)", after.Err)
+	}
+	if got, want := after.PagesStreamed, 1; got != want {
+		t.Errorf("conversation after the failure PagesStreamed = %d, want %d", got, want)
+	}
+	if got, want := after.MessagesEmitted, 2; got != want {
+		t.Errorf("conversation after the failure MessagesEmitted = %d, want %d", got, want)
+	}
+	if got, want := after.NewLastSeenTS, "1712150400.000400"; got != want {
+		t.Errorf("conversation after the failure NewLastSeenTS = %q, want %q", got, want)
+	}
+
+	// RunSummary records the failure per-conversation: summary.Err joins
+	// it while the successful conversations' advancement is still reported.
+	if summary.Err == nil {
+		t.Fatal("summary.Err = nil, want the joined per-conversation failure")
+	}
+	var joined *ConversationError
+	if !errors.As(summary.Err, &joined) || joined.ConversationID != "C056QRS78E" {
+		t.Errorf("summary.Err = %v, want the *ConversationError for C056QRS78E inside the join", summary.Err)
+	}
+	if !summary.StateAdvanced {
+		t.Error("StateAdvanced = false, want true (the successful conversations advanced)")
+	}
+
+	// The save-if-advanced rule wrote exactly once — the seed plus the
+	// run's single save — and that save promoted both successful
+	// conversations' checkpoints while the failed one's entry stayed
+	// frozen: same last_seen_ts, same diagnostic last_seen_at, same
+	// threads.
+	if got, want := store.Writes, 2; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed plus the run's one save)", got, want)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("loading state after the run: %v", err)
+	}
+	for id, wantTS := range map[string]string{
+		"C012ABC34D": "1712150400.000200",
+		"C056QRS78E": "1712150400.000060",
+		"D056QRS12F": "1712150400.000400",
+	} {
+		checkpoint := loaded.Conversations[id]
+		if checkpoint == nil || checkpoint.LastSeenTS != wantTS {
+			t.Errorf("checkpoint %s = %+v, want LastSeenTS %q (only the failed conversation stays frozen)", id, checkpoint, wantTS)
+		}
+	}
+	for id, seededAt := range map[string]string{
+		"C012ABC34D": "2026-12-03T17:00:00Z",
+		"D056QRS12F": "2026-12-03T18:00:00Z",
+	} {
+		checkpoint := loaded.Conversations[id]
+		if checkpoint == nil {
+			t.Errorf("state after the run has no entry for %s, want the promoted checkpoint", id)
+			continue
+		}
+		if checkpoint.LastSeenAt == "" || checkpoint.LastSeenAt == seededAt {
+			t.Errorf("checkpoint %s LastSeenAt = %q, want the run's diagnostic timestamp (promotion rewrote the entry)", id, checkpoint.LastSeenAt)
+		}
+	}
+	failedCheckpoint := loaded.Conversations["C056QRS78E"]
+	if failedCheckpoint == nil {
+		t.Fatal("state after the run has no entry for C056QRS78E, want the frozen pre-run checkpoint")
+	}
+	if got, want := failedCheckpoint.LastSeenAt, "2026-12-03T17:30:00Z"; got != want {
+		t.Errorf("failed conversation LastSeenAt = %q, want %q (the frozen entry keeps its diagnostic timestamp)", got, want)
+	}
+	wantThreads := map[string]string{"1712140000.000100": "1712140000.000200"}
+	if got := failedCheckpoint.Threads; !maps.Equal(got, wantThreads) {
+		t.Errorf("failed conversation Threads = %v, want %v (the frozen entry keeps its thread map)", got, wantThreads)
+	}
+
+	// The Slack surface: the failing conversation made exactly two calls —
+	// page one's successful fetch and page two's failed fetch, which the
+	// walk does not retry (the limiter's retries happened below the seam)
+	// — and the conversations before and after it one call each. The
+	// failed fetch carried page one's cursor: the failure is genuinely
+	// mid-conversation, not a first-fetch failure.
+	callsFor := func(id string) int {
+		n := 0
+		for _, call := range client.HistoryCalls {
+			if call.ChannelID == id {
+				n++
+			}
+		}
+		return n
+	}
+	if got, want := callsFor("C012ABC34D"), 1; got != want {
+		t.Errorf("history calls for C012ABC34D = %d, want %d", got, want)
+	}
+	if got, want := callsFor("C056QRS78E"), 2; got != want {
+		t.Errorf("history calls for C056QRS78E = %d, want %d (page one's fetch plus the failed page-two fetch)", got, want)
+	}
+	if got, want := callsFor("D056QRS12F"), 1; got != want {
+		t.Errorf("history calls for D056QRS12F = %d, want %d (failure isolation still collects it)", got, want)
+	}
+	erroredFetches := 0
+	for _, call := range client.HistoryCalls {
+		if call.ChannelID != "C056QRS78E" || call.Err == nil {
+			continue
+		}
+		erroredFetches++
+		if got, want := call.Cursor, "cursor-page-two"; got != want {
+			t.Errorf("failed fetch cursor = %q, want %q (the failure is page two's fetch, mid-conversation)", got, want)
+		}
+		var injected *slackapi.RateLimitError
+		if !errors.As(call.Err, &injected) {
+			t.Errorf("failed fetch err = %v, want the injected *slackapi.RateLimitError", call.Err)
+		}
+	}
+	if got, want := erroredFetches, 1; got != want {
+		t.Errorf("errored fetches for C056QRS78E = %d, want %d", got, want)
+	}
+	if got := len(client.RepliesCalls); got != 0 {
+		t.Errorf("replies calls = %d, want 0 (no thread work in this scenario)", got)
+	}
+
+	// Emissions carry the successful conversations' records plus the
+	// failed conversation's page one — partial work stays emitted,
+	// at-least-once — while page two's never-fetched messages appear
+	// nowhere.
+	wantTSs := []string{
+		"1712150400.000100", "1712150400.000200", // C012ABC34D
+		"1712150400.000150", "1712150400.000250", // C056QRS78E, page one
+		"1712150400.000300", "1712150400.000400", // D056QRS12F
+	}
+	if got := emittedTSs(emitter); !slices.Equal(got, wantTSs) {
+		t.Errorf("emitted ts = %v, want %v (scope order, and the failed conversation's page two never fetched)", got, wantTSs)
 	}
 }
 
@@ -1515,6 +2209,499 @@ func TestCollect_AuthFailure_StopsBeforeFurtherConversations(t *testing.T) {
 	}
 	if got, want := store.Writes, 0; got != want {
 		t.Errorf("MemoryStateStore.Writes = %d, want %d (no state is written for an aborted run)", got, want)
+	}
+}
+
+// cancellingClient is the interrupt tests' SlackClient. It wraps the
+// package FakeSlackClient and cancels the run's context on the first
+// history request for a chosen conversation, modeling the SIGINT/SIGTERM
+// moment: the signal lands while a page is being fetched, the fake still
+// serves the page it was asked for, and the walk — which honors
+// cancellation at page boundaries — finishes emitting the page it holds
+// and stops before requesting the next. That shape is deterministic in a
+// way the ctx-agnostic fake cannot produce on its own. Cancellation is
+// one-shot, and all recordings accumulate on the wrapped fake, so a
+// second Run driven through the fake directly (the resumed run below)
+// observes both runs' calls in one HistoryCalls slice.
+type cancellingClient struct {
+	*FakeSlackClient
+
+	// cancelOnID is the conversation whose first history request cancels
+	// the run's context.
+	cancelOnID string
+
+	// cancel cancels the run's context.
+	cancel context.CancelFunc
+
+	// cancelled makes the cancellation one-shot.
+	cancelled bool
+}
+
+// GetConversationHistory cancels the run's context on the first request
+// for cancelOnID — before delegating, so the cancellation is already
+// visible when the wrapped fake serves the page — then serves and records
+// through the fake normally.
+func (c *cancellingClient) GetConversationHistory(ctx context.Context, channelID string, opts *slackapi.HistoryOptions) (*slackapi.HistoryResponse, error) {
+	if channelID == c.cancelOnID && !c.cancelled {
+		c.cancelled = true
+		c.cancel()
+	}
+	return c.FakeSlackClient.GetConversationHistory(ctx, channelID, opts)
+}
+
+func TestCollect_Interrupt_InFlightConversationDiscardsStaging(t *testing.T) {
+	// Spec interrupt edge case, the T023 contract: SIGINT/SIGTERM cancels
+	// Run's context mid-walk; the in-flight conversation stops at its next
+	// page boundary, its staging — the checkpoint candidate its already
+	// emitted messages had reached — is discarded, and its checkpoint does
+	// not advance. Conversations that completed before the interruption
+	// still promote and save (research.md Decision 8: "no state is written
+	// for it" scopes to the interrupted conversation). Cancellation is not
+	// run-level: the scope drains with one result per conversation — each
+	// never-reached conversation stops at its first boundary without any
+	// Slack call — and Run returns a nil error with the interruptions
+	// aggregated in RunSummary.Err.
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+		convEntry("C056QRS78E", "design", models.ConversationTypeChannel, true),
+		convEntry("C078XYZ90A", "ops", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+	}
+	client := NewFakeSlackClient()
+	emitter := &FakeRecordEmitter{}
+
+	// The first conversation completes on one page. The second is
+	// mid-walk when the signal lands: its first page is the one being
+	// fetched at cancellation (two messages emit before the walk stops),
+	// and its second page is never requested. The third is never reached.
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000100", "collected to completion before the interruption"),
+			pageMessage("1712150400.000200", "the completed conversation's greatest ts"),
+		}, false, ""),
+	}
+	client.History["C056QRS78E"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000150", "emitted from the page in flight when the signal landed"),
+			pageMessage("1712150400.000250", "emitted too; the candidate it reached is the staging the interrupt discards"),
+		}, true, "cursor-never-requested"),
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000350", "never fetched; the walk stopped at the boundary"),
+			pageMessage("1712150400.000450", "never fetched either"),
+		}, false, ""),
+	}
+	client.History["C078XYZ90A"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000300", "must never be fetched; the run was already cancelled"),
+		}, false, ""),
+	}
+
+	// Every conversation carries a stored checkpoint so "did not advance"
+	// is asserted against the pre-run values, not against absence.
+	store := &MemoryStateStore{}
+	if err := store.Save(&CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {LastSeenTS: "1712150400.000050"},
+			"C056QRS78E": {LastSeenTS: "1712150400.000060"},
+			"C078XYZ90A": {LastSeenTS: "1712150400.000070"},
+		},
+	}); err != nil {
+		t.Fatalf("seeding MemoryStateStore: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	interrupting := &cancellingClient{FakeSlackClient: client, cancelOnID: "C056QRS78E", cancel: cancel}
+	opts := Options{
+		Client:  interrupting,
+		Scope:   *scope,
+		Emitter: emitter,
+		TeamID:  "T012ABCD9",
+	}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	c.store = store
+	summary, runErr := c.Run(ctx)
+
+	// Cancellation is not run-level: the interrupted run still returns a
+	// nil error, with the interruptions aggregated in the summary.
+	if runErr != nil {
+		t.Fatalf("Run() error = %v, want nil (cancellation winds the run down per-conversation; it is not a run-level abort)", runErr)
+	}
+	if summary == nil {
+		t.Fatal("Run() = (nil, nil), want the drained summary")
+	}
+
+	// The scope drains: one result per in-scope conversation, in the
+	// scope's sorted ID order.
+	wantOrder := []string{"C012ABC34D", "C056QRS78E", "C078XYZ90A"}
+	if got, want := len(summary.Conversations), len(wantOrder); got != want {
+		t.Fatalf("summary.Conversations = %d entries, want %d (the cancelled run still drains the scope)", got, want)
+	}
+	for i, id := range wantOrder {
+		if summary.Conversations[i].ConversationID != id {
+			t.Fatalf("summary.Conversations[%d] = %q, want %q (scope-sorted order)", i, summary.Conversations[i].ConversationID, id)
+		}
+	}
+	first, inFlight, neverReached := summary.Conversations[0], summary.Conversations[1], summary.Conversations[2]
+
+	// The conversation that completed before the interruption promoted.
+	if first.Err != nil {
+		t.Errorf("completed conversation err = %v, want nil (it finished before the signal)", first.Err)
+	}
+	if got, want := first.MessagesEmitted, 2; got != want {
+		t.Errorf("completed conversation MessagesEmitted = %d, want %d", got, want)
+	}
+	if got, want := first.NewLastSeenTS, "1712150400.000200"; got != want {
+		t.Errorf("completed conversation NewLastSeenTS = %q, want %q (its checkpoint advanced and saved)", got, want)
+	}
+
+	// The in-flight conversation: partial work emitted, staging
+	// discarded, no advancement — the T023 core.
+	if inFlight.Err == nil {
+		t.Fatal("in-flight conversation err = nil, want the interrupt error")
+	}
+	var convErr *ConversationError
+	if !errors.As(inFlight.Err, &convErr) || convErr.ConversationID != "C056QRS78E" || convErr.Op != OpConversationHistory {
+		t.Errorf("in-flight conversation err = %v, want *ConversationError for C056QRS78E with op %q", inFlight.Err, OpConversationHistory)
+	}
+	if !errors.Is(inFlight.Err, context.Canceled) {
+		t.Errorf("in-flight conversation err = %v, want it to wrap context.Canceled", inFlight.Err)
+	}
+	if got, want := inFlight.Err.Error(), "conversations.history C056QRS78E: run interrupted: context canceled"; got != want {
+		t.Errorf("in-flight conversation err = %q, want %q", got, want)
+	}
+	if got, want := inFlight.PagesStreamed, 1; got != want {
+		t.Errorf("in-flight conversation PagesStreamed = %d, want %d (the page in flight was served and emitted)", got, want)
+	}
+	if got, want := inFlight.MessagesEmitted, 2; got != want {
+		t.Errorf("in-flight conversation MessagesEmitted = %d, want %d (partial work is emitted, at-least-once)", got, want)
+	}
+	if got := inFlight.NewLastSeenTS; got != "" {
+		t.Errorf("in-flight conversation NewLastSeenTS = %q, want empty (the interrupt discards its staging; FR-013)", got)
+	}
+
+	// The never-reached conversation stopped at its first boundary with
+	// the same interrupt error and no Slack call.
+	if neverReached.Err == nil || !errors.Is(neverReached.Err, context.Canceled) {
+		t.Errorf("never-reached conversation err = %v, want the interrupt error wrapping context.Canceled", neverReached.Err)
+	}
+	if got, want := neverReached.PagesStreamed, 0; got != want {
+		t.Errorf("never-reached conversation PagesStreamed = %d, want %d", got, want)
+	}
+	if got := neverReached.NewLastSeenTS; got != "" {
+		t.Errorf("never-reached conversation NewLastSeenTS = %q, want empty", got)
+	}
+
+	// The interruptions are aggregated in the summary.
+	if !errors.Is(summary.Err, context.Canceled) {
+		t.Errorf("summary.Err = %v, want the joined interruptions wrapping context.Canceled", summary.Err)
+	}
+
+	// The completed conversation's advancement fired the one save; the
+	// interrupted and never-reached conversations' checkpoints did not
+	// move.
+	if !summary.StateAdvanced {
+		t.Error("StateAdvanced = false, want true (the pre-interruption conversation advanced)")
+	}
+	if got, want := store.Writes, 2; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed plus the interrupted run's one save)", got, want)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("loading state after the interrupted run: %v", err)
+	}
+	for id, wantTS := range map[string]string{
+		"C012ABC34D": "1712150400.000200",
+		"C056QRS78E": "1712150400.000060",
+		"C078XYZ90A": "1712150400.000070",
+	} {
+		checkpoint := loaded.Conversations[id]
+		if checkpoint == nil || checkpoint.LastSeenTS != wantTS {
+			t.Errorf("checkpoint %s = %+v, want LastSeenTS %q (only the completed conversation advanced)", id, checkpoint, wantTS)
+		}
+	}
+
+	// The Slack surface: one call each for the completed and in-flight
+	// conversations, none for the never-reached one; emissions carry the
+	// completed conversation's records plus the interrupted page's.
+	callsFor := func(id string) int {
+		n := 0
+		for _, call := range client.HistoryCalls {
+			if call.ChannelID == id {
+				n++
+			}
+		}
+		return n
+	}
+	if got, want := callsFor("C012ABC34D"), 1; got != want {
+		t.Errorf("history calls for C012ABC34D = %d, want %d", got, want)
+	}
+	if got, want := callsFor("C056QRS78E"), 1; got != want {
+		t.Errorf("history calls for C056QRS78E = %d, want %d (the walk stopped at the page boundary; page two was never requested)", got, want)
+	}
+	if got, want := callsFor("C078XYZ90A"), 0; got != want {
+		t.Errorf("history calls for C078XYZ90A = %d, want %d (a cancelled run makes no Slack call for conversations it never reached)", got, want)
+	}
+	if got, want := len(emitter.Records), 4; got != want {
+		t.Fatalf("emitted %d records, want %d (the completed conversation's two plus the interrupted page's two)", got, want)
+	}
+	for _, r := range emitter.Records {
+		if r.ConversationID == "C078XYZ90A" {
+			t.Errorf("emitted a record for the never-reached conversation %s", r.ConversationID)
+		}
+	}
+}
+
+func TestCollect_Interrupt_NextRunResumesFromPriorCheckpoint(t *testing.T) {
+	// The second half of the T023 contract: because the interrupted
+	// conversation's staging was discarded, the next run MUST resume from
+	// the prior last_seen_ts — its first history request carries the
+	// pre-interrupt checkpoint as oldest, never the greater ts the
+	// interrupted walk had already emitted. The re-run re-emits the
+	// interrupted page's messages (at-least-once; duplicate suppression
+	// is the ingest receiver's concern, #24), completes the walk, and
+	// advances the checkpoint through the same promotion seam — this time
+	// to completion.
+	opts := validOptions(t)
+	client := opts.Client.(*FakeSlackClient)
+
+	// Page one is seeded twice: the interrupted run consumes the first
+	// copy, and the resumed run — whose oldest is still the pre-interrupt
+	// checkpoint — receives the same messages again, modeling what Slack
+	// returns for an un-advanced window (the at-least-once re-fetch the
+	// edge case's resume depends on).
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000100", "emitted before the interruption and re-emitted after"),
+			pageMessage("1712150400.000200", "the candidate the interrupt discarded"),
+		}, true, "cursor-page-two"),
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000100", "the re-fetched window returns the same messages"),
+			pageMessage("1712150400.000200", "re-emitted at-least-once"),
+		}, true, "cursor-page-two"),
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000300", "first message only the resumed run reaches"),
+			pageMessage("1712150400.000400", "the resumed run's greatest ts"),
+		}, false, ""),
+	}
+
+	const seedTS = "1712150400.000050"
+	store := &MemoryStateStore{}
+	if err := store.Save(&CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {LastSeenTS: seedTS},
+		},
+	}); err != nil {
+		t.Fatalf("seeding MemoryStateStore: %v", err)
+	}
+
+	// Run one: interrupted after the first page is served and emitted —
+	// the staging this run reaches must die with it.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	interruptedEmitter := &FakeRecordEmitter{}
+	interrupting := &cancellingClient{FakeSlackClient: client, cancelOnID: "C012ABC34D", cancel: cancel}
+	opts.Client = interrupting
+	opts.Emitter = interruptedEmitter
+	c1, err := New(opts)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	c1.store = store
+	interruptedSummary, runErr := c1.Run(ctx)
+	if runErr != nil {
+		t.Fatalf("interrupted Run() error = %v, want nil", runErr)
+	}
+	interrupted := interruptedSummary.Conversations[0]
+	if interrupted.Err == nil || !errors.Is(interrupted.Err, context.Canceled) {
+		t.Fatalf("interrupted run conversation err = %v, want the interrupt error wrapping context.Canceled", interrupted.Err)
+	}
+	if got, want := interrupted.PagesStreamed, 1; got != want {
+		t.Errorf("interrupted run PagesStreamed = %d, want %d", got, want)
+	}
+	if got, want := interrupted.MessagesEmitted, 2; got != want {
+		t.Errorf("interrupted run MessagesEmitted = %d, want %d (the page in flight was emitted)", got, want)
+	}
+	if got := interrupted.NewLastSeenTS; got != "" {
+		t.Fatalf("interrupted run NewLastSeenTS = %q, want empty (staging discarded)", got)
+	}
+	if got, want := store.Writes, 1; got != want {
+		t.Fatalf("MemoryStateStore.Writes = %d, want %d (the seed only; no state is written for the interrupted conversation)", got, want)
+	}
+
+	// Run two: a fresh collector over the same fake (its call recordings
+	// accumulate) and the same store, with a live context — the launchd
+	// cadence's next 15-minute invocation.
+	resumedEmitter := &FakeRecordEmitter{}
+	opts.Client = client
+	opts.Emitter = resumedEmitter
+	c2, err := New(opts)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	c2.store = store
+	resumedSummary, runErr := c2.Run(context.Background())
+	if runErr != nil {
+		t.Fatalf("resumed Run() error = %v, want nil", runErr)
+	}
+	resumed := resumedSummary.Conversations[0]
+
+	if resumed.Err != nil {
+		t.Fatalf("resumed conversation err = %v, want nil (the walk completes on a live context)", resumed.Err)
+	}
+	// Three calls total across both runs: the interrupted one plus the
+	// resumed run's two pages.
+	if got, want := len(client.HistoryCalls), 3; got != want {
+		t.Fatalf("history calls = %d, want %d (one from the interrupted run, two from the resumed run)", got, want)
+	}
+	// The resumed run's requests are the resume boundary itself: oldest
+	// carries the prior checkpoint on every request — never .000200, the
+	// discarded candidate a leaked staging would have produced.
+	resumedFirst, resumedSecond := client.HistoryCalls[1], client.HistoryCalls[2]
+	if got, want := resumedFirst.Oldest, seedTS; got != want {
+		t.Errorf("resumed run first history call oldest = %q, want %q (the prior last_seen_ts, not the discarded staging)", got, want)
+	}
+	if got, want := resumedFirst.Cursor, ""; got != want {
+		t.Errorf("resumed run first history call cursor = %q, want %q (a fresh walk)", got, want)
+	}
+	if got, want := resumedSecond.Oldest, seedTS; got != want {
+		t.Errorf("resumed run second history call oldest = %q, want %q (the window is a request parameter, constant across the walk)", got, want)
+	}
+	if got, want := resumedSecond.Cursor, "cursor-page-two"; got != want {
+		t.Errorf("resumed run second history call cursor = %q, want %q", got, want)
+	}
+
+	// The resumed run re-emits the interrupted page (at-least-once) and
+	// completes the walk.
+	if got, want := emittedTSs(resumedEmitter), []string{"1712150400.000100", "1712150400.000200", "1712150400.000300", "1712150400.000400"}; !slices.Equal(got, want) {
+		t.Errorf("resumed run emitted ts = %v, want %v (the interrupted page re-emitted at-least-once, then the rest)", got, want)
+	}
+	if got, want := resumed.MessagesEmitted, 4; got != want {
+		t.Errorf("resumed conversation MessagesEmitted = %d, want %d", got, want)
+	}
+	if got, want := resumed.PagesStreamed, 2; got != want {
+		t.Errorf("resumed conversation PagesStreamed = %d, want %d", got, want)
+	}
+	if got, want := resumed.NewLastSeenTS, "1712150400.000400"; got != want {
+		t.Errorf("resumed conversation NewLastSeenTS = %q, want %q", got, want)
+	}
+	if !resumedSummary.StateAdvanced {
+		t.Error("resumed run StateAdvanced = false, want true")
+	}
+	if got, want := store.Writes, 2; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed plus the resumed run's save)", got, want)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("loading state after the resumed run: %v", err)
+	}
+	if checkpoint := loaded.Conversations["C012ABC34D"]; checkpoint == nil || checkpoint.LastSeenTS != "1712150400.000400" {
+		t.Errorf("checkpoint C012ABC34D = %+v, want LastSeenTS 1712150400.000400 (advanced by the completed resumed run)", checkpoint)
+	}
+}
+
+func TestCollect_Interrupt_PreCancelledContextMakesNoSlackCalls(t *testing.T) {
+	// The degenerate drain: a context already cancelled when Run begins —
+	// the signal arrived while launchd was starting the process — still
+	// returns one result per in-scope conversation, each stopping at its
+	// first page boundary with the interrupt error and zero Slack calls,
+	// advances nothing, and writes no state. Run returns a nil error:
+	// draining a cancelled run is free, and the next scheduled run picks
+	// up from the untouched checkpoints.
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+		convEntry("C056QRS78E", "design", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+	}
+	client := NewFakeSlackClient()
+	emitter := &FakeRecordEmitter{}
+
+	// Pages are seeded for both conversations so a run that failed to
+	// check the context would fetch them; the assertions are that it
+	// never happens.
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712150400.000100", "must never be fetched")}, false, ""),
+	}
+	client.History["C056QRS78E"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712150400.000200", "must never be fetched either")}, false, ""),
+	}
+
+	store := &MemoryStateStore{}
+	if err := store.Save(&CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {LastSeenTS: "1712150400.000050"},
+			"C056QRS78E": {LastSeenTS: "1712150400.000060"},
+		},
+	}); err != nil {
+		t.Fatalf("seeding MemoryStateStore: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the signal arrived before the run began
+
+	opts := Options{
+		Client:  client,
+		Scope:   *scope,
+		Emitter: emitter,
+		TeamID:  "T012ABCD9",
+	}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	c.store = store
+	summary, runErr := c.Run(ctx)
+
+	if runErr != nil {
+		t.Fatalf("Run() error = %v, want nil (a pre-cancelled run drains without fetching)", runErr)
+	}
+	if summary == nil {
+		t.Fatal("Run() = (nil, nil), want the drained summary")
+	}
+	if got, want := len(summary.Conversations), 2; got != want {
+		t.Fatalf("summary.Conversations = %d entries, want %d (one result per in-scope conversation)", got, want)
+	}
+	for _, result := range summary.Conversations {
+		if result.Err == nil || !errors.Is(result.Err, context.Canceled) {
+			t.Errorf("conversation %s err = %v, want the interrupt error wrapping context.Canceled", result.ConversationID, result.Err)
+		}
+		if got, want := result.PagesStreamed, 0; got != want {
+			t.Errorf("conversation %s PagesStreamed = %d, want %d", result.ConversationID, got, want)
+		}
+		if got := result.NewLastSeenTS; got != "" {
+			t.Errorf("conversation %s NewLastSeenTS = %q, want empty", result.ConversationID, got)
+		}
+	}
+	if got, want := len(client.HistoryCalls), 0; got != want {
+		t.Errorf("history calls = %d, want %d (a cancelled run makes no Slack call at all)", got, want)
+	}
+	if got := len(emitter.Records); got != 0 {
+		t.Errorf("emitted %d records, want 0", got)
+	}
+	if summary.StateAdvanced {
+		t.Error("StateAdvanced = true, want false")
+	}
+	if got, want := store.Writes, 1; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed only; nothing advanced)", got, want)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("loading state after the pre-cancelled run: %v", err)
+	}
+	for id, wantTS := range map[string]string{
+		"C012ABC34D": "1712150400.000050",
+		"C056QRS78E": "1712150400.000060",
+	} {
+		checkpoint := loaded.Conversations[id]
+		if checkpoint == nil || checkpoint.LastSeenTS != wantTS {
+			t.Errorf("checkpoint %s = %+v, want LastSeenTS %q (untouched)", id, checkpoint, wantTS)
+		}
 	}
 }
 
