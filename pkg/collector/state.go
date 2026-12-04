@@ -243,6 +243,35 @@ func (s *CollectorState) Validate() error {
 	return nil
 }
 
+// promoteConversation promotes one conversation's staged checkpoint mutation
+// into s — the promote-after-success half of the staging pattern (FR-013,
+// research.md Decision 8). lastSeenTS is the candidate a completed walk
+// reported: the greatest ts the conversation's history pages (and, once the
+// inline thread fetch lands, its threads) fully emitted, which the walk only
+// reports when it moved past the stored checkpoint, so the assignment never
+// moves LastSeenTS backward (data-model validation rules). lastSeenAt is the
+// run's collected_at — the instant of the records that moved the checkpoint —
+// stamped into the entry's LastSeenAt diagnostics field.
+//
+// A conversation absent from the map is created: its first successful
+// emission (data-model lifecycle). An existing entry's Threads map is
+// preserved untouched; thread staging promotes through this same seam when
+// the inline thread fetch lands (FR-006). The method mutates only the
+// in-memory state — persistence is the caller's single save-if-advanced
+// write, never a per-conversation one.
+func (s *CollectorState) promoteConversation(id, lastSeenTS, lastSeenAt string) {
+	if s.Conversations == nil {
+		s.Conversations = make(map[string]*ConversationState)
+	}
+	entry := s.Conversations[id]
+	if entry == nil {
+		entry = &ConversationState{}
+		s.Conversations[id] = entry
+	}
+	entry.LastSeenTS = lastSeenTS
+	entry.LastSeenAt = lastSeenAt
+}
+
 // MarshalJSON implements json.Marshaler so the reserved "users" key and the
 // conversation keys serialize into one flat JSON object (FR-012,
 // data-model.md): each Conversations entry becomes a top-level key holding
