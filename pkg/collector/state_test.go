@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1109,6 +1110,291 @@ func TestMemoryStateStore_ConcurrentAccessIsRaceFree(t *testing.T) {
 	wg.Wait()
 	if store.Writes != 9 {
 		t.Errorf("Writes = %d after 1 seed and 8 concurrent saves, want 9", store.Writes)
+	}
+}
+
+// The FileStateStore tests below complete the T012 persistence battery
+// (FR-012, FR-014; data-model.md "Validation on load" and "Persistence
+// invariants"): the missing-file first-run case, corrupt-file fail-fast
+// without repair, and the owner-only 0600 + atomic-rename save contract.
+// T012's remaining scope — CollectorState JSON round-trip and the reserved
+// users-key partitioning — is covered by the tests above, and errors_test.go
+// covers the StateError typing for a syntactically truncated file and an
+// unreadable path.
+
+// TestFileStateStore_Load_MissingFileReturnsFirstRunState pins the
+// missing-file edge case (FR-012; spec edge case "state file is missing on
+// first run"): a config directory holding no collector-state.json is the
+// first run, so Load returns the same ready-to-use state an empty JSON
+// object decodes to — a non-nil empty Conversations map and no Users — with
+// no error, leaving every in-scope conversation unseen (the next run omits
+// oldest per FR-005). The load itself creates no file: the checkpoint first
+// appears when a save advances a conversation, which is what keeps an empty
+// run byte-equal (FR-019).
+func TestFileStateStore_Load_MissingFileReturnsFirstRunState(t *testing.T) {
+	configDir := t.TempDir()
+	store, err := NewFileStateStore(configDir)
+	if err != nil {
+		t.Fatalf("NewFileStateStore(%q) error = %v, want nil", configDir, err)
+	}
+
+	state, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load() on missing state file error = %v, want nil", err)
+	}
+	if state == nil {
+		t.Fatal("Load() = nil state, want non-nil")
+	}
+	if state.Conversations == nil || len(state.Conversations) != 0 {
+		t.Errorf("Conversations = %#v, want non-nil empty map", state.Conversations)
+	}
+	if state.Users != nil {
+		t.Errorf("Users = %#v, want nil", state.Users)
+	}
+	if err := state.Validate(); err != nil {
+		t.Errorf("first-run state fails Validate(): %v", err)
+	}
+	if _, statErr := os.Stat(store.Path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("Stat(%s) after Load = %v, want os.ErrNotExist: a load must not create the state file", store.Path, statErr)
+	}
+}
+
+// TestFileStateStore_Load_CorruptFileFailsFastWithoutRepair pins the corrupt
+// state edge case at the file boundary (FR-012; data-model.md "Validation on
+// load"): a file whose content fails CollectorState validation — well-formed
+// JSON carrying a key that is neither a conversation ID nor the reserved
+// "users" key — fails the load with a *StateError (Op "loading") naming the
+// checkpoint path and the offending key, and the corrupt bytes survive the
+// failed load byte for byte: no delete, no overwrite, no silent repair
+// (quickstart.md's troubleshooting contract).
+func TestFileStateStore_Load_CorruptFileFailsFastWithoutRepair(t *testing.T) {
+	configDir := t.TempDir()
+	store, err := NewFileStateStore(configDir)
+	if err != nil {
+		t.Fatalf("NewFileStateStore(%q) error = %v, want nil", configDir, err)
+	}
+
+	// Valid JSON, invalid state: "bogus" passes the JSON parser and fails
+	// the partition step inside UnmarshalJSON, exercising the load path a
+	// syntax error never reaches.
+	corrupt := []byte(`{"C012ABC34D": {"last_seen_ts": "1712150400.000100"}, "bogus": {}}`)
+	if err := os.WriteFile(store.Path, corrupt, 0o600); err != nil {
+		t.Fatalf("writing corrupt state file %s: %v", store.Path, err)
+	}
+
+	state, err := store.Load()
+	if err == nil {
+		t.Fatalf("Load() on corrupt file = %+v, want error", state)
+	}
+	if !IsStateError(err) {
+		t.Fatalf("IsStateError(Load error) = false, want true (err: %v)", err)
+	}
+	var stateErr *StateError
+	if !errors.As(err, &stateErr) {
+		t.Fatalf("errors.As(err, &stateErr) = false, want true")
+	}
+	if stateErr.Op != "loading" {
+		t.Errorf("StateError.Op = %q, want %q", stateErr.Op, "loading")
+	}
+	if stateErr.Path != store.Path {
+		t.Errorf("StateError.Path = %q, want %q", stateErr.Path, store.Path)
+	}
+	if msg := err.Error(); !strings.Contains(msg, `"bogus"`) {
+		t.Errorf("Load() error = %q, want it to name the offending key \"bogus\"", msg)
+	}
+
+	// The corrupt file is untouched — same bytes, still on disk. The spec
+	// forbids deleting, overwriting, or silently repairing it on the way
+	// out, so the user can inspect and fix it by hand.
+	got, readErr := os.ReadFile(store.Path)
+	if readErr != nil {
+		t.Fatalf("reading corrupt state file after failed load: %v", readErr)
+	}
+	if !bytes.Equal(got, corrupt) {
+		t.Errorf("state file = %s after failed load, want unchanged %s: the load deleted, overwrote, or repaired it", got, corrupt)
+	}
+}
+
+// TestFileStateStore_Save_PersistsOwnerOnlyWithAtomicRename pins FR-014's
+// save contract on the first write: the checkpoint lands at Path with
+// owner-only permissions — rawrecord.FilePerm, 0600, the constitution's
+// approved plain-text persistence method VI(b) — holding exactly the
+// marshaled state, and the temp file the save wrote is gone (renamed over
+// Path, never left behind to break the next save's exclusive create). What
+// Save writes, Load reads back: the file-level round trip behind "never
+// persist what the loader rejects" (data-model.md).
+func TestFileStateStore_Save_PersistsOwnerOnlyWithAtomicRename(t *testing.T) {
+	configDir := t.TempDir()
+	store, err := NewFileStateStore(configDir)
+	if err != nil {
+		t.Fatalf("NewFileStateStore(%q) error = %v, want nil", configDir, err)
+	}
+
+	state := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {
+				LastSeenTS: "1712150400.000100",
+				LastSeenAt: "2026-12-04T12:00:00Z",
+				Threads: map[string]string{
+					"1712150400.000100": "1712150400.000200",
+				},
+			},
+			"D012ABC34D": {LastSeenTS: "1712150300.000100"},
+		},
+		Users: UserState{"U012ABCDE": 1712150400},
+	}
+	if err := store.Save(state); err != nil {
+		t.Fatalf("Save() error = %v, want nil", err)
+	}
+
+	// Owner-only permissions: the temp file is created with
+	// rawrecord.FilePerm and the rename carries that mode to Path.
+	info, statErr := os.Stat(store.Path)
+	if statErr != nil {
+		t.Fatalf("Stat(%s) after Save: %v", store.Path, statErr)
+	}
+	if got := info.Mode().Perm(); got != rawrecord.FilePerm {
+		t.Errorf("state file mode = %#o, want %#o (rawrecord.FilePerm)", got, rawrecord.FilePerm)
+	}
+
+	// The rename consumed the temp file.
+	if _, statErr := os.Stat(store.Path + ".tmp"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("Stat(%s.tmp) after Save = %v, want os.ErrNotExist: the temp file was left behind", store.Path, statErr)
+	}
+
+	// The checkpoint holds exactly the marshaled state, byte for byte.
+	wantBytes, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("marshaling saved state: %v", err)
+	}
+	gotBytes, err := os.ReadFile(store.Path)
+	if err != nil {
+		t.Fatalf("reading state file %s: %v", store.Path, err)
+	}
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Errorf("state file = %s, want the marshaled state %s", gotBytes, wantBytes)
+	}
+
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load() after Save error = %v, want nil", err)
+	}
+	if len(loaded.Conversations) != 2 {
+		t.Fatalf("loaded Conversations has %d entries, want 2", len(loaded.Conversations))
+	}
+	cs, ok := loaded.Conversations["C012ABC34D"]
+	if !ok {
+		t.Fatal("loaded Conversations missing C012ABC34D")
+	}
+	if cs.LastSeenTS != "1712150400.000100" || cs.LastSeenAt != "2026-12-04T12:00:00Z" {
+		t.Errorf("loaded C012ABC34D = {LastSeenTS: %q, LastSeenAt: %q}, want the saved values", cs.LastSeenTS, cs.LastSeenAt)
+	}
+	if got := cs.Threads["1712150400.000100"]; got != "1712150400.000200" {
+		t.Errorf("loaded C012ABC34D threads[1712150400.000100] = %q, want %q", got, "1712150400.000200")
+	}
+	if got := loaded.Conversations["D012ABC34D"].LastSeenTS; got != "1712150300.000100" {
+		t.Errorf("loaded D012ABC34D last_seen_ts = %q, want %q", got, "1712150300.000100")
+	}
+	if got := loaded.Users["U012ABCDE"]; got != 1712150400 {
+		t.Errorf("loaded Users[U012ABCDE] = %d, want %d", got, 1712150400)
+	}
+}
+
+// TestFileStateStore_Save_ReplacesExistingCheckpointViaRename pins the
+// overwrite half of FR-014's atomicity: saving over an existing checkpoint
+// installs the new bytes by renaming the temp file over Path, never by
+// rewriting Path in place. Three observables distinguish the two — the file
+// at Path carries the temp file's 0600 mode rather than the pre-existing
+// file's, it is a different inode than the file it replaced (os.SameFile
+// compares device and inode), and its content is exactly the new marshaled
+// state with no tail residue from the longer previous checkpoint. That
+// replacement-by-rename is what leaves the previous checkpoint intact when
+// a write tears on the way there (research.md Decision 8).
+func TestFileStateStore_Save_ReplacesExistingCheckpointViaRename(t *testing.T) {
+	configDir := t.TempDir()
+	store, err := NewFileStateStore(configDir)
+	if err != nil {
+		t.Fatalf("NewFileStateStore(%q) error = %v, want nil", configDir, err)
+	}
+
+	// Seed a pre-existing checkpoint that is longer than the incoming state
+	// and deliberately world-readable: an in-place truncate+write would
+	// leave the old bytes' tail on a short write and preserve the
+	// permissive mode entirely.
+	oldState := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {LastSeenTS: "1712150400.000100"},
+			"D012ABC34D": {LastSeenTS: "1712150300.000100"},
+			"G024BE89L":  {LastSeenTS: "1712150200.000100"},
+		},
+		Users: UserState{"U012ABCDE": 1712150400, "U098ZABCD": 1712140000},
+	}
+	oldBytes, err := json.Marshal(oldState)
+	if err != nil {
+		t.Fatalf("marshaling old state: %v", err)
+	}
+	if err := os.WriteFile(store.Path, oldBytes, 0o644); err != nil {
+		t.Fatalf("seeding pre-existing state file %s: %v", store.Path, err)
+	}
+	oldInfo, err := os.Stat(store.Path)
+	if err != nil {
+		t.Fatalf("statting pre-existing state file: %v", err)
+	}
+	if oldInfo.Mode().Perm() != 0o644 {
+		t.Fatalf("seeded state file mode = %#o, want 0644 for the overwrite scenario", oldInfo.Mode().Perm())
+	}
+
+	newState := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {LastSeenTS: "1712150900.000100"},
+		},
+	}
+	if err := store.Save(newState); err != nil {
+		t.Fatalf("Save() over existing checkpoint error = %v, want nil", err)
+	}
+
+	newInfo, err := os.Stat(store.Path)
+	if err != nil {
+		t.Fatalf("Stat(%s) after Save: %v", store.Path, err)
+	}
+	// The renamed temp file's owner-only mode, not the seeded 0644: the
+	// file at Path is the temp file Save created, moved into place.
+	if got := newInfo.Mode().Perm(); got != rawrecord.FilePerm {
+		t.Errorf("replaced state file mode = %#o, want %#o (rawrecord.FilePerm): the save rewrote the existing file in place", got, rawrecord.FilePerm)
+	}
+	// A rename-installed checkpoint is a new inode: the pre-existing file
+	// was unlinked and replaced, not rewritten.
+	if os.SameFile(oldInfo, newInfo) {
+		t.Error("os.SameFile(pre-save, post-save) = true, want false: the save must replace the checkpoint via rename, not rewrite it in place")
+	}
+	// Exactly the new bytes — no residue of the longer old checkpoint.
+	wantBytes, err := json.Marshal(newState)
+	if err != nil {
+		t.Fatalf("marshaling new state: %v", err)
+	}
+	gotBytes, err := os.ReadFile(store.Path)
+	if err != nil {
+		t.Fatalf("reading replaced state file %s: %v", store.Path, err)
+	}
+	if !bytes.Equal(gotBytes, wantBytes) {
+		t.Errorf("replaced state file = %s, want exactly the new marshaled state %s (no old-byte tail)", gotBytes, wantBytes)
+	}
+	if _, statErr := os.Stat(store.Path + ".tmp"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("Stat(%s.tmp) after Save = %v, want os.ErrNotExist: the temp file was left behind", store.Path, statErr)
+	}
+
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load() after overwrite error = %v, want nil", err)
+	}
+	if len(loaded.Conversations) != 1 {
+		t.Fatalf("loaded Conversations has %d entries, want 1 (the new state only)", len(loaded.Conversations))
+	}
+	if got := loaded.Conversations["C012ABC34D"].LastSeenTS; got != "1712150900.000100" {
+		t.Errorf("loaded C012ABC34D last_seen_ts = %q, want %q", got, "1712150900.000100")
+	}
+	if loaded.Users != nil {
+		t.Errorf("loaded Users = %#v, want nil (the new state tracks no users)", loaded.Users)
 	}
 }
 
