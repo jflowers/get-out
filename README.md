@@ -76,7 +76,6 @@ Define which conversations to export:
             "id": "C04KFBJTDJR",
             "name": "team-engineering",
             "type": "channel",
-            "mode": "api",
             "export": true,
             "share": true,
             "shareMembers": []
@@ -85,7 +84,6 @@ Define which conversations to export:
             "id": "D06DDJ2UH2M",
             "name": "John Smith",
             "type": "dm",
-            "mode": "browser",
             "export": true,
             "share": true
         }
@@ -97,7 +95,6 @@ Define which conversations to export:
 - `id`: Slack conversation ID (C=channel, D=DM, G=group)
 - `name`: Display name for the export folder
 - `type`: `channel`, `private_channel`, `dm`, or `mpim`
-- `mode`: `browser` (uses Chrome session) or `api` (uses bot token)
 - `export`: Set to `true` to include in export
 - `share`: Whether to share the exported folder (future feature)
 - `shareMembers`: Optional list of emails to share with
@@ -109,19 +106,33 @@ Application-wide settings:
 
 ```json
 {
-    "slackBotToken": "xoxb-your-bot-token-here",
     "slackWorkspaceUrl": "https://app.slack.com",
-    "logLevel": "INFO"
+    "logLevel": "INFO",
+    "ollama": {
+        "enabled": true,
+        "endpoint": "http://localhost:11434",
+        "model": "granite-guardian:8b"
+    },
+    "collector": {
+        "ingestEndpoint": "https://lap1.example.com/ingest",
+        "sshTarget": "lap1",
+        "stateDir": "~/.get-out/collector-state"
+    },
+    "server": {
+        "dataDir": "~/.get-out/data",
+        "ingestBind": "127.0.0.1:8080"
+    }
 }
 ```
 
 **Fields:**
-- `slackBotToken`: Slack bot token for API mode (future use)
 - `slackWorkspaceUrl`: Slack URL to open when Chrome launches (default: `https://app.slack.com`). Must be `https` and a `*.slack.com` domain. Use your workspace URL (e.g., `https://mycompany.slack.com`) to land directly in your workspace.
-
 - `logLevel`: Logging verbosity (`DEBUG`, `INFO`, `WARN`, `ERROR`)
+- `ollama` (optional): Sensitivity filtering config — `enabled`, `endpoint`, `model`. See `config/settings.json.example`.
+- `collector` (optional, M1): Collector role settings — `ingestEndpoint` (HTTPS URL), `sshTarget` (`[user@]host[:port]`), `stateDir` (resume directory). When absent the collector role is inert. See `config/settings.json.example`.
+- `server` (optional, lap1): Server role settings — `dataDir` (contains `raw/` and `slack.db`), `ingestBind` (loopback-only `127.0.0.1:8080`), `mcpAccessConfig` (MCP access config path). When absent the server role is inert. See `config/settings.json.example`.
 
-All fields are optional. CLI flags override settings values.
+All fields are optional. CLI flags override settings values. Existing `settings.json` files from earlier releases load with warnings rather than errors when they contain removed legacy keys (for example `slackBotToken`, `googleCredentialsFile`, `googleDriveFolderId`); remove the stale keys when convenient and re-run `get-out doctor` to confirm the hygiene warning is gone.
 
 ### 4. people.json (Optional)
 
@@ -337,7 +348,7 @@ get-out/
 │   ├── secrets/          # SecretStore (OS keychain + file fallback)
 │   └── models/           # Shared domain types
 ├── config/               # Example configuration files (gitignored except examples)
-│   ├── settings.json     # Application settings (Slack workspace URL, etc.)
+│   ├── settings.json     # Application settings (Slack workspace URL, etc.) with optional `collector` (M1) and `server` (lap1) sections — see `config/settings.json.example`
 │   ├── conversations.json # Collector scope — export-enabled entries drive collect
 │   └── people.json       # User ID to name mappings
 └── specs/                # Feature specifications

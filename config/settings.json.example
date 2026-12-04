@@ -1,5 +1,18 @@
 {
-    "slackBotToken": "xoxb-your-bot-token-here",
     "slackWorkspaceUrl": "https://app.slack.com",
-    "logLevel": "INFO"
+    "logLevel": "INFO",
+    "ollama": {
+        "enabled": true,
+        "endpoint": "http://localhost:11434",
+        "model": "granite-guardian:8b"
+    },
+    "collector": {
+        "ingestEndpoint": "https://lap1.example.com/ingest",
+        "sshTarget": "lap1",
+        "stateDir": "~/.get-out/collector-state"
+    },
+    "server": {
+        "dataDir": "~/.get-out/data",
+        "ingestBind": "127.0.0.1:8080"
+    }
 }

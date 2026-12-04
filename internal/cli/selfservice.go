@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/charmbracelet/huh"
@@ -256,9 +257,10 @@ Checks:
   8.  Legacy v1 background service warning (hourly scheduler removed in #19, if installed)
   9.  Collector checkpoint health (collector-state.json; a corrupt file is a warning)
   10. Orphaned v1 export-index.json warning (Drive-era checkpoint replaced by collector-state.json)
+  11. Plaintext slackBotToken warning (legacy settings.json key, if present)
 
-Orphaned Drive files and the legacy v1 service are warnings only — the user
-SHOULD remove them manually.
+Orphaned Drive files, the legacy v1 service, and the plaintext slackBotToken
+key are warnings only — the user SHOULD remove them manually.
 
 The collector-state.json health note is non-blocking per the 006 collector
 contract (contracts/collector.md): a corrupt checkpoint is reported as a
@@ -275,47 +277,122 @@ func init() {
 }
 
 func runDoctor(cmd *cobra.Command, args []string) error {
-	var passCount, warnCount, failCount int
+	home, _ := os.UserHomeDir()
+	d := runDoctorChecks(os.Stdout, home, runtime.GOOS)
+	if d.failCount > 0 {
+		os.Exit(1)
+	}
+	return nil
+}
+
+// doctor aggregates one doctor run's output and pass/warn/fail counters.
+// It owns the writer its checks print to, so tests capture doctor output
+// by construction (a bytes.Buffer) instead of swapping the process-global
+// os.Stdout — the previous captureStdout test helper was a cross-test
+// isolation hazard under -race -count=1, and counter updates used to
+// spread across three pointer parameters (Constitution: Testability;
+// Go pack TC-005/TC-010).
+type doctor struct {
+	w         io.Writer
+	passCount int
+	warnCount int
+	failCount int
+}
+
+// newDoctor returns a doctor that records and prints its results to w.
+func newDoctor(w io.Writer) *doctor {
+	return &doctor{w: w}
+}
+
+// pass records a passing check and prints its ✓ line.
+func (d *doctor) pass(msg string) {
+	fmt.Fprintln(d.w, passStyle.Render("  ✓ "+msg))
+	d.passCount++
+}
+
+// warn records a warning and prints its ⚠ line.
+func (d *doctor) warn(msg string) {
+	fmt.Fprintln(d.w, warnStyle.Render("  ⚠ "+msg))
+	d.warnCount++
+}
+
+// fail records a failing check and prints its ✗ line.
+func (d *doctor) fail(msg string) {
+	fmt.Fprintln(d.w, failStyle.Render("  ✗ "+msg))
+	d.failCount++
+}
+
+// hint prints an indented remediation line without touching any counter.
+func (d *doctor) hint(msg string) {
+	fmt.Fprintln(d.w, dimStyle.Render("    → "+msg))
+}
+
+// runDoctorChecks is runDoctor's extracted body: the full doctor
+// orchestration — banner, settings load with degradation to defaults,
+// every check in order, and the summary — minus the os.Exit, so the
+// branching the command gained in config-cleanup-v2 (CS-005 settings
+// degradation, CC-FR-004 hygiene warning, conditional Ollama check) is
+// directly testable. home and goos are parameters rather than
+// environment reads so the legacy-service and old-config-dir checks stay
+// hermetic under test; an empty home (unresolvable HOME) skips
+// legacy-service detection, matching the previous inline guard.
+func runDoctorChecks(w io.Writer, home, goos string) *doctor {
+	d := newDoctor(w)
+
+	fmt.Fprintln(w, "─────────────────────────────────────────")
+	fmt.Fprintln(w, "  get-out doctor")
+	fmt.Fprintln(w, "─────────────────────────────────────────")
+	fmt.Fprintln(w)
 
 	// Load settings for the configured Slack workspace URL.
 	doctorSettingsPath := filepath.Join(configDir, "settings.json")
-	doctorSettings, _ := config.LoadSettings(doctorSettingsPath)
+	doctorSettings, settingsErr := config.LoadSettings(doctorSettingsPath)
+
+	// A hard settings load error (unreadable file, malformed JSON, invalid
+	// values) must not crash doctor before its remaining checks run
+	// (CS-005): report the failure as a warning and degrade to defaults
+	// rather than dereference the nil *LoadResult a failed load returns.
+	if settingsErr != nil {
+		d.warn("settings.json failed to load: " + settingsErr.Error())
+		doctorSettings = &config.LoadResult{Settings: config.DefaultSettings()}
+	}
 	slackURLForDoctor := doctorSettings.SlackWorkspaceURL
 
-	fmt.Println("─────────────────────────────────────────")
-	fmt.Println("  get-out doctor")
-	fmt.Println("─────────────────────────────────────────")
-	fmt.Println()
-
 	// Check 1: Config directory (also reports active secret backend)
-	checkConfigDir(configDir, secretBackend, &passCount, &warnCount, &failCount)
+	d.checkConfigDir(configDir, secretBackend)
 
 	// Orphaned Drive credentials: warn if present, do not fail (DR-FR-004 permit)
-	checkOrphanedDriveCredentials(configDir, secretStore, &warnCount)
+	d.checkOrphanedDriveCredentials(configDir, secretStore)
+
+	// Plaintext slackBotToken (CC-FR-004): hygiene warning sourced from the
+	// loader's stale-key warnings — warn only, never fail, value never printed.
+	// Reuses the LoadResult already obtained for SlackWorkspaceURL so the file
+	// is not re-read or re-parsed (D4 single detection mechanism).
+	d.checkPlaintextSlackToken(doctorSettings, configDir)
 
 	// T043: orphaned v1 export-index.json — the Drive-era checkpoint that
 	// collector-state.json replaced (research.md Decision 1). Same orphan
 	// class as the Drive files above: warning only, manual removal.
-	checkOrphanedExportIndex(configDir, &warnCount)
+	d.checkOrphanedExportIndex(configDir)
 
 	// Legacy v1 background service: read-only detection of the stranded hourly
 	// scheduler; warns with manual removal commands (DR-FR-008 — no file created).
-	if home, err := os.UserHomeDir(); err == nil {
-		checkLegacyService(home, runtime.GOOS, &warnCount)
+	if home != "" {
+		d.checkLegacyService(home, goos)
 	}
 
 	// Check 2: conversations.json
-	checkConversations(configDir, &passCount, &warnCount, &failCount)
+	d.checkConversations(configDir)
 
 	// Check 3: people.json
-	checkPeople(configDir, &passCount, &warnCount, &failCount)
+	d.checkPeople(configDir)
 
 	// T043: collector checkpoint health note — non-blocking by the
 	// contracts/collector.md CLI contract; see checkCollectorState.
-	checkCollectorState(configDir, &passCount, &warnCount)
+	d.checkCollectorState(configDir)
 
 	// Check 4: Chrome port
-	chromeOK := checkChrome(chromePort, &passCount, &warnCount, &failCount)
+	chromeOK := d.checkChrome(chromePort)
 
 	// Check 5: Slack tab
 	if chromeOK {
@@ -325,13 +402,12 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 			slackSpinner.Update("Checking Slack tab...")
 			slackSpinner.Start()
 		}
-		checkSlackTab(chromePort, &passCount, &warnCount, &failCount, slackURLForDoctor)
+		d.checkSlackTab(chromePort, slackURLForDoctor)
 		if slackSpinner != nil {
 			slackSpinner.Stop()
 		}
 	} else {
-		warn("Slack tab check skipped (Chrome not reachable)")
-		warnCount++
+		d.warn("Slack tab check skipped (Chrome not reachable)")
 	}
 
 	// Check 6: Ollama sensitivity filter (only when configured)
@@ -344,26 +420,20 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 		if model == "" {
 			model = config.DefaultOllamaModel
 		}
-		checkOllama(endpoint, model, &passCount, &warnCount, &failCount)
+		d.checkOllama(endpoint, model)
 	}
 
 	// T019: Old directory warning
-	home, _ := os.UserHomeDir()
 	oldDir := filepath.Join(home, ".config", "get-out")
 	if _, err := os.Stat(oldDir); err == nil {
 		if _, err2 := os.Stat(configDir); err2 == nil && oldDir != configDir {
-			warn("Old config dir ~/.config/get-out/ still exists alongside ~/.get-out/")
-			hint("Run: rm -rf ~/.config/get-out/")
-			warnCount++
+			d.warn("Old config dir ~/.config/get-out/ still exists alongside ~/.get-out/")
+			d.hint("Run: rm -rf ~/.config/get-out/")
 		}
 	}
 
-	formatDoctorSummary(os.Stdout, passCount, warnCount, failCount)
-
-	if failCount > 0 {
-		os.Exit(1)
-	}
-	return nil
+	formatDoctorSummary(w, d.passCount, d.warnCount, d.failCount)
+	return d
 }
 
 // formatDoctorSummary writes the doctor check summary line to w.
@@ -382,28 +452,24 @@ func formatDoctorSummary(w io.Writer, pass, warn, fail int) {
 }
 
 // checkConfigDir checks check 1 — config directory existence, permissions, and secret backend.
-func checkConfigDir(dir string, backend secrets.Backend, pass_, warn_, fail_ *int) {
+func (d *doctor) checkConfigDir(dir string, backend secrets.Backend) {
 	info, err := os.Stat(dir)
 	if err != nil {
-		fail(fmt.Sprintf("Config directory not found: %s", dir))
-		hint("Run: get-out init")
-		*fail_++
+		d.fail(fmt.Sprintf("Config directory not found: %s", dir))
+		d.hint("Run: get-out init")
 		return
 	}
 	if !info.IsDir() {
-		fail(fmt.Sprintf("Config path is not a directory: %s", dir))
-		*fail_++
+		d.fail(fmt.Sprintf("Config path is not a directory: %s", dir))
 		return
 	}
-	pass(fmt.Sprintf("Config directory exists (secret storage: %s)", backend))
+	d.pass(fmt.Sprintf("Config directory exists (secret storage: %s)", backend))
 	if verbose {
-		fmt.Println(dimStyle.Render("    " + dir))
+		fmt.Fprintln(d.w, dimStyle.Render("    "+dir))
 	}
-	*pass_++
 	if info.Mode().Perm()&0077 != 0 {
-		warn("Config directory permissions are broader than 0700")
-		hint(fmt.Sprintf("Run: chmod 700 %s", dir))
-		*warn_++
+		d.warn("Config directory permissions are broader than 0700")
+		d.hint(fmt.Sprintf("Run: chmod 700 %s", dir))
 	}
 }
 
@@ -419,31 +485,80 @@ func checkConfigDir(dir string, backend secrets.Backend, pass_, warn_, fail_ *in
 // on and skipped rather than stat'd, so doctor never reports on files
 // outside the root collect would refuse (SC-004 consistency; the secret
 // store is not under the config dir and is checked either way).
-func checkOrphanedDriveCredentials(dir string, store secrets.SecretStore, warn_ *int) {
+func (d *doctor) checkOrphanedDriveCredentials(dir string, store secrets.SecretStore) {
 	if hasTraversalSegments(dir) {
-		warn(fmt.Sprintf("Config directory %q contains \"..\" traversal segments — orphaned Drive file check skipped (collect rejects the same value)", dir))
-		hint(`Use a --config directory without ".." segments`)
-		*warn_++
+		d.warn(fmt.Sprintf("Config directory %q contains \"..\" traversal segments — orphaned Drive file check skipped (collect rejects the same value)", dir))
+		d.hint(`Use a --config directory without ".." segments`)
 	} else {
 		for _, orphan := range []string{"credentials.json", "token.json"} {
 			if _, err := os.Stat(filepath.Join(dir, orphan)); err == nil {
-				warn(fmt.Sprintf("Orphaned Drive file present: %s (SHOULD be deleted manually)", orphan))
-				hint(fmt.Sprintf("Run: rm %s", filepath.Join(dir, orphan)))
-				*warn_++
+				d.warn(fmt.Sprintf("Orphaned Drive file present: %s (SHOULD be deleted manually)", orphan))
+				d.hint(fmt.Sprintf("Run: rm %s", filepath.Join(dir, orphan)))
 			}
 		}
 	}
 	if _, err := store.Get(secrets.KeyOAuthToken); err == nil {
-		warn("Orphaned OAuth token in secret store (SHOULD be deleted manually)")
-		hint(fmt.Sprintf("Delete OS keychain entry: security delete-generic-password -s %s (key %s)",
+		d.warn("Orphaned OAuth token in secret store (SHOULD be deleted manually)")
+		d.hint(fmt.Sprintf("Delete OS keychain entry: security delete-generic-password -s %s (key %s)",
 			secrets.ServiceName, secrets.KeyOAuthToken))
-		*warn_++
 	}
 	if _, err := store.Get(secrets.KeyClientCredentials); err == nil {
-		warn("Orphaned OAuth credentials in secret store (SHOULD be deleted manually)")
-		hint(fmt.Sprintf("Delete OS keychain entry: security delete-generic-password -s %s (key %s)",
+		d.warn("Orphaned OAuth credentials in secret store (SHOULD be deleted manually)")
+		d.hint(fmt.Sprintf("Delete OS keychain entry: security delete-generic-password -s %s (key %s)",
 			secrets.ServiceName, secrets.KeyClientCredentials))
-		*warn_++
+	}
+}
+
+// slackBotTokenKey names the legacy plaintext Slack bot token key in
+// settings.json. No code reads the key since the typed field was removed; the
+// loader's unknown-key scan reports it as a stale key and doctor turns that
+// warning into the CC-FR-004 hygiene warning.
+const slackBotTokenKey = "slackBotToken"
+
+// checkPlaintextSlackToken warns when settings.json still carries a plaintext
+// slackBotToken. Detection is owned by the loader: the caller (runDoctor)
+// passes the already-loaded *config.LoadResult whose Warnings were produced
+// by the CC-FR-003 unknown-key scan, so settings.json is never re-read or
+// re-parsed here — the loader's scan is the single detection mechanism and
+// there is no second, divergent view of the file's bytes. When a warning
+// names the key, the hygiene warning below REPLACES the loader's generic
+// stale-key wording for that key (CC-FR-004: the user never sees two
+// competing warnings naming the same key). The check is warning-only and the
+// token value is never printed — loader warnings carry the key name only.
+// A nil result (load failed) stays silent; runDoctor's existing settings
+// handling already reported the load failure.
+func (d *doctor) checkPlaintextSlackToken(result *config.LoadResult, dir string) {
+	if result == nil {
+		// runDoctor's settings handling already reported the load failure;
+		// per CC-FR-004 no token warning is emitted on top of a failed load.
+		return
+	}
+	settingsPath := filepath.Join(dir, "settings.json")
+	// Structured detection via UnknownKeys — the loader's CC-FR-003 scan
+	// exposes the raw key names so this check does not depend on the
+	// rendered warning phrasing or quoting style.
+	found := false
+	for _, k := range result.UnknownKeys {
+		if k == slackBotTokenKey {
+			found = true
+			break
+		}
+	}
+	// Fallback to warning-text matching for forward compat if a future
+	// loader path populates Warnings without UnknownKeys.
+	if !found {
+		quotedKey := `"` + slackBotTokenKey + `"`
+		for _, w := range result.Warnings {
+			if strings.Contains(w, quotedKey) {
+				found = true
+				break
+			}
+		}
+	}
+	if found {
+		d.warn(fmt.Sprintf("plaintext %s in settings.json — SHOULD be removed (code never reads it)", slackBotTokenKey))
+		d.hint(fmt.Sprintf("Run: jq 'del(.%s)' %s (redirect to a temp file, then replace; or edit manually)",
+			slackBotTokenKey, settingsPath))
 	}
 }
 
@@ -454,7 +569,7 @@ func checkOrphanedDriveCredentials(dir string, store secrets.SecretStore, warn_ 
 // Detection is read-only (os.Stat) and removal is manual — the hints print the
 // v1 uninstall commands (DR-FR-004 permit pattern; DR-FR-008: this binary
 // creates no launchd/systemd file).
-func checkLegacyService(home, goos string, warn_ *int) {
+func (d *doctor) checkLegacyService(home, goos string) {
 	plistPath := filepath.Join(home, "Library", "LaunchAgents", "com.jflowers.get-out.plist")
 	wrapperPath := filepath.Join(home, ".local", "bin", "get-out-wrapper.sh")
 
@@ -482,18 +597,17 @@ func checkLegacyService(home, goos string, warn_ *int) {
 		return
 	}
 
-	warn("Legacy v1 background service still installed (its hourly `get-out export` job fails after #19)")
-	*warn_++
+	d.warn("Legacy v1 background service still installed (its hourly `get-out export` job fails after #19)")
 	if goos == "darwin" {
-		hint(fmt.Sprintf("Run: launchctl bootout gui/%d %s", os.Getuid(), plistPath))
+		d.hint(fmt.Sprintf("Run: launchctl bootout gui/%d %s", os.Getuid(), plistPath))
 	} else {
-		hint("Run: systemctl --user disable --now get-out.timer")
+		d.hint("Run: systemctl --user disable --now get-out.timer")
 	}
 	for _, p := range present {
-		hint(fmt.Sprintf("Run: rm %s", p))
+		d.hint(fmt.Sprintf("Run: rm %s", p))
 	}
 	if goos == "linux" {
-		hint("Run: systemctl --user daemon-reload")
+		d.hint("Run: systemctl --user daemon-reload")
 	}
 }
 
@@ -513,21 +627,19 @@ func checkLegacyService(home, goos string, warn_ *int) {
 // never reports on files outside the root collect would refuse (SC-004
 // consistency).
 //
-// Like checkOrphanedDriveCredentials and checkLegacyService, the function
-// takes only a warn_ counter: it cannot contribute a failure, keeping the
-// health note non-blocking per the contracts/collector.md CLI contract.
-func checkOrphanedExportIndex(dir string, warn_ *int) {
+// Like checkOrphanedDriveCredentials and checkLegacyService, the check only
+// warns: it cannot contribute a failure, keeping the health note
+// non-blocking per the contracts/collector.md CLI contract.
+func (d *doctor) checkOrphanedExportIndex(dir string) {
 	if hasTraversalSegments(dir) {
-		warn(fmt.Sprintf("Config directory %q contains \"..\" traversal segments — export-index.json orphan check skipped (collect rejects the same value)", dir))
-		hint(`Use a --config directory without ".." segments`)
-		*warn_++
+		d.warn(fmt.Sprintf("Config directory %q contains \"..\" traversal segments — export-index.json orphan check skipped (collect rejects the same value)", dir))
+		d.hint(`Use a --config directory without ".." segments`)
 		return
 	}
 	path := filepath.Join(dir, "export-index.json")
 	if _, err := os.Stat(path); err == nil {
-		warn("Orphaned v1 export-index.json present (Drive-era checkpoint replaced by collector-state.json)")
-		hint(fmt.Sprintf("Run: rm %s", path))
-		*warn_++
+		d.warn("Orphaned v1 export-index.json present (Drive-era checkpoint replaced by collector-state.json)")
+		d.hint(fmt.Sprintf("Run: rm %s", path))
 	}
 }
 
@@ -540,84 +652,75 @@ func checkOrphanedExportIndex(dir string, warn_ *int) {
 // can never disagree with what collect will actually do.
 //
 // The contracts/collector.md CLI contract pins this note as non-blocking: it
-// deliberately takes no fail_ counter and can never flip doctor's exit code,
+// deliberately has no fail path and can never flip doctor's exit code,
 // because "get-out doctor && get-out collect" scripting must keep working
 // when the checkpoint needs attention. The hard gate lives in collect, which
 // exits non-zero on a corrupt state file; doctor only diagnoses. Per the
 // StateStore contract the corrupt file is never deleted, overwritten, or
 // silently repaired on the way out.
-func checkCollectorState(dir string, pass_, warn_ *int) {
+func (d *doctor) checkCollectorState(dir string) {
 	store, err := collector.NewFileStateStore(dir)
 	if err != nil {
 		// A --config value the state-store constructor rejects (for example
 		// ".." traversal segments) also makes collect refuse to derive the
 		// checkpoint path — surfaced here as a warning, not a failure, per
 		// the non-blocking contract.
-		warn(fmt.Sprintf("collector-state.json: %v", err))
-		hint(`Use a --config directory without ".." segments`)
-		*warn_++
+		d.warn(fmt.Sprintf("collector-state.json: %v", err))
+		d.hint(`Use a --config directory without ".." segments`)
 		return
 	}
 	if _, err := os.Stat(store.Path); os.IsNotExist(err) {
-		pass("collector-state.json: no checkpoint yet (first run)")
+		d.pass("collector-state.json: no checkpoint yet (first run)")
 		if verbose {
-			fmt.Println(dimStyle.Render("    " + store.Path))
+			fmt.Fprintln(d.w, dimStyle.Render("    "+store.Path))
 		}
-		*pass_++
 		return
 	}
 	state, err := store.Load()
 	if err != nil {
-		warn("collector-state.json is corrupt or unreadable — get-out collect will fail fast until it is repaired")
-		hint(err.Error())
-		hint("Inspect and fix it manually, or remove it to restart collection from scratch")
-		*warn_++
+		d.warn("collector-state.json is corrupt or unreadable — get-out collect will fail fast until it is repaired")
+		d.hint(err.Error())
+		d.hint("Inspect and fix it manually, or remove it to restart collection from scratch")
 		return
 	}
-	pass(fmt.Sprintf("collector-state.json: %d conversation checkpoint(s)", len(state.Conversations)))
+	d.pass(fmt.Sprintf("collector-state.json: %d conversation checkpoint(s)", len(state.Conversations)))
 	if verbose {
-		fmt.Println(dimStyle.Render("    " + store.Path))
+		fmt.Fprintln(d.w, dimStyle.Render("    "+store.Path))
 	}
-	*pass_++
 }
 
 // checkConversations checks check 6.
-func checkConversations(dir string, pass_, warn_, fail_ *int) {
+func (d *doctor) checkConversations(dir string) {
 	path := filepath.Join(dir, "conversations.json")
 	cfg, err := config.LoadConversations(path)
 	if err != nil {
-		fail("conversations.json: " + err.Error())
-		hint("Fix JSON or run: get-out discover")
-		*fail_++
+		d.fail("conversations.json: " + err.Error())
+		d.hint("Fix JSON or run: get-out discover")
 		return
 	}
 	if len(cfg.Conversations) == 0 {
-		warn("conversations.json has no conversations configured")
-		hint("Run: get-out discover   (or add conversations manually)")
-		*warn_++
+		d.warn("conversations.json has no conversations configured")
+		d.hint("Run: get-out discover   (or add conversations manually)")
 		return
 	}
-	pass(fmt.Sprintf("conversations.json: %d conversation(s) configured", len(cfg.Conversations)))
+	d.pass(fmt.Sprintf("conversations.json: %d conversation(s) configured", len(cfg.Conversations)))
 	if verbose {
-		fmt.Println(dimStyle.Render("    " + path))
+		fmt.Fprintln(d.w, dimStyle.Render("    "+path))
 	}
-	*pass_++
 }
 
 // checkPeople checks check 7.
-func checkPeople(dir string, pass_, warn_, fail_ *int) {
+func (d *doctor) checkPeople(dir string) {
 	path := filepath.Join(dir, "people.json")
 	if _, err := os.Stat(path); os.IsNotExist(err) {
-		warn("people.json not found (user mention linking disabled)")
-		hint("Run: get-out discover")
-		*warn_++
+		d.warn("people.json not found (user mention linking disabled)")
+		d.hint("Run: get-out discover")
 		return
 	}
-	pass("people.json exists")
+	d.pass("people.json exists")
 	if verbose {
-		fmt.Println(dimStyle.Render("    " + path))
+		fmt.Fprintln(d.w, dimStyle.Render("    "+path))
 	}
-	*pass_++
 }
 
 // chromeLaunchCmd returns the OS-appropriate command to launch Chrome with remote debugging.
@@ -629,50 +732,46 @@ func chromeLaunchCmd(goos string, port int) string {
 }
 
 // checkChrome checks check 8. Returns true if Chrome is reachable.
-func checkChrome(port int, pass_, warn_, fail_ *int) bool {
+func (d *doctor) checkChrome(port int) bool {
 	url := fmt.Sprintf("http://127.0.0.1:%d/json/version", port)
 	client := &http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Get(url)
 	if err != nil {
-		fail(fmt.Sprintf("Chrome not reachable on port %d", port))
-		hint(fmt.Sprintf("Open Chrome with: %s", chromeLaunchCmd(runtime.GOOS, port)))
-		*fail_++
+		d.fail(fmt.Sprintf("Chrome not reachable on port %d", port))
+		d.hint(fmt.Sprintf("Open Chrome with: %s", chromeLaunchCmd(runtime.GOOS, port)))
 		return false
 	}
 	resp.Body.Close()
-	pass(fmt.Sprintf("Chrome reachable on port %d", port))
-	*pass_++
+	d.pass(fmt.Sprintf("Chrome reachable on port %d", port))
 	return true
 }
 
 // checkSlackTab checks check 9.
-func checkSlackTab(port int, pass_, warn_, fail_ *int, slackURL string) {
+func (d *doctor) checkSlackTab(port int, slackURL string) {
 	cfg := &chrome.Config{DebugPort: port, Timeout: 5 * time.Second}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	session, err := chrome.Connect(ctx, cfg)
 	if err != nil {
-		warn("Could not connect to Chrome to list tabs")
-		*warn_++
+		d.warn("Could not connect to Chrome to list tabs")
 		return
 	}
 	defer session.Close()
 
 	targets, err := session.ListTargets(ctx)
 	if err != nil {
-		warn("Could not list Chrome tabs")
-		*warn_++
+		d.warn("Could not list Chrome tabs")
 		return
 	}
 
-	evalSlackTargets(targets, pass_, warn_, slackURL)
+	d.evalSlackTargets(targets, slackURL)
 }
 
 // evalSlackTargets evaluates Chrome targets for Slack tabs.
 // The slackURL parameter is used in hint text when no Slack tab is found.
 // Extracted from checkSlackTab for testability without a real Chrome connection.
-func evalSlackTargets(targets []chrome.TargetInfo, pass_, warn_ *int, slackURL string) {
+func (d *doctor) evalSlackTargets(targets []chrome.TargetInfo, slackURL string) {
 	var slackCount int
 	for _, t := range targets {
 		if chrome.IsSlackURL(t.URL) {
@@ -681,13 +780,11 @@ func evalSlackTargets(targets []chrome.TargetInfo, pass_, warn_ *int, slackURL s
 	}
 
 	if slackCount == 0 {
-		warn("No Slack tab found in Chrome")
-		hint("Open " + slackURL + " in Chrome and log in")
-		*warn_++
+		d.warn("No Slack tab found in Chrome")
+		d.hint("Open " + slackURL + " in Chrome and log in")
 		return
 	}
-	pass(fmt.Sprintf("Slack tab found (%d tab(s))", slackCount))
-	*pass_++
+	d.pass(fmt.Sprintf("Slack tab found (%d tab(s))", slackCount))
 }
 
 // checkExportIndex removed in #19 — Drive checkpoint index deleted (DR-FR-009)
@@ -695,35 +792,30 @@ func evalSlackTargets(targets []chrome.TargetInfo, pass_, warn_ *int, slackURL s
 // checkOllama checks Ollama reachability and model availability for the
 // sensitivity filter. It creates a short-lived client with a 5-second timeout
 // to avoid blocking the doctor command on a slow or unresponsive Ollama.
-func checkOllama(endpoint, model string, pass_, warn_, fail_ *int) {
+func (d *doctor) checkOllama(endpoint, model string) {
 	client := ollama.NewClient(endpoint, model)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	if err := client.Ping(ctx); err != nil {
-		fail(fmt.Sprintf("Ollama: not reachable at %s", endpoint))
-		hint("Start Ollama: ollama serve")
-		*fail_++
+		d.fail(fmt.Sprintf("Ollama: not reachable at %s", endpoint))
+		d.hint("Start Ollama: ollama serve")
 		return
 	}
-	pass(fmt.Sprintf("Ollama: OK (%s)", endpoint))
-	*pass_++
+	d.pass(fmt.Sprintf("Ollama: OK (%s)", endpoint))
 
 	available, err := client.ModelAvailable(ctx)
 	if err != nil {
-		fail(fmt.Sprintf("Sensitivity model: error checking %q — %s", model, err.Error()))
-		*fail_++
+		d.fail(fmt.Sprintf("Sensitivity model: error checking %q — %s", model, err.Error()))
 		return
 	}
 	if !available {
-		fail(fmt.Sprintf("Sensitivity model: %q not found", model))
-		hint("Pull the model: ollama pull " + model)
-		*fail_++
+		d.fail(fmt.Sprintf("Sensitivity model: %q not found", model))
+		d.hint("Pull the model: ollama pull " + model)
 		return
 	}
-	pass(fmt.Sprintf("Sensitivity model: OK (%s)", model))
-	*pass_++
+	d.pass(fmt.Sprintf("Sensitivity model: OK (%s)", model))
 }
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/jflowers/get-out/pkg/chrome"
+	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/secrets"
 )
 
@@ -152,10 +154,10 @@ func TestCheckConfigDir(t *testing.T) {
 
 	t.Run("absent dir increments failCount", func(t *testing.T) {
 		t.Parallel()
-		var p, w, f int
-		checkConfigDir(filepath.Join(t.TempDir(), "nonexistent"), secrets.BackendFile, &p, &w, &f)
-		if f != 1 || p != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want pass=0 fail=1", p, w, f)
+		d := newDoctor(io.Discard)
+		d.checkConfigDir(filepath.Join(t.TempDir(), "nonexistent"), secrets.BackendFile)
+		if d.failCount != 1 || d.passCount != 0 {
+			t.Errorf("got pass=%d warn=%d fail=%d, want pass=0 fail=1", d.passCount, d.warnCount, d.failCount)
 		}
 	})
 
@@ -166,10 +168,10 @@ func TestCheckConfigDir(t *testing.T) {
 		if err := os.WriteFile(filePath, []byte("x"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		var p, w, f int
-		checkConfigDir(filePath, secrets.BackendFile, &p, &w, &f)
-		if f != 1 || p != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want pass=0 fail=1", p, w, f)
+		d := newDoctor(io.Discard)
+		d.checkConfigDir(filePath, secrets.BackendFile)
+		if d.failCount != 1 || d.passCount != 0 {
+			t.Errorf("got pass=%d warn=%d fail=%d, want pass=0 fail=1", d.passCount, d.warnCount, d.failCount)
 		}
 	})
 
@@ -179,10 +181,10 @@ func TestCheckConfigDir(t *testing.T) {
 		if err := os.Chmod(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		var p, w, f int
-		checkConfigDir(dir, secrets.BackendFile, &p, &w, &f)
-		if p != 1 || w != 0 || f != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want pass=1 warn=0 fail=0", p, w, f)
+		d := newDoctor(io.Discard)
+		d.checkConfigDir(dir, secrets.BackendFile)
+		if d.passCount != 1 || d.warnCount != 0 || d.failCount != 0 {
+			t.Errorf("got pass=%d warn=%d fail=%d, want pass=1 warn=0 fail=0", d.passCount, d.warnCount, d.failCount)
 		}
 	})
 
@@ -192,10 +194,10 @@ func TestCheckConfigDir(t *testing.T) {
 		if err := os.Chmod(dir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		var p, w, f int
-		checkConfigDir(dir, secrets.BackendFile, &p, &w, &f)
-		if p != 1 || w != 1 || f != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want pass=1 warn=1 fail=0", p, w, f)
+		d := newDoctor(io.Discard)
+		d.checkConfigDir(dir, secrets.BackendFile)
+		if d.passCount != 1 || d.warnCount != 1 || d.failCount != 0 {
+			t.Errorf("got pass=%d warn=%d fail=%d, want pass=1 warn=1 fail=0", d.passCount, d.warnCount, d.failCount)
 		}
 	})
 
@@ -205,14 +207,18 @@ func TestCheckConfigDir(t *testing.T) {
 		if err := os.Chmod(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		var p, w, f int
-		checkConfigDir(dir, secrets.BackendKeychain, &p, &w, &f)
-		if p != 1 || w != 0 || f != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want pass=1 warn=0 fail=0", p, w, f)
+		var buf bytes.Buffer
+		d := newDoctor(&buf)
+		d.checkConfigDir(dir, secrets.BackendKeychain)
+		if d.passCount != 1 || d.warnCount != 0 || d.failCount != 0 {
+			t.Errorf("got pass=%d warn=%d fail=%d, want pass=1 warn=0 fail=0", d.passCount, d.warnCount, d.failCount)
 		}
 		// The backend string should be "OS keychain" for BackendKeychain.
 		if secrets.BackendKeychain.String() != "OS keychain" {
 			t.Errorf("BackendKeychain.String() = %q, want %q", secrets.BackendKeychain.String(), "OS keychain")
+		}
+		if !strings.Contains(buf.String(), "OS keychain") {
+			t.Errorf("output missing backend name %q (output: %s)", "OS keychain", buf.String())
 		}
 	})
 }
@@ -226,10 +232,10 @@ func TestCheckConversations(t *testing.T) {
 
 	t.Run("absent file: failCount++", func(t *testing.T) {
 		t.Parallel()
-		var p, w, f int
-		checkConversations(t.TempDir(), &p, &w, &f)
-		if f != 1 || p != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want fail=1", p, w, f)
+		d := newDoctor(io.Discard)
+		d.checkConversations(t.TempDir())
+		if d.failCount != 1 || d.passCount != 0 {
+			t.Errorf("got pass=%d warn=%d fail=%d, want fail=1", d.passCount, d.warnCount, d.failCount)
 		}
 	})
 
@@ -239,10 +245,10 @@ func TestCheckConversations(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "conversations.json"), []byte("bad{json"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		var p, w, f int
-		checkConversations(dir, &p, &w, &f)
-		if f != 1 || p != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want fail=1", p, w, f)
+		d := newDoctor(io.Discard)
+		d.checkConversations(dir)
+		if d.failCount != 1 || d.passCount != 0 {
+			t.Errorf("got pass=%d warn=%d fail=%d, want fail=1", d.passCount, d.warnCount, d.failCount)
 		}
 	})
 
@@ -252,10 +258,10 @@ func TestCheckConversations(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "conversations.json"), []byte(`{"conversations":[]}`), 0644); err != nil {
 			t.Fatal(err)
 		}
-		var p, w, f int
-		checkConversations(dir, &p, &w, &f)
-		if w != 1 || f != 0 || p != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want warn=1", p, w, f)
+		d := newDoctor(io.Discard)
+		d.checkConversations(dir)
+		if d.warnCount != 1 || d.failCount != 0 || d.passCount != 0 {
+			t.Errorf("got pass=%d warn=%d fail=%d, want warn=1", d.passCount, d.warnCount, d.failCount)
 		}
 	})
 
@@ -266,10 +272,10 @@ func TestCheckConversations(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "conversations.json"), []byte(content), 0644); err != nil {
 			t.Fatal(err)
 		}
-		var p, w, f int
-		checkConversations(dir, &p, &w, &f)
-		if p != 1 || w != 0 || f != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want pass=1", p, w, f)
+		d := newDoctor(io.Discard)
+		d.checkConversations(dir)
+		if d.passCount != 1 || d.warnCount != 0 || d.failCount != 0 {
+			t.Errorf("got pass=%d warn=%d fail=%d, want pass=1", d.passCount, d.warnCount, d.failCount)
 		}
 	})
 }
@@ -283,10 +289,10 @@ func TestCheckPeople(t *testing.T) {
 
 	t.Run("absent file: warnCount++", func(t *testing.T) {
 		t.Parallel()
-		var p, w, f int
-		checkPeople(t.TempDir(), &p, &w, &f)
-		if w != 1 || f != 0 || p != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want warn=1", p, w, f)
+		d := newDoctor(io.Discard)
+		d.checkPeople(t.TempDir())
+		if d.warnCount != 1 || d.failCount != 0 || d.passCount != 0 {
+			t.Errorf("got pass=%d warn=%d fail=%d, want warn=1", d.passCount, d.warnCount, d.failCount)
 		}
 	})
 
@@ -296,10 +302,10 @@ func TestCheckPeople(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "people.json"), []byte(`{}`), 0644); err != nil {
 			t.Fatal(err)
 		}
-		var p, w, f int
-		checkPeople(dir, &p, &w, &f)
-		if p != 1 || w != 0 || f != 0 {
-			t.Errorf("got pass=%d warn=%d fail=%d, want pass=1", p, w, f)
+		d := newDoctor(io.Discard)
+		d.checkPeople(dir)
+		if d.passCount != 1 || d.warnCount != 0 || d.failCount != 0 {
+			t.Errorf("got pass=%d warn=%d fail=%d, want pass=1", d.passCount, d.warnCount, d.failCount)
 		}
 	})
 }
@@ -313,29 +319,31 @@ func TestCheckPeople(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestCheckSlackTab_ConnectionError(t *testing.T) {
+	t.Parallel()
 	// Port 0 or an invalid port — chrome.Connect will fail, checkSlackTab
 	// should increment warnCount and return without panicking.
-	var p, w, f int
 	// Use a high port that is almost certainly not listening
-	checkSlackTab(19999, &p, &w, &f, "https://app.slack.com")
-	if w != 1 {
-		t.Errorf("got pass=%d warn=%d fail=%d, want warn=1", p, w, f)
+	d := newDoctor(io.Discard)
+	d.checkSlackTab(19999, "https://app.slack.com")
+	if d.warnCount != 1 {
+		t.Errorf("got pass=%d warn=%d fail=%d, want warn=1", d.passCount, d.warnCount, d.failCount)
 	}
-	if p != 0 || f != 0 {
-		t.Errorf("expected no pass/fail on connection error, got pass=%d fail=%d", p, f)
+	if d.passCount != 0 || d.failCount != 0 {
+		t.Errorf("expected no pass/fail on connection error, got pass=%d fail=%d", d.passCount, d.failCount)
 	}
 }
 
 func TestCheckSlackTab_DifferentInvalidPorts(t *testing.T) {
+	t.Parallel()
 	// Multiple invalid ports to ensure checkSlackTab handles them consistently.
 	for _, port := range []int{19998, 19997, 19996} {
-		var p, w, f int
-		checkSlackTab(port, &p, &w, &f, "https://app.slack.com")
-		if w != 1 {
-			t.Errorf("port %d: got warn=%d, want 1", port, w)
+		d := newDoctor(io.Discard)
+		d.checkSlackTab(port, "https://app.slack.com")
+		if d.warnCount != 1 {
+			t.Errorf("port %d: got warn=%d, want 1", port, d.warnCount)
 		}
-		if p != 0 || f != 0 {
-			t.Errorf("port %d: got pass=%d fail=%d, want 0", port, p, f)
+		if d.passCount != 0 || d.failCount != 0 {
+			t.Errorf("port %d: got pass=%d fail=%d, want 0", port, d.passCount, d.failCount)
 		}
 	}
 }
@@ -345,61 +353,66 @@ func TestCheckSlackTab_DifferentInvalidPorts(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestEvalSlackTargets_NoTargets(t *testing.T) {
-	var p, w int
-	evalSlackTargets(nil, &p, &w, "https://app.slack.com")
-	if w != 1 || p != 0 {
-		t.Errorf("got pass=%d warn=%d, want pass=0 warn=1", p, w)
+	t.Parallel()
+	d := newDoctor(io.Discard)
+	d.evalSlackTargets(nil, "https://app.slack.com")
+	if d.warnCount != 1 || d.passCount != 0 {
+		t.Errorf("got pass=%d warn=%d, want pass=0 warn=1", d.passCount, d.warnCount)
 	}
 }
 
 func TestEvalSlackTargets_NoSlackTabs(t *testing.T) {
+	t.Parallel()
 	targets := []chrome.TargetInfo{
 		{URL: "https://www.google.com", Type: "page", Title: "Google"},
 		{URL: "https://github.com", Type: "page", Title: "GitHub"},
 	}
-	var p, w int
-	evalSlackTargets(targets, &p, &w, "https://app.slack.com")
-	if w != 1 || p != 0 {
-		t.Errorf("got pass=%d warn=%d, want pass=0 warn=1", p, w)
+	d := newDoctor(io.Discard)
+	d.evalSlackTargets(targets, "https://app.slack.com")
+	if d.warnCount != 1 || d.passCount != 0 {
+		t.Errorf("got pass=%d warn=%d, want pass=0 warn=1", d.passCount, d.warnCount)
 	}
 }
 
 func TestEvalSlackTargets_OneSlackTab(t *testing.T) {
+	t.Parallel()
 	targets := []chrome.TargetInfo{
 		{URL: "https://www.google.com", Type: "page", Title: "Google"},
 		{URL: "https://app.slack.com/client/T123/C456", Type: "page", Title: "Slack"},
 	}
-	var p, w int
-	evalSlackTargets(targets, &p, &w, "https://app.slack.com")
-	if p != 1 || w != 0 {
-		t.Errorf("got pass=%d warn=%d, want pass=1 warn=0", p, w)
+	d := newDoctor(io.Discard)
+	d.evalSlackTargets(targets, "https://app.slack.com")
+	if d.passCount != 1 || d.warnCount != 0 {
+		t.Errorf("got pass=%d warn=%d, want pass=1 warn=0", d.passCount, d.warnCount)
 	}
 }
 
 func TestEvalSlackTargets_MultipleSlackTabs(t *testing.T) {
+	t.Parallel()
 	targets := []chrome.TargetInfo{
 		{URL: "https://app.slack.com/client/T123/C456", Type: "page", Title: "Slack 1"},
 		{URL: "https://myworkspace.slack.com/messages", Type: "page", Title: "Slack 2"},
 	}
-	var p, w int
-	evalSlackTargets(targets, &p, &w, "https://app.slack.com")
-	if p != 1 || w != 0 {
-		t.Errorf("got pass=%d warn=%d, want pass=1 warn=0", p, w)
+	d := newDoctor(io.Discard)
+	d.evalSlackTargets(targets, "https://app.slack.com")
+	if d.passCount != 1 || d.warnCount != 0 {
+		t.Errorf("got pass=%d warn=%d, want pass=1 warn=0", d.passCount, d.warnCount)
 	}
 }
 
 func TestCheckChrome_NotListening(t *testing.T) {
+	t.Parallel()
 	// checkChrome with a port that's not listening — should fail
-	var p, w, f int
-	ok := checkChrome(19999, &p, &w, &f)
+	d := newDoctor(io.Discard)
+	ok := d.checkChrome(19999)
 	if ok {
 		t.Error("checkChrome on invalid port should return false")
 	}
-	if f != 1 {
-		t.Errorf("got fail=%d, want 1", f)
+	if d.failCount != 1 {
+		t.Errorf("got fail=%d, want 1", d.failCount)
 	}
-	if p != 0 {
-		t.Errorf("got pass=%d, want 0", p)
+	if d.passCount != 0 {
+		t.Errorf("got pass=%d, want 0", d.passCount)
 	}
 }
 
@@ -585,29 +598,29 @@ func TestCheckOllama_AllOK(t *testing.T) {
 	// with our mock server. Since checkOllama uses ollama.NewClient which
 	// uses the default HTTP client, we test by calling checkOllama with
 	// the mock server's URL as the endpoint.
-	var p, w, f int
-	checkOllama(srv.URL, "granite-guardian:8b", &p, &w, &f)
-	if p != 2 {
-		t.Errorf("got pass=%d, want 2 (Ollama OK + model OK)", p)
+	d := newDoctor(io.Discard)
+	d.checkOllama(srv.URL, "granite-guardian:8b")
+	if d.passCount != 2 {
+		t.Errorf("got pass=%d, want 2 (Ollama OK + model OK)", d.passCount)
 	}
-	if f != 0 {
-		t.Errorf("got fail=%d, want 0", f)
+	if d.failCount != 0 {
+		t.Errorf("got fail=%d, want 0", d.failCount)
 	}
-	if w != 0 {
-		t.Errorf("got warn=%d, want 0", w)
+	if d.warnCount != 0 {
+		t.Errorf("got warn=%d, want 0", d.warnCount)
 	}
 }
 
 func TestCheckOllama_Unreachable(t *testing.T) {
 	t.Parallel()
 	// Use an endpoint that will refuse connections.
-	var p, w, f int
-	checkOllama("http://127.0.0.1:1", "granite-guardian:8b", &p, &w, &f)
-	if f != 1 {
-		t.Errorf("got fail=%d, want 1 (Ollama unreachable)", f)
+	d := newDoctor(io.Discard)
+	d.checkOllama("http://127.0.0.1:1", "granite-guardian:8b")
+	if d.failCount != 1 {
+		t.Errorf("got fail=%d, want 1 (Ollama unreachable)", d.failCount)
 	}
-	if p != 0 {
-		t.Errorf("got pass=%d, want 0 (should not pass when unreachable)", p)
+	if d.passCount != 0 {
+		t.Errorf("got pass=%d, want 0 (should not pass when unreachable)", d.passCount)
 	}
 }
 
@@ -617,13 +630,13 @@ func TestCheckOllama_ModelMissing(t *testing.T) {
 	srv := ollamaMockServer(t, []string{"llama3:latest", "codellama:7b"})
 	defer srv.Close()
 
-	var p, w, f int
-	checkOllama(srv.URL, "granite-guardian:8b", &p, &w, &f)
-	if p != 1 {
-		t.Errorf("got pass=%d, want 1 (Ollama OK)", p)
+	d := newDoctor(io.Discard)
+	d.checkOllama(srv.URL, "granite-guardian:8b")
+	if d.passCount != 1 {
+		t.Errorf("got pass=%d, want 1 (Ollama OK)", d.passCount)
 	}
-	if f != 1 {
-		t.Errorf("got fail=%d, want 1 (model missing)", f)
+	if d.failCount != 1 {
+		t.Errorf("got fail=%d, want 1 (model missing)", d.failCount)
 	}
 }
 
@@ -698,33 +711,22 @@ func (f *fakeSecretStore) Delete(key string) error {
 	return nil
 }
 
-// captureStdout runs fn with os.Stdout redirected to a pipe and returns
-// everything fn wrote. Tests using it MUST NOT call t.Parallel: the os.Stdout
-// swap is race-free only because sequential tests never run concurrently
-// with parallel tests (or with each other).
-func captureStdout(t *testing.T, fn func()) string {
+// withChromePort points the package-level chromePort at port for the
+// duration of the test and restores the original value afterwards. Like
+// withConfigDir, tests using it MUST NOT call t.Parallel (sequential
+// tests never run concurrently with other tests).
+func withChromePort(t *testing.T, port int) {
 	t.Helper()
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe() error: %v", err)
-	}
-	orig := os.Stdout
-	os.Stdout = w
-	fn()
-	os.Stdout = orig
-	w.Close()
-	data, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatalf("io.ReadAll(captured output) error: %v", err)
-	}
-	r.Close()
-	return string(data)
+	orig := chromePort
+	chromePort = port
+	t.Cleanup(func() { chromePort = orig })
 }
 
 // TestCheckOrphanedDriveCredentials covers the #19 Phase 0 orphan-warning
-// contract extracted from runDoctor: warn output on stdout plus warnCount
+// contract extracted from runDoctor: warn output plus warnCount
 // increments, warnings only (never failures), nothing auto-deleted.
 func TestCheckOrphanedDriveCredentials(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name          string
 		files         []string // orphan files to create in the config dir
@@ -777,6 +779,7 @@ func TestCheckOrphanedDriveCredentials(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			for _, name := range tt.files {
 				if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0600); err != nil {
@@ -788,21 +791,134 @@ func TestCheckOrphanedDriveCredentials(t *testing.T) {
 				store.values[key] = "stub"
 			}
 
-			var warnCount int
-			out := captureStdout(t, func() {
-				checkOrphanedDriveCredentials(dir, store, &warnCount)
-			})
+			var buf bytes.Buffer
+			d := newDoctor(&buf)
+			d.checkOrphanedDriveCredentials(dir, store)
+			out := buf.String()
 
-			if warnCount != tt.wantWarnCount {
-				t.Errorf("warnCount = %d, want %d\noutput: %s", warnCount, tt.wantWarnCount, out)
+			if d.warnCount != tt.wantWarnCount {
+				t.Errorf("warnCount = %d, want %d\noutput: %s", d.warnCount, tt.wantWarnCount, out)
 			}
 			for _, sub := range tt.wantContains {
 				if !strings.Contains(out, sub) {
 					t.Errorf("output missing %q\noutput: %s", sub, out)
 				}
 			}
-			if warnCount == 0 && strings.Contains(out, "Orphaned") {
+			if d.warnCount == 0 && strings.Contains(out, "Orphaned") {
 				t.Errorf("unexpected orphan warning with no orphans\noutput: %s", out)
+			}
+		})
+	}
+}
+
+// TestCheckPlaintextSlackToken covers the CC-FR-004 hygiene-warning contract:
+// the check detects the legacy plaintext token exclusively through the
+// LoadSettings stale-key warnings (the single detection mechanism — it never
+// re-reads or re-parses settings.json), warns exactly once with the jq
+// removal hint when the key is present, stays silent when it is absent or the
+// file fails to load, never fails the check, and never prints the token
+// value.
+func TestCheckPlaintextSlackToken(t *testing.T) {
+	t.Parallel()
+	// Sentinel value proving the no-leak rule (CC-FR-004 Scenario: Token
+	// value not leaked): warnings carry the key name only, never the value.
+	const tokenValue = "xoxb-secret-value"
+
+	tests := []struct {
+		name          string
+		settings      string // settings.json content; "" means no file at all
+		wantWarnCount int
+		wantContains  []string
+	}{
+		{
+			name:          "token present warns once with jq hint",
+			settings:      `{"slackBotToken": "` + tokenValue + `", "slackWorkspaceUrl": "https://app.slack.com"}`,
+			wantWarnCount: 1,
+			wantContains: []string{
+				"plaintext slackBotToken in settings.json — SHOULD be removed (code never reads it)",
+				"jq 'del(.slackBotToken)'",
+			},
+		},
+		{
+			name:          "token absent emits no warning",
+			settings:      `{"slackWorkspaceUrl": "https://app.slack.com"}`,
+			wantWarnCount: 0,
+		},
+		{
+			name:          "settings file absent emits no warning",
+			settings:      "",
+			wantWarnCount: 0,
+		},
+		{
+			name:          "malformed settings emits no token warning",
+			settings:      "bad{json",
+			wantWarnCount: 0,
+		},
+		{
+			name:          "other stale key does not trigger the hygiene warning",
+			settings:      `{"orphanField": "x", "slackWorkspaceUrl": "https://app.slack.com"}`,
+			wantWarnCount: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			if tt.settings != "" {
+				if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(tt.settings), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Reuse the single LoadSettings result like runDoctor does — the
+			// check must not re-read the file (D4). On load error the
+			// doctor degrades to defaults; pass the LoadResult (or nil on
+			// hard error) so checkPlaintextSlackToken's nil guard is
+			// exercised. For malformed JSON we pass the nil result to
+			// verify the silent-on-error contract.
+			result, err := config.LoadSettings(filepath.Join(dir, "settings.json"))
+			if err != nil {
+				// runDoctor would have fallen back to DefaultSettings, but
+				// the token warning must stay silent on load failure per
+				// CC-FR-004 — both nil and default produce no warning.
+				result = nil
+			}
+			var buf bytes.Buffer
+			d := newDoctor(&buf)
+			d.checkPlaintextSlackToken(result, dir)
+			out := buf.String()
+
+			if d.warnCount != tt.wantWarnCount {
+				t.Errorf("warnCount = %d, want %d (output: %s)", d.warnCount, tt.wantWarnCount, out)
+			}
+			for _, sub := range tt.wantContains {
+				if !strings.Contains(out, sub) {
+					t.Errorf("output missing %q (output: %s)", sub, out)
+				}
+			}
+
+			// CC-FR-004: the token value MUST NOT appear in doctor output.
+			if strings.Contains(out, tokenValue) {
+				t.Errorf("output leaked token value %q (output: %s)", tokenValue, out)
+			}
+
+			if tt.wantWarnCount > 0 {
+				// Exactly one hygiene warning: the loader's generic stale-key
+				// wording for this key is replaced, never emitted alongside
+				// (CC-FR-004 Scenario: Doctor warns on slackBotToken).
+				if n := strings.Count(out, "plaintext slackBotToken in settings.json"); n != 1 {
+					t.Errorf("hygiene warning emitted %d times, want exactly 1 (output: %s)", n, out)
+				}
+				if strings.Contains(out, "unknown settings.json key") {
+					t.Errorf("output emitted the loader's generic stale-key wording alongside the hygiene warning, CC-FR-004 requires replacement (output: %s)", out)
+				}
+				// The jq hint names the actual settings.json path.
+				if want := filepath.Join(dir, "settings.json"); !strings.Contains(out, want) {
+					t.Errorf("jq hint does not name the settings.json path %q (output: %s)", want, out)
+				}
+			} else if strings.Contains(out, "slackBotToken") {
+				t.Errorf("unexpected slackBotToken warning with key absent (output: %s)", out)
 			}
 		})
 	}
@@ -812,6 +928,7 @@ func TestCheckOrphanedDriveCredentials(t *testing.T) {
 // read-only detection of the v1 hourly scheduler artifacts with manual
 // removal hints, warnings only (never failures), nothing auto-deleted.
 func TestCheckLegacyService(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name          string
 		goos          string
@@ -854,6 +971,7 @@ func TestCheckLegacyService(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			home := t.TempDir()
 			for _, rel := range tt.files {
 				full := filepath.Join(home, filepath.FromSlash(rel))
@@ -865,20 +983,20 @@ func TestCheckLegacyService(t *testing.T) {
 				}
 			}
 
-			var warnCount int
-			out := captureStdout(t, func() {
-				checkLegacyService(home, tt.goos, &warnCount)
-			})
+			var buf bytes.Buffer
+			d := newDoctor(&buf)
+			d.checkLegacyService(home, tt.goos)
+			out := buf.String()
 
-			if warnCount != tt.wantWarnCount {
-				t.Errorf("checkLegacyService() warnCount = %d, want %d\noutput: %s", warnCount, tt.wantWarnCount, out)
+			if d.warnCount != tt.wantWarnCount {
+				t.Errorf("checkLegacyService() warnCount = %d, want %d\noutput: %s", d.warnCount, tt.wantWarnCount, out)
 			}
 			for _, sub := range tt.wantContains {
 				if !strings.Contains(out, sub) {
 					t.Errorf("checkLegacyService() output missing %q\noutput: %s", sub, out)
 				}
 			}
-			if warnCount == 0 && strings.Contains(out, "Legacy v1") {
+			if d.warnCount == 0 && strings.Contains(out, "Legacy v1") {
 				t.Errorf("unexpected legacy-service warning with nothing installed\noutput: %s", out)
 			}
 			// Read-only contract: detection never deletes the artifacts.
@@ -887,6 +1005,211 @@ func TestCheckLegacyService(t *testing.T) {
 				if _, err := os.Stat(full); err != nil {
 					t.Errorf("checkLegacyService() deleted %q (must be read-only): %v", rel, err)
 				}
+			}
+		})
+	}
+}
+
+// TestRunDoctor covers runDoctor's orchestration through its extracted body
+// runDoctorChecks (the code-review HIGH gap: the settings-load degradation,
+// the CC-FR-004 plaintext-token hygiene warning, and the check ordering had
+// no direct test — helper unit tests alone left the branching uncovered).
+// Every scenario runs against a temp config dir, a closed Chrome port (1 —
+// nothing listens there without root, so the connection is refused
+// deterministically), an empty fake secret store, and a temp home (no legacy
+// v1 service, no old config dir), making the expected pass/warn/fail counts
+// exact rather than incidental. runDoctor itself stays a thin os.Exit
+// wrapper around runDoctorChecks.
+func TestRunDoctor(t *testing.T) {
+	// Sentinel value proving the no-leak rule at the orchestration level:
+	// the full doctor flow never prints the token value (CC-FR-004).
+	const tokenValue = "xoxb-run-doctor-secret"
+
+	tests := []struct {
+		name       string
+		files      map[string]string // config-dir files to create
+		dirMode    os.FileMode       // config dir permissions (runInit creates 0700)
+		legacyHome bool              // create a v1 ~/.config/get-out under home
+		wantPass   int
+		wantWarn   int
+		wantFail   int
+		wantOutput []string
+		notOutput  []string
+	}{
+		{
+			// settings.json is optional: LoadSettings returns defaults with
+			// no error, so doctor starts from DefaultSettings (Ollama nil →
+			// sensitivity check skipped) without a degradation warning.
+			name:     "missing settings degrades to defaults without warning",
+			dirMode:  0700,
+			files:    nil,
+			wantPass: 2, // config directory, collector-state first run
+			wantWarn: 2, // people.json missing, Slack tab check skipped
+			wantFail: 2, // conversations.json missing, Chrome unreachable
+			wantOutput: []string{
+				"Config directory exists",
+				"conversations.json: failed to read conversations config",
+				"people.json not found",
+				"Chrome not reachable on port 1",
+				"Slack tab check skipped (Chrome not reachable)",
+			},
+		},
+		{
+			// CS-005: a hard settings load error is reported as a warning and
+			// doctor keeps running on defaults instead of crashing.
+			name: "malformed settings warns and continues on defaults",
+			files: map[string]string{
+				"settings.json": "bad{json",
+			},
+			dirMode:  0700,
+			wantPass: 2,
+			wantWarn: 3, // settings load failure, people.json missing, Slack tab skipped
+			wantFail: 2,
+			wantOutput: []string{
+				"settings.json failed to load: failed to parse settings",
+			},
+		},
+		{
+			// CC-FR-004: the hygiene warning fires exactly once with the jq
+			// removal hint, the token value never prints, and the loader's
+			// generic stale-key wording is replaced rather than duplicated.
+			name: "plaintext slackBotToken warns with removal hint, never the value",
+			files: map[string]string{
+				"settings.json": `{"slackBotToken": "` + tokenValue + `"}`,
+			},
+			dirMode:  0700,
+			wantPass: 2,
+			wantWarn: 3, // hygiene warning, people.json missing, Slack tab skipped
+			wantFail: 2,
+			wantOutput: []string{
+				"plaintext slackBotToken in settings.json — SHOULD be removed (code never reads it)",
+				"jq 'del(.slackBotToken)'",
+			},
+			notOutput: []string{tokenValue, "unknown settings.json key"},
+		},
+		{
+			// DR-FR-004: orphaned v1 Drive credentials warn but never fail.
+			name: "orphaned drive credentials warn without failing",
+			files: map[string]string{
+				"settings.json":    `{"slackWorkspaceUrl": "https://app.slack.com"}`,
+				"credentials.json": "{}",
+				"token.json":       "{}",
+			},
+			dirMode:  0700,
+			wantPass: 2,
+			wantWarn: 4, // two orphan files, people.json missing, Slack tab skipped
+			wantFail: 2,
+			wantOutput: []string{
+				"Orphaned Drive file present: credentials.json (SHOULD be deleted manually)",
+				"Orphaned Drive file present: token.json (SHOULD be deleted manually)",
+			},
+		},
+		{
+			// CF-003 hygiene: a broadly readable config dir (0755) warns with
+			// the chmod remediation hint but still passes the existence check.
+			name:     "config dir permissions broader than 0700 warn without failing",
+			dirMode:  0755,
+			wantPass: 2,
+			wantWarn: 3, // permissions, people.json missing, Slack tab skipped
+			wantFail: 2,
+			wantOutput: []string{
+				"Config directory exists",
+				"Config directory permissions are broader than 0700",
+			},
+		},
+		{
+			// The Ollama sensitivity check is conditional (T022): it only
+			// runs when settings configure it. An enabled but unreachable
+			// endpoint fails the check without failing the doctor run's
+			// other results.
+			name: "ollama enabled but unreachable fails the sensitivity check",
+			files: map[string]string{
+				"settings.json": `{"ollama": {"enabled": true, "endpoint": "http://127.0.0.1:1", "model": "granite-guardian:8b"}}`,
+			},
+			dirMode:  0700,
+			wantPass: 2,
+			wantWarn: 2, // people.json missing, Slack tab check skipped
+			wantFail: 3, // conversations.json missing, Chrome unreachable, Ollama unreachable
+			wantOutput: []string{
+				"Ollama: not reachable at http://127.0.0.1:1",
+				"Start Ollama: ollama serve",
+			},
+		},
+		{
+			// T019: a stranded v1 ~/.config/get-out alongside the new
+			// ~/.get-out warns with the manual removal hint (read-only).
+			name:       "old v1 config dir alongside new warns",
+			dirMode:    0700,
+			legacyHome: true,
+			wantPass:   2,
+			wantWarn:   3, // old dir, people.json missing, Slack tab check skipped
+			wantFail:   2,
+			wantOutput: []string{
+				"Old config dir ~/.config/get-out/ still exists alongside ~/.get-out/",
+				"Run: rm -rf ~/.config/get-out/",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// t.TempDir() is 0755 in this environment; runInit creates the
+			// real config dir 0700, so normalize to the steady state the
+			// counts below assume (the 0755 scenario exercises the warning).
+			if err := os.Chmod(dir, tt.dirMode); err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range tt.files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			withConfigDir(t, dir)
+			withChromePort(t, 1)
+
+			origStore, origBackend := secretStore, secretBackend
+			secretStore = newFakeSecretStore()
+			secretBackend = secrets.BackendFile
+			t.Cleanup(func() { secretStore, secretBackend = origStore, origBackend })
+
+			var buf bytes.Buffer
+			home := t.TempDir()
+			if tt.legacyHome {
+				// T019: a leftover v1 config directory under the fake home.
+				if err := os.MkdirAll(filepath.Join(home, ".config", "get-out"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d := runDoctorChecks(&buf, home, "linux")
+
+			if d.passCount != tt.wantPass {
+				t.Errorf("passCount = %d, want %d\noutput: %s", d.passCount, tt.wantPass, buf.String())
+			}
+			if d.warnCount != tt.wantWarn {
+				t.Errorf("warnCount = %d, want %d\noutput: %s", d.warnCount, tt.wantWarn, buf.String())
+			}
+			if d.failCount != tt.wantFail {
+				t.Errorf("failCount = %d, want %d\noutput: %s", d.failCount, tt.wantFail, buf.String())
+			}
+
+			out := buf.String()
+			for _, sub := range tt.wantOutput {
+				if !strings.Contains(out, sub) {
+					t.Errorf("output missing %q\noutput: %s", sub, out)
+				}
+			}
+			for _, sub := range tt.notOutput {
+				if strings.Contains(out, sub) {
+					t.Errorf("output must not contain %q\noutput: %s", sub, out)
+				}
+			}
+
+			// The summary line reflects the counted results (formatDoctorSummary
+			// contract at the orchestration level).
+			wantSummary := fmt.Sprintf("  %d passed · %d warnings · %d failures", d.passCount, d.warnCount, d.failCount)
+			if !strings.Contains(out, wantSummary) {
+				t.Errorf("output missing summary %q\noutput: %s", wantSummary, out)
 			}
 		})
 	}
@@ -951,20 +1274,20 @@ func TestCheckChrome_Reachable(t *testing.T) {
 	defer srv.Close()
 
 	port := srv.Listener.Addr().(*net.TCPAddr).Port
-	var p, w, f int
-	ok := checkChrome(port, &p, &w, &f)
+	d := newDoctor(io.Discard)
+	ok := d.checkChrome(port)
 
 	if !ok {
 		t.Error("checkChrome() = false, want true (server is listening)")
 	}
-	if p != 1 {
-		t.Errorf("pass = %d, want 1", p)
+	if d.passCount != 1 {
+		t.Errorf("pass = %d, want 1", d.passCount)
 	}
-	if f != 0 {
-		t.Errorf("fail = %d, want 0", f)
+	if d.failCount != 0 {
+		t.Errorf("fail = %d, want 0", d.failCount)
 	}
-	if w != 0 {
-		t.Errorf("warn = %d, want 0", w)
+	if d.warnCount != 0 {
+		t.Errorf("warn = %d, want 0", d.warnCount)
 	}
 }
 
@@ -1005,13 +1328,13 @@ func TestCheckOrphanedExportIndex(t *testing.T) {
 				}
 			}
 
-			var warnCount int
-			out := captureStdout(t, func() {
-				checkOrphanedExportIndex(dir, &warnCount)
-			})
+			var buf bytes.Buffer
+			d := newDoctor(&buf)
+			d.checkOrphanedExportIndex(dir)
+			out := buf.String()
 
-			if warnCount != tt.wantWarnCount {
-				t.Errorf("warnCount = %d, want %d\noutput: %s", warnCount, tt.wantWarnCount, out)
+			if d.warnCount != tt.wantWarnCount {
+				t.Errorf("warnCount = %d, want %d\noutput: %s", d.warnCount, tt.wantWarnCount, out)
 			}
 			for _, sub := range tt.wantContains {
 				if !strings.Contains(out, sub) {
@@ -1042,30 +1365,30 @@ func TestCheckOrphanedExportIndex(t *testing.T) {
 func TestCheckOrphanedSkipsTraversalConfigDir(t *testing.T) {
 	tests := []struct {
 		name string
-		run  func(warn_ *int)
+		run  func(d *doctor)
 	}{
 		{
 			name: "drive credentials",
-			run: func(warn_ *int) {
-				checkOrphanedDriveCredentials("../outside", newFakeSecretStore(), warn_)
+			run: func(d *doctor) {
+				d.checkOrphanedDriveCredentials("../outside", newFakeSecretStore())
 			},
 		},
 		{
 			name: "export index",
-			run: func(warn_ *int) {
-				checkOrphanedExportIndex("../outside", warn_)
+			run: func(d *doctor) {
+				d.checkOrphanedExportIndex("../outside")
 			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var warnCount int
-			out := captureStdout(t, func() {
-				tt.run(&warnCount)
-			})
+			var buf bytes.Buffer
+			d := newDoctor(&buf)
+			tt.run(d)
+			out := buf.String()
 
-			if warnCount != 1 {
-				t.Errorf("warnCount = %d, want 1 (the traversal skip warning)\noutput: %s", warnCount, out)
+			if d.warnCount != 1 {
+				t.Errorf("warnCount = %d, want 1 (the traversal skip warning)\noutput: %s", d.warnCount, out)
 			}
 			for _, sub := range []string{"traversal segments", "skipped", `Use a --config directory without ".." segments`} {
 				if !strings.Contains(out, sub) {
@@ -1088,7 +1411,7 @@ func TestCheckOrphanedSkipsTraversalConfigDir(t *testing.T) {
 // its conversation count, and corrupt files are detected through the same
 // FileStateStore.Load the collect command uses. Every corrupt outcome is a
 // warning — the note is non-blocking by the contracts/collector.md CLI
-// contract, which the function's (pass_, warn_)-only signature enforces
+// contract, which the check's warn-only reporting enforces
 // structurally — and the corrupt file is never deleted or repaired.
 func TestCheckCollectorState(t *testing.T) {
 	// validState is a real collector-state.json wire document (data-model.md):
@@ -1149,16 +1472,16 @@ func TestCheckCollectorState(t *testing.T) {
 				}
 			}
 
-			var passCount, warnCount int
-			out := captureStdout(t, func() {
-				checkCollectorState(dir, &passCount, &warnCount)
-			})
+			var buf bytes.Buffer
+			d := newDoctor(&buf)
+			d.checkCollectorState(dir)
+			out := buf.String()
 
-			if passCount != tt.wantPass {
-				t.Errorf("passCount = %d, want %d\noutput: %s", passCount, tt.wantPass, out)
+			if d.passCount != tt.wantPass {
+				t.Errorf("passCount = %d, want %d\noutput: %s", d.passCount, tt.wantPass, out)
 			}
-			if warnCount != tt.wantWarn {
-				t.Errorf("warnCount = %d, want %d\noutput: %s", warnCount, tt.wantWarn, out)
+			if d.warnCount != tt.wantWarn {
+				t.Errorf("warnCount = %d, want %d\noutput: %s", d.warnCount, tt.wantWarn, out)
 			}
 			for _, sub := range tt.wantContains {
 				if !strings.Contains(out, sub) {
@@ -1193,13 +1516,13 @@ func TestCheckCollectorState_TraversalConfigDir(t *testing.T) {
 	// ".." segment before NewFileStateStore's traversal guard could see it.
 	dir := strings.Join([]string{t.TempDir(), "sub", "..", "escape"}, string(filepath.Separator))
 
-	var passCount, warnCount int
-	out := captureStdout(t, func() {
-		checkCollectorState(dir, &passCount, &warnCount)
-	})
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkCollectorState(dir)
+	out := buf.String()
 
-	if warnCount != 1 || passCount != 0 {
-		t.Errorf("got pass=%d warn=%d, want pass=0 warn=1\noutput: %s", passCount, warnCount, out)
+	if d.warnCount != 1 || d.passCount != 0 {
+		t.Errorf("got pass=%d warn=%d, want pass=0 warn=1\noutput: %s", d.passCount, d.warnCount, out)
 	}
 	for _, sub := range []string{"collector-state.json", "traversal", `--config`} {
 		if !strings.Contains(out, sub) {

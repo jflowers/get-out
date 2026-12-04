@@ -4,10 +4,10 @@ Auto-generated from all feature plans. Last updated: 2026-12-04
 
 ## Active Technologies
 - Go 1.25.0 + Chromedp (CDP), cobra v1.10.2 (CLI), charmbracelet/huh (interactive prompts), charmbracelet/lipgloss (styled output), github.com/zalando/go-keyring v0.2.6 (OS keychain)
-- JSON files in `~/.get-out/` (config) — no database; secrets optionally stored in OS keychain; export paused Phase 0 (collect in #20-#27)
+- JSON files in `~/.get-out/` (config) with optional `collector` (M1) and `server` (lap1) sections — no database; secrets optionally stored in OS keychain; export paused Phase 0 (collect in #20-#27); new `CollectorConfig`/`ServerConfig` surface in `config/settings.json.example` (020-config-cleanup-v2)
 - Go 1.25 (existing; no change) + `github.com/unbound-force/gaze/cmd/gaze@latest` (external tool, installed via `go install`); `opencode-ai` npm package (external tool, installed via `npm install -g`) (004-gaze-ci-opencode)
 - N/A — no persistent storage; `coverage.out` is an ephemeral workspace file (004-gaze-ci-opencode)
-- Go 1.25 + Ollama REST API (HTTP client, `net/http`), `pkg/config/`, `internal/cli/`, cobra v1.10.2 (Drive `pkg/gdrive/` and `pkg/exporter/` removed in #19)
+- Go 1.25 + Ollama REST API (HTTP client, `net/http`), `pkg/config/` (`CollectorConfig`/`ServerConfig` with loopback-only `IngestBind`, HTTPS `IngestEndpoint`, SSH `SSHTarget` allow-list, `..` traversal guard), `internal/cli/`, cobra v1.10.2 (Drive `pkg/gdrive/` and `pkg/exporter/` removed in #19)
 - YAML frontmatter enrichment in markdown files; `OllamaConfig` struct added to `settings.json` via `pkg/config/types.go` (005-sensitivity-filter)
 - Go 1.25.0 + Chromedp (CDP via `pkg/chrome`), `pkg/slackapi` (`client.go`, `ratelimit.go`, `errors.go`, `types.go`), `pkg/rawrecord` (commit a306e77 — `MessageRecord`, `RecordPath`, `ContentHash`, `StripRaw`, `FilePerm`), `pkg/config` (`conversations.json` scope), `pkg/secrets` (if credential helpers needed), cobra v1.10.2 (CLI), charmbracelet/huh + lipgloss (existing self-service UX) (006-collector-incremental-streaming)
 - JSON files in `~/.get-out/` (no database) — `conversations.json` (scope, read-only for collector), `collector-state.json` (new; single JSON object keyed by conversation ID with `last_seen_ts` + per-thread `latest_reply` map + top-level `users` map per Clarifications; `~/.get-out/` canonical root per 003-distribution, honoring `--config` override), plus `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` day-bucketed JSONL per #21 layout (emitter target; transport to archive host ingest is #24 out of scope) (006-collector-incremental-streaming)
@@ -35,7 +35,7 @@ get-out/
 │   ├── secrets/              # SecretStore interface + KeychainStore/FileStore backends
 │   └── models/               # Shared domain types (ConversationType)
 ├── config/                   # Configuration files (gitignored except examples)
-│   ├── settings.json         # Application settings (Slack workspace URL, etc.)
+│   ├── settings.json         # Application settings (Slack workspace URL, etc.) with optional `collector` (M1) and `server` (lap1) sections — see `config/settings.json.example`
 │   ├── conversations.json    # Conversations to export (collector scope: export-enabled entries drive get-out collect)
 │   ├── people.json           # User ID to name mappings
 
@@ -88,6 +88,7 @@ When making changes, always review and update:
 3. **Constitution** - Architectural decisions
 
 ## Recent Changes
+- 020-config-cleanup-v2: Stripped Google/local-export legacy fields from `pkg/config/types.go` and `*.json.example`, deleted legacy channels example, added `CollectorConfig`/`ServerConfig` with validation (loopback-only `IngestBind`, HTTPS `IngestEndpoint`, SSH `SSHTarget` allow-list, `..` traversal guard), loader tolerates old fields with warnings, `doctor` flags plaintext token — see `config/settings.json.example` for `collector` (M1) and `server` (lap1) role sections
 - 006-collector-incremental-streaming: Added Go 1.25.0 + Chromedp (CDP via `pkg/chrome`), `pkg/slackapi` (`client.go`, `ratelimit.go`, `errors.go`, `types.go`), `pkg/rawrecord` (commit a306e77 — `MessageRecord`, `RecordPath`, `ContentHash`, `StripRaw`, `FilePerm`), `pkg/config` (`conversations.json` scope), `pkg/secrets` (if credential helpers needed), cobra v1.10.2 (CLI), charmbracelet/huh + lipgloss (existing self-service UX)
 - 019-remove-drive: Removed pkg/gdrive, pkg/exporter, Drive CLI commands, Google deps; status is Phase 0 stub; orphaned Drive credentials warning only (DR-FR-004/009)
 - 005-sensitivity-filter: Added Go 1.25 + Ollama REST API (HTTP client, `net/http`), pkg/config, internal/cli, cobra v1.10.2
