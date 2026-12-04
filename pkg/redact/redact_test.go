@@ -40,6 +40,28 @@ func TestNewRedactor_RejectsNilClassifier(t *testing.T) {
 	}
 }
 
+// TestNewRedactor_RejectsTypedNilClassifier pins the constructor's typed-nil
+// rejection: a nil *GuardianClassifier boxed as Classifier is a non-nil
+// interface value, so a plain == nil check would let construction succeed
+// and the first RedactBatch would panic on r.classifier.Classify instead of
+// failing closed with (nil, error) (MR-FR-005; go.md CS-005). This is the
+// shape a caller that ignored NewGuardianClassifier's error produces — the
+// typed nil bypasses the round-1 nil validation inside that constructor.
+func TestNewRedactor_RejectsTypedNilClassifier(t *testing.T) {
+	var typedNil *GuardianClassifier
+	r, err := NewRedactor(typedNil)
+
+	if err == nil {
+		t.Fatal("NewRedactor(typed-nil *GuardianClassifier) error = nil, want an error")
+	}
+	if got, want := err.Error(), "redact: classifier must not be nil"; got != want {
+		t.Errorf("NewRedactor(typed-nil *GuardianClassifier) error = %q, want %q", got, want)
+	}
+	if r != nil {
+		t.Errorf("NewRedactor(typed-nil *GuardianClassifier) = %v, want nil Redactor", r)
+	}
+}
+
 func TestNewRedactor_RejectsNilClock(t *testing.T) {
 	r, err := NewRedactor(stubClassifier{}, WithClock(nil))
 
