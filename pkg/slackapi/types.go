@@ -6,13 +6,19 @@ import "time"
 
 // Message represents a Slack message from the API.
 type Message struct {
-	Type        string       `json:"type"`
-	User        string       `json:"user"`
-	Text        string       `json:"text"`
-	TS          string       `json:"ts"`
-	ThreadTS    string       `json:"thread_ts,omitempty"`
-	ReplyCount  int          `json:"reply_count,omitempty"`
-	ReplyUsers  []string     `json:"reply_users,omitempty"`
+	Type       string   `json:"type"`
+	User       string   `json:"user"`
+	Text       string   `json:"text"`
+	TS         string   `json:"ts"`
+	ThreadTS   string   `json:"thread_ts,omitempty"`
+	ReplyCount int      `json:"reply_count,omitempty"`
+	ReplyUsers []string `json:"reply_users,omitempty"`
+	// LatestReply is the ts of the thread's most recent reply, attached
+	// to parent messages that carry replies. The collector compares it
+	// against stored thread state to decide late-reply re-checks
+	// (specs/006 FR-007); Slack may serve a malformed value, which the
+	// collector tolerates rather than trusts.
+	LatestReply string       `json:"latest_reply,omitempty"`
 	Reactions   []Reaction   `json:"reactions,omitempty"`
 	Attachments []Attachment `json:"attachments,omitempty"`
 	Files       []File       `json:"files,omitempty"`

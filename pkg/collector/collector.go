@@ -386,6 +386,14 @@ func New(opts Options) (*Collector, error) {
 // floor without changing the O(page) bound.
 const historyPageLimit = 200
 
+// threadPageLimit is the conversations.replies page size the collector
+// requests for every thread fetch. It mirrors historyPageLimit's
+// contract role: the spec's bounded-memory budget is stated as one
+// history page and one thread page resident, each at most 200 messages
+// (FR-020, SC-001), so the page size is part of the contract the
+// memory benchmark asserts against rather than a tunable.
+const threadPageLimit = 200
+
 // Run executes one incremental collection pass over every conversation
 // Options.Scope authorizes, in the scope's sorted ID order, and returns
 // the per-conversation summary (FR-004, FR-005). It is the single entry
@@ -431,20 +439,23 @@ const historyPageLimit = 200
 //
 // The walk reads the checkpoint — oldest derives from each conversation's
 // LastSeenTS — and reports the advancement candidate it reached on each
-// ConversationResult (NewLastSeenTS, the greatest ts emitted). Run is the
-// idempotence layer (FR-013, FR-019, research.md Decision 8): it promotes a
-// completed conversation's candidate into the run's in-memory state
+// ConversationResult (NewLastSeenTS, the greatest ts emitted), plus the
+// thread advancements it staged (NewThreadLatest, each thread's greatest
+// reply ts emitted). Run is the idempotence layer (FR-013, FR-019,
+// research.md Decision 8): it promotes a completed conversation's
+// candidate and thread staging into the run's in-memory state
 // (promote-after-success — a conversation that failed mid-walk reports no
-// candidate, so its staging is discarded), and after every conversation it
-// persists that state once, atomically, only when at least one checkpoint
-// advanced. An empty run never touches the file, which is what keeps it
-// byte-equal (SC-002), and an aborted run returns before the save, so no
-// checkpoint moves. StateAdvanced aggregates those candidates, so a
-// summary always tells an empty run from one that moved a checkpoint —
-// except an aborted one, which reports no advancement at all. A failed
-// save returns the summary alongside the error: the emitted records stay
-// valid, the checkpoints simply did not persist, and the next run
-// re-emits at-least-once from the prior boundaries.
+// candidate and has its thread staging discarded), and after every
+// conversation it persists that state once, atomically, only when
+// something advanced — a checkpoint or a thread's latest_reply. An empty
+// run never touches the file, which is what keeps it byte-equal (SC-002),
+// and an aborted run returns before the save, so no checkpoint moves.
+// StateAdvanced aggregates those candidates, so a summary always tells an
+// empty run from one that moved a checkpoint — except an aborted one,
+// which reports no advancement at all. A failed save returns the summary
+// alongside the error: the emitted records stay valid, the checkpoints
+// simply did not persist, and the next run re-emits at-least-once from
+// the prior boundaries.
 //
 // A cancelled context winds the run down the same failure-isolation way:
 // each conversation the walk has not finished stops at its next page
@@ -492,20 +503,35 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 	var failed []error
 	for _, id := range c.scope.IDs {
 		result := c.collectConversation(ctx, id, state, observedAt, host)
+		// A failed walk's staged thread advancements die with it
+		// (FR-013): the summary reports only what promotion can persist,
+		// the same contract NewLastSeenTS follows — the walk never
+		// reports a checkpoint candidate once it has failed, and its
+		// thread staging is cleared here because a thread fetch can
+		// complete before a later history page fails.
+		if result.Err != nil {
+			result.NewThreadLatest = nil
+		}
 		summary.Conversations = append(summary.Conversations, result)
 		if result.Err != nil {
 			failed = append(failed, result.Err)
 		}
-		// Promote-after-success (FR-013): a reported candidate means that
-		// conversation's walk completed and moved past its stored
-		// checkpoint, so its staged mutation is promoted into the run's
-		// in-memory state — the only state a run ever persists, in the
-		// single save below. A conversation that failed mid-walk reports
-		// no candidate, so its staging is discarded (FR-013 edge case).
-		// The aggregate is the signal the save-if-advanced rule and the
-		// CLI's empty-run reporting key on (FR-019, SC-002).
-		if result.NewLastSeenTS != "" {
-			state.promoteConversation(id, result.NewLastSeenTS, collectedAt)
+		// Promote-after-success (FR-013): a reported candidate or staged
+		// thread advancement means that conversation's walk completed —
+		// the walk reports its candidate only when it moved past the
+		// stored checkpoint, and stages a thread only when a fetch
+		// emitted past that thread's floor — so the staged mutations are
+		// promoted into the run's in-memory state, the only state a run
+		// ever persists, in the single save below. A conversation that
+		// failed mid-walk promotes nothing: no candidate, and its thread
+		// staging was cleared above (FR-013 edge case). A walk whose only
+		// advancement was thread state — a late reply that arrived before
+		// the stored checkpoint — promotes its threads while the
+		// checkpoint itself stays untouched. The aggregate is the signal
+		// the save-if-advanced rule and the CLI's empty-run reporting key
+		// on (FR-019, SC-002).
+		if result.Err == nil && (result.NewLastSeenTS != "" || len(result.NewThreadLatest) > 0) {
+			state.promoteConversation(id, result.NewLastSeenTS, collectedAt, result.NewThreadLatest)
 			summary.StateAdvanced = true
 		}
 		// Global auth fail-fast (spec auth edge case): an auth failure is
@@ -548,8 +574,9 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 }
 
 // discardAdvancement reverts every advancement signal summary carries:
-// each conversation's NewLastSeenTS candidate and the StateAdvanced
-// aggregate. The auth fail-fast calls it before returning an aborted run,
+// each conversation's NewLastSeenTS candidate, its staged thread
+// advancements (NewThreadLatest), and the StateAdvanced
+// aggregate. Run's auth fail-fast calls it before returning an aborted run,
 // because an aborted run writes no state — every checkpoint remains at
 // its pre-run value — and a summary still reporting candidates would tell
 // Run's save-if-advanced rule (and the CLI's reporting)
@@ -559,6 +586,7 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 func discardAdvancement(summary *RunSummary) {
 	for i := range summary.Conversations {
 		summary.Conversations[i].NewLastSeenTS = ""
+		summary.Conversations[i].NewThreadLatest = nil
 	}
 	summary.StateAdvanced = false
 }
@@ -573,6 +601,23 @@ func discardAdvancement(summary *RunSummary) {
 // oldest derives from the conversation's stored checkpoint (FR-005): the
 // stored LastSeenTS on incremental runs, empty — omitted by the Slack
 // client — on a first run with no state for the conversation.
+//
+// A message first observed with thread replies — FR-006's reply_count,
+// reply_users, or self-referential thread_ts signals — fetches its
+// thread inline through fetchAndEmitThread once the parent's own record
+// is emitted: each thread's pagination runs independently to has_more
+// exhaustion before history pagination resumes (FR-008), every reply
+// emits with thread_ts set to the parent ts, and the checkpoint
+// candidate advances across thread replies as well. A re-observed
+// parent — an edit revision, or an old message a loose window re-serves
+// — never re-fetches through that inline path; its thread re-fetches
+// only through FR-007's latest_reply gate in collectParentThread, which
+// compares the parent's observed latest_reply against the stored
+// Threads entry and re-fetches only when it advanced (research.md
+// Decision 4 — edits stay on the edit path: the revision emits from
+// history, the thread's late replies from the gated re-fetch). Each
+// fetch stages how far the thread got on the result, and Run promotes
+// that staging beside the checkpoint.
 //
 // The two pagination edge cases are walk contract (spec edge cases): an
 // empty page reporting has_more advances via its next_cursor instead of
@@ -669,6 +714,25 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 			// re-run at zero emissions (FR-019).
 			reobserved := lastSeen != "" && msg.TS <= lastSeen
 			if reobserved && msg.Edited == nil {
+				// Late-reply re-check (FR-007): the skipped parent's own
+				// record is already archived, but the thread it parents
+				// may have advanced since the last run — a re-served
+				// parent is the only place that advancement is visible,
+				// which is why the re-check runs before the skip rather
+				// than after it. collectParentThread compares the
+				// parent's observed latest_reply against the stored
+				// Threads entry and re-fetches only when it advanced, so
+				// an unchanged thread stays unfetched (acceptance
+				// scenario 3) and a late reply to a 30-day-old parent is
+				// not missed (SC-003).
+				if hasThreadReplies(msg) {
+					threadGreatest, err := c.collectParentThread(ctx, id, msg, state, observedAt, host, &result, true)
+					if err != nil {
+						result.Err = err
+						return result
+					}
+					greatestSeen = laterSlackTS(greatestSeen, threadGreatest)
+				}
 				continue
 			}
 			record, err := c.buildMessageRecord(id, msg, observedAt, host)
@@ -708,6 +772,29 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 			// emission cannot move it: the revision's ts is at or before
 			// the checkpoint the candidate was seeded from.
 			greatestSeen = laterSlackTS(greatestSeen, msg.TS)
+			// Thread fetch (FR-006/FR-007) once the parent's own record
+			// is emitted. A first-observed parent fetches its thread
+			// inline — every reply of a first-observed thread is new,
+			// because replies carry later ts values than their parent,
+			// which is itself past the stored checkpoint — so the fetch
+			// emits each reply unfiltered, per FR-006's letter. A
+			// re-observed parent reaching this point is an edit revision:
+			// the revision above is its own record, and its thread
+			// re-fetches only through FR-007's latest_reply gate —
+			// fetching here unconditionally would re-emit every reply of
+			// any edited parent (research.md Decision 4: edits stay on
+			// the edit path, not the thread path).
+			if hasThreadReplies(msg) {
+				threadGreatest, err := c.collectParentThread(ctx, id, msg, state, observedAt, host, &result, reobserved)
+				if err != nil {
+					result.Err = err
+					return result
+				}
+				// The candidate advances from the greatest ts seen across
+				// pages and threads (spec edge case), so the thread's
+				// greatest reply folds in through the same rule.
+				greatestSeen = laterSlackTS(greatestSeen, threadGreatest)
+			}
 		}
 
 		// Cursor advancement (FR-004): continue while Slack reports more
@@ -737,6 +824,233 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 	return result
 }
 
+// fetchAndEmitThread walks one thread's replies (FR-006, FR-007): it
+// fetches the thread rooted at parentTS in conversationID through
+// conversations.replies, emits every reply past sinceTS as a validated
+// MessageRecord with thread_ts set to the parent ts, and returns the
+// greatest reply ts emitted — "" for a thread with no replies past the
+// floor — for the walk's checkpoint candidate, which advances from the
+// greatest ts seen across pages and threads (spec edge case).
+//
+// sinceTS is the fetch floor. FR-006's first-observation inline fetch
+// passes "": every reply of a first-observed thread is new, so the fetch
+// emits each reply unfiltered. FR-007's late-reply re-check passes the
+// thread's stored latest_reply: replies at or before the stored value
+// were emitted by a previous run and stay skipped, so the re-check emits
+// only the new replies (research.md Decision 4) — the filter that keeps
+// a re-checked thread from re-emitting its old replies and keeps edit
+// revisions on the edit path rather than re-serving them through the
+// thread.
+//
+// The thread's pagination is independently cursor-driven to exhaustion
+// (FR-008): the loop follows next_cursor while has_more is true, with
+// the same empty-page and missing-cursor rules as the history walk, and
+// only then returns control to history pagination. Pages are fetched,
+// emitted, and released one at a time, so the bounded-memory budget —
+// one history page and one thread page resident (FR-020, SC-001) —
+// holds for threads too.
+//
+// conversations.replies returns the parent as the thread's first
+// message (specs/001 contracts/slack-api); the parent's record was
+// already emitted from history, so the walk skips the echo rather than
+// duplicating it.
+//
+// Reply records set thread_ts to parentTS after buildMessageRecord
+// returns, so raw and content_sha256 keep the wire form while the
+// record's field carries the FR-006 contract. The assignment is
+// schema-safe without re-validation because the precondition guard
+// below enforces on parentTS the same ^[0-9]+\.[0-9]+$ pattern the
+// raw-record schema imposes on thread_ts.
+//
+// On success the walk stages the thread's advancement on result
+// (NewThreadLatest) whenever it emitted a reply beyond sinceTS, so
+// Run's promote-after-success advances the stored Threads entry beside
+// the checkpoint. The staged value is the greatest reply ts actually
+// emitted — never the latest_reply observed on the wire — so a
+// malformed observed value cannot reach the state file (data-model
+// validation rules: garbage is never persisted), and a fetch that
+// emitted nothing new stages nothing, which keeps the unchanged-thread
+// re-run free of state writes.
+//
+// Any failure — a fetch, record-construction, or emit error — fails
+// only this conversation, exactly like a history failure: the error
+// returns as a *ConversationError carrying the conversations.replies
+// operation, the walk stops without promoting, and the next run
+// re-fetches the thread at-least-once (FR-013). result accumulates
+// the walk's counters: ThreadsFetched once per thread and
+// MessagesEmitted per reply emitted.
+func (c *Collector) fetchAndEmitThread(ctx context.Context, conversationID, parentTS string, observedAt time.Time, host string, result *ConversationResult, sinceTS string) (string, error) {
+	// The walk calls this only after the parent's own record passed
+	// RecordPath and Validate — which enforce the same pattern on ts —
+	// but the helper holds the invariant at its own boundary so any
+	// future caller (FR-007's late-reply re-check passes parents it
+	// did not emit) gets the same guarantee.
+	if !isValidSlackTS(parentTS) {
+		return "", &ConversationError{
+			ConversationID: conversationID,
+			Op:             OpConversationReplies,
+			Err:            fmt.Errorf("thread parent ts %q must match ^[0-9]+\\.[0-9]+$", parentTS),
+		}
+	}
+	// ThreadsFetched counts fetches issued (its ConversationResult
+	// contract): one per thread walk, not per page — a thread
+	// paginated across three pages is one fetch, the way
+	// PagesStreamed counts history pages rather than conversations.
+	// Counted before the first call because a fetch whose first call
+	// fails was still issued.
+	result.ThreadsFetched++
+
+	greatest := ""
+	cursor := ""
+	for {
+		// Interrupt safety, mirroring the history walk's page-boundary
+		// check (spec interrupt edge case): a cancelled context stops
+		// the thread at its next page boundary — including before its
+		// first fetch — with the same per-conversation shape. The
+		// ctx-agnostic fakes observe the stop here rather than
+		// through the client.
+		if err := ctx.Err(); err != nil {
+			return "", &ConversationError{
+				ConversationID: conversationID,
+				Op:             OpConversationReplies,
+				Err:            fmt.Errorf("run interrupted: %w", err),
+			}
+		}
+		resp, err := c.client.GetConversationReplies(ctx, conversationID, parentTS, &slackapi.RepliesOptions{
+			Limit:  threadPageLimit,
+			Cursor: cursor,
+		})
+		if err != nil {
+			return "", &ConversationError{
+				ConversationID: conversationID,
+				Op:             OpConversationReplies,
+				Err:            fmt.Errorf("fetching thread %s: %w", parentTS, err),
+			}
+		}
+		for _, msg := range resp.Messages {
+			// The parent echo: conversations.replies leads with the
+			// parent itself, whose record the history walk already
+			// emitted. Skipping it avoids a duplicate emission — and
+			// a record that would mark the parent as its own reply.
+			if msg.TS == parentTS {
+				continue
+			}
+			// FR-007's floor: a re-check passes the stored latest_reply
+			// as sinceTS, and replies at or before it were emitted by a
+			// previous run — they stay skipped so the re-check emits only
+			// the new replies. The floor is "" for a first-observation
+			// fetch (FR-006), where nothing is old.
+			if msg.TS <= sinceTS {
+				continue
+			}
+			record, err := c.buildMessageRecord(conversationID, msg, observedAt, host)
+			if err != nil {
+				return "", &ConversationError{
+					ConversationID: conversationID,
+					Op:             OpConversationReplies,
+					Err:            fmt.Errorf("building the record for reply %s of thread %s: %w", msg.TS, parentTS, err),
+				}
+			}
+			// FR-006: each reply's record carries thread_ts set to
+			// the parent ts. The assignment runs after
+			// buildMessageRecord so raw and content_sha256 keep the
+			// wire form; schema safety follows from the parentTS
+			// guard above (the schema's thread_ts pattern is the one
+			// the guard enforced).
+			record.ThreadTS = &parentTS
+			if err := c.emitter.Emit(ctx, record); err != nil {
+				return "", &ConversationError{
+					ConversationID: conversationID,
+					Op:             OpConversationReplies,
+					Err:            fmt.Errorf("emitting reply %s of thread %s: %w", msg.TS, parentTS, err),
+				}
+			}
+			result.MessagesEmitted++
+			greatest = laterSlackTS(greatest, msg.TS)
+		}
+		// Cursor exhaustion (FR-008): continue while Slack reports
+		// more and supplies a cursor — an empty page carrying a next
+		// cursor advances the walk, and has_more without a cursor ends
+		// it rather than re-fetching the same page forever. resp goes
+		// out of scope here, so the page is released before the next
+		// fetch (FR-020).
+		next := resp.ResponseMetadata.NextCursor
+		if !resp.HasMore || next == "" {
+			break
+		}
+		cursor = next
+	}
+	// Staging (FR-007): greatest > sinceTS means the fetch emitted at
+	// least one reply beyond the floor — for a first observation, any
+	// reply at all; for a re-check, replies the stored value had not yet
+	// covered. The max-merge keeps a parent served twice in one walk
+	// from staging a lower value over a higher one.
+	if greatest > sinceTS {
+		if result.NewThreadLatest == nil {
+			result.NewThreadLatest = make(map[string]string)
+		}
+		if existing, ok := result.NewThreadLatest[parentTS]; !ok || greatest > existing {
+			result.NewThreadLatest[parentTS] = greatest
+		}
+	}
+	return greatest, nil
+}
+
+// collectParentThread fetches the thread one parent message carries, along
+// the path its observation allows. A first-observed parent (reobserved
+// false) fetches inline per FR-006: every reply of a first-observed thread
+// is new — replies carry later ts values than their parent, which is itself
+// past the stored checkpoint — so the fetch emits each reply unfiltered.
+// A re-observed parent goes through FR-007's late-reply gate instead: the
+// parent's own record is already archived (as itself on an earlier run, or
+// as the edit revision the walk just emitted), so the only thing that can
+// be new is replies, and latest_reply is the signal Slack maintains for
+// exactly that. The gate compares the parent's observed latest_reply
+// against the thread's stored Threads entry through latestReplyAdvanced —
+// re-fetching only when the observed value advanced or is malformed, never
+// when it has not (FR-007's MUST NOT) — and passes the stored value as the
+// fetch floor so the re-fetch emits only replies with ts beyond it.
+//
+// The returned greatest reply ts ("" when the gate did not fire or the
+// fetch emitted nothing) folds into the walk's checkpoint candidate through
+// the same laterSlackTS rule as every emission. Any fetch failure returns
+// as a *ConversationError through fetchAndEmitThread and fails the
+// conversation exactly like a history failure.
+func (c *Collector) collectParentThread(ctx context.Context, conversationID string, msg slackapi.Message, state *CollectorState, observedAt time.Time, host string, result *ConversationResult, reobserved bool) (string, error) {
+	if !reobserved {
+		return c.fetchAndEmitThread(ctx, conversationID, msg.TS, observedAt, host, result, "")
+	}
+	// The stored latest_reply for this thread — "" when the state has no
+	// entry yet, in which case any well-formed observed latest_reply
+	// compares as newer and the gate fires.
+	stored := ""
+	if checkpoint := state.Conversations[conversationID]; checkpoint != nil {
+		stored = checkpoint.Threads[msg.TS]
+	}
+	if !latestReplyAdvanced(msg.LatestReply, stored) {
+		return "", nil
+	}
+	return c.fetchAndEmitThread(ctx, conversationID, msg.TS, observedAt, host, result, stored)
+}
+
+// latestReplyAdvanced reports whether the latest_reply observed on a
+// history parent is newer than the stored latest-seen reply for its
+// thread (FR-007). Slack ts strings are fixed-width seconds.microseconds,
+// so lexicographic order is chronological order (research.md Decision 4) —
+// the same property laterSlackTS and the boundary rule rely on. An
+// observed value that does not match ^[0-9]+\.[0-9]+$ — including an
+// absent one — cannot be proven unchanged, so the spec's malformed-wire
+// edge case treats it as newer than stored and re-checks the thread
+// rather than crashing; the malformed value itself is never persisted,
+// because staging records only reply ts values the record gates
+// validated (data-model validation rules).
+func latestReplyAdvanced(observed, stored string) bool {
+	if !isValidSlackTS(observed) {
+		return true
+	}
+	return observed > stored
+}
+
 // laterSlackTS returns the later of two Slack ts strings. Slack pads ts
 // values to a fixed width — seconds.microseconds — so lexicographic order
 // is chronological order (research.md Decision 4); the walk's boundary
@@ -744,9 +1058,9 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 // collectConversation advances its checkpoint candidate through this
 // helper after every successful emission, so the candidate is the
 // greatest ts seen rather than the last ts observed (spec out-of-order
-// edge case) and never moves backward (data-model validation rules); the
-// inline thread fetch (FR-006) will advance the same candidate the same
-// way.
+// edge case) and never moves backward (data-model validation rules);
+// fetchAndEmitThread advances the same candidate the same way after
+// every thread reply it emits (FR-006).
 func laterSlackTS(a, b string) string {
 	if b > a {
 		return b
@@ -817,7 +1131,7 @@ func (c *Collector) buildMessageRecord(conversationID string, msg slackapi.Messa
 		TeamID:         c.teamID,
 		ConversationID: conversationID,
 		TS:             msg.TS,
-		ThreadTS:       optionalString(msg.ThreadTS),
+		ThreadTS:       threadTSField(msg),
 		User:           user,
 		Subtype:        recordSubtype,
 		Text:           optionalString(msg.Text),
@@ -915,6 +1229,21 @@ func isDeletion(msg slackapi.Message) bool {
 	return msg.Subtype == subtypeMessageDeleted
 }
 
+// hasThreadReplies reports whether msg carries FR-006's thread signals:
+// a positive reply_count, any reply_users entry, or a thread_ts equal
+// to the message's own ts — the parent-side marker
+// conversations.history attaches to a message that has been replied
+// to. Any one of the three means the message parents a thread the
+// collector must fetch inline. A reply-shaped thread_ts pointing at
+// another message is deliberately not a signal: it says the message
+// belongs to a thread, not that it parents one.
+func hasThreadReplies(msg slackapi.Message) bool {
+	if msg.ReplyCount > 0 || len(msg.ReplyUsers) > 0 {
+		return true
+	}
+	return msg.ThreadTS != "" && msg.ThreadTS == msg.TS
+}
+
 // optionalString maps Slack's absent-as-empty-string wire convention
 // onto the raw record contract's absent-as-null encoding: it returns a
 // pointer to s when s carries a value and nil when it does not, so an
@@ -924,4 +1253,21 @@ func optionalString(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+// threadTSField maps the wire thread_ts onto the record contract's
+// encoding: null for top-level messages, the parent ts for thread
+// replies. Slack marks a replied-to parent by attaching a thread_ts
+// equal to its own ts — the same self-referential signal
+// hasThreadReplies keys on — so a thread_ts equal to the message's own
+// ts means the message is the parent, a top-level message whose record
+// carries a null thread_ts ("ThreadTS is non-nil only for thread
+// replies", the RecordEmitter contract; the raw-record schema:
+// "null for top-level messages"). raw keeps the wire form unchanged;
+// only the record's field expresses the contract.
+func threadTSField(msg slackapi.Message) *string {
+	if msg.ThreadTS == "" || msg.ThreadTS == msg.TS {
+		return nil
+	}
+	return &msg.ThreadTS
 }

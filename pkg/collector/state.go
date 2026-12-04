@@ -243,23 +243,30 @@ func (s *CollectorState) Validate() error {
 	return nil
 }
 
-// promoteConversation promotes one conversation's staged checkpoint mutation
-// into s — the promote-after-success half of the staging pattern (FR-013,
+// promoteConversation promotes one conversation's staged mutations into
+// s — the promote-after-success half of the staging pattern (FR-013,
 // research.md Decision 8). lastSeenTS is the candidate a completed walk
-// reported: the greatest ts the conversation's history pages (and, once the
-// inline thread fetch lands, its threads) fully emitted, which the walk only
-// reports when it moved past the stored checkpoint, so the assignment never
-// moves LastSeenTS backward (data-model validation rules). lastSeenAt is the
-// run's collected_at — the instant of the records that moved the checkpoint —
-// stamped into the entry's LastSeenAt diagnostics field.
+// reported: the greatest ts the conversation's history pages and threads
+// fully emitted, which the walk only reports when it moved past the
+// stored checkpoint, so the assignment never moves LastSeenTS backward
+// (data-model validation rules). lastSeenAt is the run's collected_at —
+// the instant of the records that moved the checkpoint — stamped into
+// the entry's LastSeenAt diagnostics field.
 //
-// A conversation absent from the map is created: its first successful
-// emission (data-model lifecycle). An existing entry's Threads map is
-// preserved untouched; thread staging promotes through this same seam when
-// the inline thread fetch lands (FR-006). The method mutates only the
-// in-memory state — persistence is the caller's single save-if-advanced
-// write, never a per-conversation one.
-func (s *CollectorState) promoteConversation(id, lastSeenTS, lastSeenAt string) {
+// threads is the walk's staged thread map (FR-006/FR-007): each entry
+// carries a parent thread_ts and the greatest reply ts the walk emitted
+// for that thread, merged entry by entry so an existing Threads value
+// only moves forward — the same never-backward rule LastSeenTS follows.
+// A thread absent from the map is created: its first successful emission
+// (data-model lifecycle). An empty lastSeenTS leaves the checkpoint
+// untouched, for the walk whose only advancement was thread state — a
+// late reply that arrived before the stored checkpoint.
+//
+// A conversation absent from the map is created the same way: its first
+// successful emission. The method mutates only the in-memory state —
+// persistence is the caller's single save-if-advanced write, never a
+// per-conversation one.
+func (s *CollectorState) promoteConversation(id, lastSeenTS, lastSeenAt string, threads map[string]string) {
 	if s.Conversations == nil {
 		s.Conversations = make(map[string]*ConversationState)
 	}
@@ -268,8 +275,20 @@ func (s *CollectorState) promoteConversation(id, lastSeenTS, lastSeenAt string) 
 		entry = &ConversationState{}
 		s.Conversations[id] = entry
 	}
-	entry.LastSeenTS = lastSeenTS
-	entry.LastSeenAt = lastSeenAt
+	if lastSeenTS != "" {
+		entry.LastSeenTS = lastSeenTS
+		entry.LastSeenAt = lastSeenAt
+	}
+	for _, threadTS := range sortedKeys(threads) {
+		latest := threads[threadTS]
+		if existing, ok := entry.Threads[threadTS]; ok && existing >= latest {
+			continue
+		}
+		if entry.Threads == nil {
+			entry.Threads = make(map[string]string, len(threads))
+		}
+		entry.Threads[threadTS] = latest
+	}
 }
 
 // MarshalJSON implements json.Marshaler so the reserved "users" key and the
