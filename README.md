@@ -4,7 +4,7 @@ A CLI tool to export Slack messages (DMs, groups, channels) to a local archive (
 
 ## Features
 
-> **Breaking Change (2026-12-03, #19 Drive removal Phase 0):** `get-out export`, `auth login`, `list`, `discover`, `service install/uninstall` and Google Drive/OAuth integration have been removed. Existing Docs in Drive are untouched (owner's decision). Replacement `collect`/`status`/MCP pipeline lands in #20-#27 under epic #18. Orphaned credentials (`~/.get-out/credentials.json`, `token.json` 0600, OS keychain entries) should be manually deleted — `doctor` warns and `init` shows migration notes.
+> **Breaking Change (2026-12-03, #19 Drive removal Phase 0):** `get-out export`, `auth login`, `list`, `discover`, `service install/uninstall` and Google Drive/OAuth integration have been removed. Existing Docs in Drive are untouched (owner's decision). Replacement `collect`/`status`/MCP pipeline lands in #20-#27 under epic #18. Orphaned credentials (`~/.get-out/credentials.json`, `token.json` 0600, OS keychain entries) should be manually deleted — `doctor` warns and `init` shows migration notes. If you installed the v1 background service, remove it manually (its hourly job now fails): on macOS run `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.jflowers.get-out.plist`, then delete that plist and `~/.local/bin/get-out-wrapper.sh`; on Linux run `systemctl --user disable --now get-out.timer`, delete `~/.config/systemd/user/get-out.service`, `get-out.timer`, and the wrapper, then run `systemctl --user daemon-reload`. `doctor` detects the leftovers and prints these commands.
 
 - **Browser-based extraction**: Access DMs and private group messages via Chrome DevTools Protocol
 - **API-based extraction**: Access public/private channels via Slack bot token
