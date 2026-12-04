@@ -14,5 +14,3 @@ const (
 )
 
 // All conversations are exported using browser session tokens (xoxc-) via Chrome CDP.
-// The ExportMode type was removed — there is no longer a distinction between
-// API and browser export modes.
