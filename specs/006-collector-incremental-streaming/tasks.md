@@ -101,13 +101,13 @@ All paths are repo-relative. New package is `pkg/collector/`; CLI wiring is `int
 ### Implementation for User Story 2
 
 - [x] T022 [US2] Implement per-conversation staging + promote-after-success: accumulate candidate `last_seen_ts`/`threads`/`users` mutations in staging during streaming, promote only after that conversation's history + inline threads are fully emitted (FR-013), and write `collector-state.json` atomically once after all conversations only if at least one advanced — otherwise do not touch the file so byte-equal holds in `pkg/collector/collector.go`
-- [ ] T023 [US2] Implement interrupt safety: `context` cancellation (SIGINT/SIGTERM) discards the in-flight conversation's staging and does not advance its checkpoint so next run resumes from prior `last_seen_ts` in `pkg/collector/collector.go`
-- [ ] T024 [US2] Implement `oldest` incremental window: on re-run pass `oldest` as `last_seen_ts` so Slack returns 0 messages and threads; re-check threads only if `latest_reply` advanced (handled in US3 phase) and users only if `updated` advanced (handled in US4 phase) in `pkg/collector/collector.go`
+- [x] T023 [US2] Implement interrupt safety: `context` cancellation (SIGINT/SIGTERM) discards the in-flight conversation's staging and does not advance its checkpoint so next run resumes from prior `last_seen_ts` in `pkg/collector/collector.go`
+- [x] T024 [US2] Implement `oldest` incremental window: on re-run pass `oldest` as `last_seen_ts` so Slack returns 0 messages and threads; re-check threads only if `latest_reply` advanced (handled in US3 phase) and users only if `updated` advanced (handled in US4 phase) in `pkg/collector/collector.go`
 
 ### Tests for User Story 2
 
-- [ ] T025 [US2] Add idempotent re-run test: seed state, run twice with unchanged Slack state, assert second run emits zero records, `StateStore.Save` not called (`Writes==0`), and state file byte-equal before/after using `MemoryStateStore` in `pkg/collector/collector_test.go`
-- [ ] T026 [US2] Add staging isolation test: inject failure mid-conversation, assert that conversation's checkpoint does not advance while other conversations' staged state is promoted and overall `RunSummary` records per-conversation errors in `pkg/collector/collector_test.go`
+- [x] T025 [US2] Add idempotent re-run test: seed state, run twice with unchanged Slack state, assert second run emits zero records, `StateStore.Save` not called (`Writes==0`), and state file byte-equal before/after using `MemoryStateStore` in `pkg/collector/collector_test.go`
+- [x] T026 [US2] Add staging isolation test: inject failure mid-conversation, assert that conversation's checkpoint does not advance while other conversations' staged state is promoted and overall `RunSummary` records per-conversation errors in `pkg/collector/collector_test.go`
 
 **Checkpoint**: US1 + US2 both independently testable — `go test -race -count=1 ./pkg/collector/...` passes with zero-emission re-run and byte-equal state.
 
