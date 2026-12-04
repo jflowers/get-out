@@ -166,7 +166,9 @@ func WithModel(model string) Option {
 // and formatted as RFC 3339 when it is recorded as classified_at, so a clock
 // returning a local or fixed-zone time still produces a valid UTC timestamp.
 // Tests inject a fixed clock for deterministic classified_at values. The
-// clock MUST NOT be nil.
+// clock MUST NOT be nil: NewRedactor rejects a nil clock after applying
+// options rather than constructing a Redactor whose classified_at would
+// panic.
 func WithClock(clock func() time.Time) Option {
 	return func(r *Redactor) {
 		r.clock = clock
@@ -219,8 +221,10 @@ func WithMaxTextBytes(bytes int) Option {
 //
 // The classifier MUST NOT be nil — a nil Classifier would panic on the first
 // batch instead of failing closed — so NewRedactor returns an error and no
-// Redactor rather than constructing a broken one. Batch-tuning overrides
-// MUST be positive: NewRedactor also returns an error for a non-positive
+// Redactor rather than constructing a broken one. The clock MUST NOT be nil
+// either: a nil clock injected through WithClock would panic inside the
+// first classified_at stamp, so NewRedactor rejects it too. Batch-tuning
+// overrides MUST be positive: NewRedactor also returns an error for a non-positive
 // chunk size, classify timeout, or max text bytes, which would otherwise
 // make the chunk loop spin forever, expire instantly, or truncate every
 // text to nothing. The errors are static text and carry no message content
@@ -248,6 +252,9 @@ func NewRedactor(classifier Classifier, opts ...Option) (*Redactor, error) {
 	}
 	if r.maxTextBytes <= 0 {
 		return nil, fmt.Errorf("redact: max text bytes must be positive, got %d", r.maxTextBytes)
+	}
+	if r.clock == nil {
+		return nil, errors.New("redact: clock must not be nil")
 	}
 	return r, nil
 }

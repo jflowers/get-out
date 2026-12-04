@@ -2,6 +2,7 @@ package redact
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jflowers/get-out/pkg/ollama"
@@ -54,21 +55,27 @@ var _ Classifier = (*GuardianClassifier)(nil)
 // the given Granite Guardian. Production wiring composes the ollama client
 // and guardian directly:
 //
-//	classifier := redact.NewGuardianClassifier(
+//	classifier, err := redact.NewGuardianClassifier(
 //		ollama.NewGuardian(ollama.NewClient(endpoint, model)),
 //	)
 //	redactor, err := redact.NewRedactor(classifier)
 //
 // so pkg/redact's dependency on pkg/ollama is confined to this constructor
 // and the adapter behind it — the core redaction logic never imports ollama
-// (message-redaction design decision 1). The guardian MUST NOT be nil:
-// like the ollama.NewGuardian and exporter.NewOllamaFilter constructors it
-// mirrors, the pointer is not guarded, and a nil Guardian would panic on
-// the first non-empty batch rather than fail closed. NewRedactor's
-// nil-Classifier check cannot see through that typed nil, so the wiring
-// error must be caught where it is made.
-func NewGuardianClassifier(guardian *ollama.Guardian) *GuardianClassifier {
-	return &GuardianClassifier{guardian: guardian}
+// (message-redaction design decision 1). The guardian MUST NOT be nil: a
+// nil Guardian would panic on the first non-empty batch rather than fail
+// closed (MR-FR-005), and NewRedactor's nil-Classifier check cannot see
+// through that typed nil — a nil *ollama.Guardian boxed into the
+// guardianClassify interface is non-nil as an interface value. The wiring
+// error is therefore caught where it is made: NewGuardianClassifier
+// returns an error and no adapter for a nil guardian, converting the
+// deferred crash into a constructor-time failure the caller can route
+// through the collector's retry and dead-letter semantics.
+func NewGuardianClassifier(guardian *ollama.Guardian) (*GuardianClassifier, error) {
+	if guardian == nil {
+		return nil, errors.New("redact: guardian must not be nil")
+	}
+	return &GuardianClassifier{guardian: guardian}, nil
 }
 
 // Classify classifies texts through the wrapped Guardian and returns

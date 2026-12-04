@@ -40,6 +40,20 @@ func TestNewRedactor_RejectsNilClassifier(t *testing.T) {
 	}
 }
 
+func TestNewRedactor_RejectsNilClock(t *testing.T) {
+	r, err := NewRedactor(stubClassifier{}, WithClock(nil))
+
+	if err == nil {
+		t.Fatal("NewRedactor(WithClock(nil)) error = nil, want an error")
+	}
+	if got, want := err.Error(), "redact: clock must not be nil"; got != want {
+		t.Errorf("NewRedactor(WithClock(nil)) error = %q, want %q", got, want)
+	}
+	if r != nil {
+		t.Errorf("NewRedactor(WithClock(nil)) = %v, want nil Redactor", r)
+	}
+}
+
 func TestNewRedactor_AppliesDefaults(t *testing.T) {
 	r, err := NewRedactor(stubClassifier{})
 

@@ -58,8 +58,11 @@ func TestNewGuardianClassifier_WrapsConcreteGuardian(t *testing.T) {
 	guardian := ollama.NewGuardian(
 		ollama.NewClient("http://localhost:11434", "granite-guardian:8b"),
 	)
-	classifier := NewGuardianClassifier(guardian)
+	classifier, err := NewGuardianClassifier(guardian)
 
+	if err != nil {
+		t.Fatalf("NewGuardianClassifier error = %v, want nil", err)
+	}
 	if classifier == nil {
 		t.Fatal("NewGuardianClassifier = nil, want a non-nil adapter")
 	}
@@ -69,6 +72,20 @@ func TestNewGuardianClassifier_WrapsConcreteGuardian(t *testing.T) {
 	}
 	if wrapped != guardian {
 		t.Error("guardian field holds a different *ollama.Guardian than the one passed in")
+	}
+}
+
+func TestNewGuardianClassifier_RejectsNilGuardian(t *testing.T) {
+	classifier, err := NewGuardianClassifier(nil)
+
+	if err == nil {
+		t.Fatal("NewGuardianClassifier(nil) error = nil, want an error")
+	}
+	if got, want := err.Error(), "redact: guardian must not be nil"; got != want {
+		t.Errorf("NewGuardianClassifier(nil) error = %q, want %q", got, want)
+	}
+	if classifier != nil {
+		t.Errorf("NewGuardianClassifier(nil) = %v, want nil adapter", classifier)
 	}
 }
 
