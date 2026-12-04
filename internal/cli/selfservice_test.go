@@ -17,7 +17,6 @@ import (
 	"github.com/jflowers/get-out/pkg/secrets"
 )
 
-
 // ---------------------------------------------------------------------------
 // T017/T018: migrateFiles tests
 // ---------------------------------------------------------------------------
@@ -218,9 +217,6 @@ func TestCheckConfigDir(t *testing.T) {
 	})
 }
 
-
-
-
 // ---------------------------------------------------------------------------
 // T036: checkConversations tests
 // ---------------------------------------------------------------------------
@@ -307,7 +303,6 @@ func TestCheckPeople(t *testing.T) {
 		}
 	})
 }
-
 
 // ---------------------------------------------------------------------------
 // T037: chromeLaunchCmd tests
@@ -808,6 +803,90 @@ func TestCheckOrphanedDriveCredentials(t *testing.T) {
 			}
 			if warnCount == 0 && strings.Contains(out, "Orphaned") {
 				t.Errorf("unexpected orphan warning with no orphans\noutput: %s", out)
+			}
+		})
+	}
+}
+
+// TestCheckLegacyService covers the #19 stranded-v1-service warning contract:
+// read-only detection of the v1 hourly scheduler artifacts with manual
+// removal hints, warnings only (never failures), nothing auto-deleted.
+func TestCheckLegacyService(t *testing.T) {
+	tests := []struct {
+		name          string
+		goos          string
+		files         []string // relative paths under a temp home to create
+		wantWarnCount int
+		wantContains  []string
+	}{
+		{
+			name:          "nothing installed",
+			goos:          "darwin",
+			wantWarnCount: 0,
+		},
+		{
+			name:          "unsupported platform skipped",
+			goos:          "windows",
+			files:         []string{".local/bin/get-out-wrapper.sh"},
+			wantWarnCount: 0,
+		},
+		{
+			name:          "macOS plist and wrapper installed",
+			goos:          "darwin",
+			files:         []string{"Library/LaunchAgents/com.jflowers.get-out.plist", ".local/bin/get-out-wrapper.sh"},
+			wantWarnCount: 1,
+			wantContains:  []string{"launchctl bootout", "rm "},
+		},
+		{
+			name:          "linux timer units installed",
+			goos:          "linux",
+			files:         []string{".config/systemd/user/get-out.service", ".config/systemd/user/get-out.timer", ".local/bin/get-out-wrapper.sh"},
+			wantWarnCount: 1,
+			wantContains:  []string{"systemctl --user disable --now get-out.timer", "systemctl --user daemon-reload", "rm "},
+		},
+		{
+			name:          "wrapper only still flagged",
+			goos:          "darwin",
+			files:         []string{".local/bin/get-out-wrapper.sh"},
+			wantWarnCount: 1,
+			wantContains:  []string{"rm "},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			for _, rel := range tt.files {
+				full := filepath.Join(home, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+					t.Fatalf("os.MkdirAll(%q) error: %v", filepath.Dir(full), err)
+				}
+				if err := os.WriteFile(full, []byte("v1 artifact\n"), 0600); err != nil {
+					t.Fatalf("os.WriteFile(%q) error: %v", full, err)
+				}
+			}
+
+			var warnCount int
+			out := captureStdout(t, func() {
+				checkLegacyService(home, tt.goos, &warnCount)
+			})
+
+			if warnCount != tt.wantWarnCount {
+				t.Errorf("checkLegacyService() warnCount = %d, want %d\noutput: %s", warnCount, tt.wantWarnCount, out)
+			}
+			for _, sub := range tt.wantContains {
+				if !strings.Contains(out, sub) {
+					t.Errorf("checkLegacyService() output missing %q\noutput: %s", sub, out)
+				}
+			}
+			if warnCount == 0 && strings.Contains(out, "Legacy v1") {
+				t.Errorf("unexpected legacy-service warning with nothing installed\noutput: %s", out)
+			}
+			// Read-only contract: detection never deletes the artifacts.
+			for _, rel := range tt.files {
+				full := filepath.Join(home, filepath.FromSlash(rel))
+				if _, err := os.Stat(full); err != nil {
+					t.Errorf("checkLegacyService() deleted %q (must be read-only): %v", rel, err)
+				}
 			}
 		})
 	}

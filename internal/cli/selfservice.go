@@ -232,9 +232,7 @@ func migrateFiles(oldDir, newDir string) error {
 	return nil
 }
 
-
 // isTerminal is defined in helpers.go
-
 
 // ---------------------------------------------------------------------------
 // T020–T025: doctor command
@@ -254,8 +252,10 @@ Checks:
   5.  A Slack tab is open in Chrome
   6.  Ollama sensitivity filter reachable (only when configured)
   7.  Orphaned Drive credentials warning (credentials.json/token.json if present)
+  8.  Legacy v1 background service warning (hourly scheduler removed in #19, if installed)
 
-Orphaned Drive files are warnings only — user SHOULD delete them manually.
+Orphaned Drive files and the legacy v1 service are warnings only — the user
+SHOULD remove them manually.
 
 Exits 0 when all checks pass or only warnings exist.
 Exits 1 when any check fails.`,
@@ -284,6 +284,12 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 
 	// Orphaned Drive credentials: warn if present, do not fail (DR-FR-004 permit)
 	checkOrphanedDriveCredentials(configDir, secretStore, &warnCount)
+
+	// Legacy v1 background service: read-only detection of the stranded hourly
+	// scheduler; warns with manual removal commands (DR-FR-008 — no file created).
+	if home, err := os.UserHomeDir(); err == nil {
+		checkLegacyService(home, runtime.GOOS, &warnCount)
+	}
 
 	// Check 2: conversations.json
 	checkConversations(configDir, &passCount, &warnCount, &failCount)
@@ -384,9 +390,6 @@ func checkConfigDir(dir string, backend secrets.Backend, pass_, warn_, fail_ *in
 	}
 }
 
-
-
-
 // checkOrphanedDriveCredentials warns about orphaned v1 Drive credentials:
 // credentials.json/token.json files left in the config directory and OAuth
 // entries left in the secret store. Orphans are warnings only (DR-FR-004
@@ -412,6 +415,56 @@ func checkOrphanedDriveCredentials(dir string, store secrets.SecretStore, warn_ 
 		hint(fmt.Sprintf("Delete OS keychain entry: security delete-generic-password -s %s (key %s)",
 			secrets.ServiceName, secrets.KeyClientCredentials))
 		*warn_++
+	}
+}
+
+// checkLegacyService warns when the v1 background service is still installed.
+// v1's `service install` wrote an hourly scheduler whose wrapper runs
+// `get-out export --sync --parallel 5`; #19 removed both `export` and
+// `service uninstall`, so the job fails every hour with no supported teardown.
+// Detection is read-only (os.Stat) and removal is manual — the hints print the
+// v1 uninstall commands (DR-FR-004 permit pattern; DR-FR-008: this binary
+// creates no launchd/systemd file).
+func checkLegacyService(home, goos string, warn_ *int) {
+	plistPath := filepath.Join(home, "Library", "LaunchAgents", "com.jflowers.get-out.plist")
+	wrapperPath := filepath.Join(home, ".local", "bin", "get-out-wrapper.sh")
+
+	var paths []string
+	switch goos {
+	case "darwin":
+		paths = []string{plistPath}
+	case "linux":
+		paths = []string{
+			filepath.Join(home, ".config", "systemd", "user", "get-out.service"),
+			filepath.Join(home, ".config", "systemd", "user", "get-out.timer"),
+		}
+	default:
+		return
+	}
+	paths = append(paths, wrapperPath)
+
+	var present []string
+	for _, p := range paths {
+		if _, err := os.Stat(p); err == nil {
+			present = append(present, p)
+		}
+	}
+	if len(present) == 0 {
+		return
+	}
+
+	warn("Legacy v1 background service still installed (its hourly `get-out export` job fails after #19)")
+	*warn_++
+	if goos == "darwin" {
+		hint(fmt.Sprintf("Run: launchctl bootout gui/%d %s", os.Getuid(), plistPath))
+	} else {
+		hint("Run: systemctl --user disable --now get-out.timer")
+	}
+	for _, p := range present {
+		hint(fmt.Sprintf("Run: rm %s", p))
+	}
+	if goos == "linux" {
+		hint("Run: systemctl --user daemon-reload")
 	}
 }
 
