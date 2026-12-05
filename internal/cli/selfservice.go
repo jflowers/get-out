@@ -1381,11 +1381,11 @@ type doctor struct {
 	warnCount int
 	failCount int
 	// dualRole gates section's role labels: true only when the run detected
-	// both a collector and a server section in settings.json. The suite
-	// orchestration in runDoctorChecks sets it after LoadSettings once that
-	// wiring lands (T024/T032); the zero value (false) leaves section a
-	// no-op, so single-role and no-role output stays unchanged
-	// (contracts/cli.md §2.4).
+	// both a collector and a server section in settings.json.
+	// runDoctorChecks sets it after LoadSettings (T024's wiring; the server
+	// suite's section call sites land with T032); the zero value (false)
+	// leaves section a no-op, so single-role and no-role output stays
+	// unchanged (contracts/cli.md §2.4).
 	dualRole bool
 }
 
@@ -1449,7 +1449,9 @@ func runDoctorChecks(w io.Writer, home, goos string) *doctor {
 	fmt.Fprintln(w, "─────────────────────────────────────────")
 	fmt.Fprintln(w)
 
-	// Load settings for the configured Slack workspace URL.
+	// Load settings for role detection (T024/FR-007) and the configured
+	// Slack workspace URL: pointer presence of the optional collector and
+	// server sections decides which suites run below.
 	doctorSettingsPath := filepath.Join(configDir, "settings.json")
 	doctorSettings, settingsErr := config.LoadSettings(doctorSettingsPath)
 
@@ -1457,11 +1459,13 @@ func runDoctorChecks(w io.Writer, home, goos string) *doctor {
 	// values) must not crash doctor before its remaining checks run
 	// (CS-005): report the failure as a warning and degrade to defaults
 	// rather than dereference the nil *LoadResult a failed load returns.
+	// The degraded run has neither role section, so only the baseline
+	// checks run and the no-role hint below fires — the load failure
+	// itself is the first warning the operator sees.
 	if settingsErr != nil {
 		d.warn("settings.json failed to load: " + settingsErr.Error())
 		doctorSettings = &config.LoadResult{Settings: config.DefaultSettings()}
 	}
-	slackURLForDoctor := doctorSettings.SlackWorkspaceURL
 
 	// Check 1: Config directory (also reports active secret backend)
 	d.checkConfigDir(configDir, secretBackend)
@@ -1496,37 +1500,31 @@ func runDoctorChecks(w io.Writer, home, goos string) *doctor {
 	// contracts/collector.md CLI contract; see checkCollectorState.
 	d.checkCollectorState(configDir)
 
-	// Check 4: Chrome port
-	chromeOK := d.checkChrome(chromePort)
+	// T024 (FR-007): role detection is pointer presence of the optional
+	// sections, never field contents (contracts/cli.md §2.3) — `collector:
+	// {}` counts as the collector role with its fields defaulted at load.
+	// The three former unconditional checks (Chrome, Slack tab, Ollama) now
+	// run only inside the collector suite, so no-role and server-only hosts
+	// see baseline counts without them (research.md Decision 3).
+	hasCollector := doctorSettings.Collector != nil
+	hasServer := doctorSettings.Server != nil
 
-	// Check 5: Slack tab
-	if chromeOK {
-		var slackSpinner *StatusSpinner
-		if isTerminal() {
-			slackSpinner = NewStatusSpinner()
-			slackSpinner.Update("Checking Slack tab...")
-			slackSpinner.Start()
-		}
-		d.checkSlackTab(chromePort, slackURLForDoctor)
-		if slackSpinner != nil {
-			slackSpinner.Stop()
-		}
-	} else {
-		d.warn("Slack tab check skipped (Chrome not reachable)")
+	// T006's section() contract: role labels render only on a dual-role
+	// run. Set here after role detection, exactly as the dualRole doc
+	// comment pins (the T024 wiring half; the server suite's call sites
+	// land with T032).
+	d.dualRole = hasCollector && hasServer
+
+	// Collector suite (FR-008): the collector role's checks. A failure
+	// inside the suite never suppresses the baseline results above or the
+	// checks that follow — counts are additive (FR-007's dual-role edge
+	// case: one suite's failure MUST NOT hide another's results).
+	if hasCollector {
+		d.runCollectorSuite(doctorSettings.Settings)
 	}
 
-	// Check 6: Ollama sensitivity filter (only when configured)
-	if doctorSettings.Ollama != nil && doctorSettings.Ollama.Enabled {
-		endpoint := doctorSettings.Ollama.Endpoint
-		if endpoint == "" {
-			endpoint = config.DefaultOllamaEndpoint
-		}
-		model := doctorSettings.Ollama.Model
-		if model == "" {
-			model = config.DefaultOllamaModel
-		}
-		d.checkOllama(endpoint, model)
-	}
+	// The server suite lands with Phase 5 (T031+); a server-only config
+	// runs the baseline checks in this slice.
 
 	// T019: Old directory warning
 	oldDir := filepath.Join(home, ".config", "get-out")
@@ -1535,6 +1533,14 @@ func runDoctorChecks(w io.Writer, home, goos string) *doctor {
 			d.warn("Old config dir ~/.config/get-out/ still exists alongside ~/.get-out/")
 			d.hint("Run: rm -rf ~/.config/get-out/")
 		}
+	}
+
+	// FR-007: neither role section present — the baseline above is the
+	// whole battery, so point the operator at init. A hint, never a
+	// counted warn or fail: the no-role state alone does not flip the
+	// exit code (contracts/cli.md §2.5).
+	if !hasCollector && !hasServer {
+		d.hint("No role configured — run: get-out init --role collector|server")
 	}
 
 	formatDoctorSummary(w, d.passCount, d.warnCount, d.failCount)
@@ -1554,6 +1560,66 @@ func formatDoctorSummary(w io.Writer, pass, warn, fail int) {
 		fmt.Fprintln(w, passStyle.Render(summary))
 	}
 	fmt.Fprintln(w, "─────────────────────────────────────────")
+}
+
+// runCollectorSuite runs the collector role's checks (FR-008, contracts
+// cli.md §2.4): Chrome debug port (C1), Slack tab (C2), token validity
+// (C3), and Ollama plus model (C4, gated on ollama.enabled per FR-010);
+// the SSH reachability and ingest health checks (C5/C6) land with
+// T027/T028. settings is the loaded settings whose Collector section is
+// non-nil — the caller gates on pointer presence, matching §2.3's
+// `collector: {}` rule. Every probe is bounded per FR-008 (Chrome 2s,
+// Slack tab and token 5s, Ollama 5s); a timed-out probe reports its
+// outcome rather than hanging the battery. Check failures count
+// additively and never suppress the remaining checks, the baseline
+// results, or (once both suites exist) the other suite's results.
+func (d *doctor) runCollectorSuite(settings *config.Settings) {
+	d.section("Collector")
+
+	// C1: Chrome debug port. The remaining browser checks depend on it.
+	chromeOK := d.checkChrome(chromePort)
+
+	// C2/C3: Slack tab and token validity. Both are skipped as warns —
+	// never fails, never passes — when C1 fails, because their probe
+	// target (a signed-in Slack tab) cannot exist without Chrome
+	// (contracts/cli.md §2.4).
+	if chromeOK {
+		var slackSpinner *StatusSpinner
+		if isTerminal() {
+			slackSpinner = NewStatusSpinner()
+			slackSpinner.Update("Checking Slack tab...")
+			slackSpinner.Start()
+		}
+		d.checkSlackTab(chromePort, settings.SlackWorkspaceURL)
+		if slackSpinner != nil {
+			slackSpinner.Update("Checking Slack token...")
+		}
+		d.checkTokenValid(chromePort)
+		if slackSpinner != nil {
+			slackSpinner.Stop()
+		}
+	} else {
+		d.warn("Slack tab check skipped (Chrome not reachable)")
+		d.warn("Slack token check skipped (Chrome not reachable)")
+	}
+
+	// C4: Ollama sensitivity filter — gated on ollama.enabled per FR-010
+	// (spec Edge Case 5): when the filter is disabled or the section is
+	// absent, no Ollama pass or fail is counted at all. When enabled, the
+	// endpoint and model fall back to their defaults when unset, so
+	// `{"ollama": {"enabled": true}}` probes the defaults rather than
+	// empty strings.
+	if settings.Ollama != nil && settings.Ollama.Enabled {
+		endpoint := settings.Ollama.Endpoint
+		if endpoint == "" {
+			endpoint = config.DefaultOllamaEndpoint
+		}
+		model := settings.Ollama.Model
+		if model == "" {
+			model = config.DefaultOllamaModel
+		}
+		d.checkOllama(endpoint, model)
+	}
 }
 
 // checkConfigDir checks check 1 — config directory existence, permissions, and secret backend.
@@ -1857,7 +1923,11 @@ func (d *doctor) checkSlackTab(port int, slackURL string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	session, err := chrome.Connect(ctx, cfg)
+	// T025: dialed through the chromeConnect seam rather than chrome.Connect
+	// directly so the collector suite's browser checks are hermetic under
+	// test — production wiring is identical (cdpConnector lifts the package
+	// function onto the interface with the same call and signature).
+	session, err := chromeConnect.Connect(ctx, cfg)
 	if err != nil {
 		d.warn("Could not connect to Chrome to list tabs")
 		return
@@ -1873,16 +1943,28 @@ func (d *doctor) checkSlackTab(port int, slackURL string) {
 	d.evalSlackTargets(targets, slackURL)
 }
 
+// countSlackTargets counts Chrome targets whose URL is a Slack URL — the
+// shared C2/C3 definition of "a Slack tab is open" (IsSlackURL parses the
+// URL and matches slack.com or *.slack.com hosts, so a URL that merely
+// contains "slack.com" as a path segment does not count). Extracted from
+// evalSlackTargets when checkTokenValid needed the same count to decide
+// skip-versus-probe (spec Edge Case 4: the token check is skipped, not
+// failed and not passed, when no Slack tab exists).
+func countSlackTargets(targets []chrome.TargetInfo) int {
+	var count int
+	for _, t := range targets {
+		if chrome.IsSlackURL(t.URL) {
+			count++
+		}
+	}
+	return count
+}
+
 // evalSlackTargets evaluates Chrome targets for Slack tabs.
 // The slackURL parameter is used in hint text when no Slack tab is found.
 // Extracted from checkSlackTab for testability without a real Chrome connection.
 func (d *doctor) evalSlackTargets(targets []chrome.TargetInfo, slackURL string) {
-	var slackCount int
-	for _, t := range targets {
-		if chrome.IsSlackURL(t.URL) {
-			slackCount++
-		}
-	}
+	slackCount := countSlackTargets(targets)
 
 	if slackCount == 0 {
 		d.warn("No Slack tab found in Chrome")
@@ -1892,13 +1974,72 @@ func (d *doctor) evalSlackTargets(targets []chrome.TargetInfo, slackURL string) 
 	d.pass(fmt.Sprintf("Slack tab found (%d tab(s))", slackCount))
 }
 
+// checkTokenValid checks C3 — the browser-credential token collect would
+// actually use (FR-008): the same pkg/chrome extraction path setup-browser
+// verifies (ExtractCredentials: xoxc token plus d cookie), validated
+// through slackapi's auth.test via a browser-mode client. Reusing that
+// path is the point — doctor must test the credentials collect will use,
+// not a parallel keychain read (research.md Decision 4 rejected the
+// keychain alternative for exactly this divergence risk).
+//
+// Outcomes: auth ok → pass naming the team; auth error → fail with the
+// setup-browser remediation; no Slack tab → a SKIP reported as warn,
+// never a pass and never a fail (spec Edge Case 4 — extraction needs a
+// signed-in tab, and its absence is C2's signal, not C3's). Connection
+// and listing failures are skips for the same reason C2 treats them as
+// warns: the browser state is unavailable, not the credentials.
+//
+// The credentials themselves never appear in output (FR-011: no token,
+// no cookie — only outcomes and remediation commands); the extracted
+// values cross straight from ExtractCredentials into the validate seam.
+func (d *doctor) checkTokenValid(port int) {
+	cfg := &chrome.Config{DebugPort: port, Timeout: 5 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	session, err := chromeConnect.Connect(ctx, cfg)
+	if err != nil {
+		d.warn("Slack token check skipped (could not connect to Chrome)")
+		return
+	}
+	defer session.Close()
+
+	targets, err := session.ListTargets(ctx)
+	if err != nil {
+		d.warn("Slack token check skipped (could not list Chrome tabs)")
+		return
+	}
+	if countSlackTargets(targets) == 0 {
+		d.warn("Slack token check skipped (no Slack tab in Chrome)")
+		return
+	}
+
+	creds, err := session.ExtractCredentials(ctx)
+	if err != nil {
+		d.fail("Slack token: browser credentials unavailable — " + err.Error())
+		d.hint("Run: get-out setup-browser")
+		return
+	}
+
+	auth, err := slackValidateAuth(ctx, creds.Token, creds.Cookie)
+	if err != nil {
+		d.fail("Slack token: not valid — " + err.Error())
+		d.hint("Run: get-out setup-browser")
+		return
+	}
+	d.pass(fmt.Sprintf("Slack token: valid (team %s, user %s)", auth.Team, auth.User))
+}
+
 // checkExportIndex removed in #19 — Drive checkpoint index deleted (DR-FR-009)
 
 // checkOllama checks Ollama reachability and model availability for the
 // sensitivity filter. It creates a short-lived client with a 5-second timeout
 // to avoid blocking the doctor command on a slow or unresponsive Ollama.
+// T025: the client is built through the newOllamaClient seam so the
+// collector suite's Ollama rows are hermetic under test; the production
+// factory is ollama.NewClient with an identical call.
 func (d *doctor) checkOllama(endpoint, model string) {
-	client := ollama.NewClient(endpoint, model)
+	client := newOllamaClient(endpoint, model)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -2025,6 +2166,18 @@ type ollamaClient interface {
 // required.
 var newOllamaClient = func(endpoint, model string, opts ...ollama.Option) ollamaClient {
 	return ollama.NewClient(endpoint, model, opts...)
+}
+
+// slackValidateAuth validates extracted browser credentials against Slack's
+// auth.test through the same client construction collect's browser path
+// uses (Decision 4's checkTokenValid): a browser-mode client built from
+// the xoxc token and d cookie. A function var rather than a client var
+// because the credentials only exist mid-check; tests override it to hand
+// back a canned AuthTestResponse or error with no Slack session. The
+// credentials never cross this seam into output — only the auth outcome
+// does (FR-011: no token, no cookie).
+var slackValidateAuth = func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
+	return slackapi.NewBrowserClient(token, cookie).ValidateAuth(ctx)
 }
 
 // ---------------------------------------------------------------------------
