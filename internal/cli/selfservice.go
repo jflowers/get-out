@@ -1524,8 +1524,13 @@ func runDoctorChecks(w io.Writer, home, goos string) *doctor {
 		d.runCollectorSuite(doctorSettings.Settings)
 	}
 
-	// The server suite lands with Phase 5 (T031+); a server-only config
-	// runs the baseline checks in this slice.
+	// Server suite (FR-009, T032): the server role's four checks. Counts
+	// are additive with the collector suite above — one suite's failure
+	// MUST NOT hide the other's results (FR-007's dual-role edge case), and
+	// the combined failCount drives runDoctor's exit condition.
+	if hasServer {
+		d.runServerSuite(doctorSettings.Settings)
+	}
 
 	// T019: Old directory warning
 	oldDir := filepath.Join(home, ".config", "get-out")
@@ -1645,6 +1650,42 @@ func (d *doctor) runCollectorSuite(settings *config.Settings) {
 	// C6: ingest health against the archive host. An unset endpoint is a
 	// warn skip — an unconfigured collector is a setup state, not a fault.
 	d.checkIngestHealth(settings.Collector.IngestEndpoint)
+}
+
+// runServerSuite runs the server role's four checks (FR-009,
+// contracts/cli.md §2.4 S1-S4): data directory writable (S1), ingest
+// receiver listening on the loopback bind (S2), slack.db present, fresh,
+// and readable (S3), and MCP access config valid (S4, skipped entirely
+// when unconfigured per FR-009's gating). settings is the loaded
+// settings whose Server section is non-nil — the caller gates on pointer
+// presence, matching §2.3's `server: {}` rule, and LoadSettings has
+// already applied the DataDir/IngestBind defaults for the section. Every
+// probe is bounded per FR-009 (TCP dial 2s, filesystem probes deferred to
+// the OS without network round-trips); check failures count additively
+// and never suppress the remaining checks, the baseline results, or the
+// other suite's results.
+func (d *doctor) runServerSuite(settings *config.Settings) {
+	d.section("Server")
+
+	// S1: data directory exists and is writable — the archive root the
+	// ingest receiver and the SQLite build write into. DataDir is also
+	// S3's probe root, but the two checks guard and probe independently:
+	// a missing dir fails S1 and warns S3 (no database yet), each stating
+	// its own outcome.
+	d.checkDataDirWritable(settings.Server.DataDir)
+
+	// S2: ingest receiver listening on the configured loopback bind. A
+	// TCP dial suffices — "listening" is the question; an HTTP probe would
+	// belong to the receiver's own health endpoint, not this check.
+	d.checkIngestListening(settings.Server.IngestBind)
+
+	// S3: slack.db presence, freshness, and readability.
+	d.checkSlackDB(settings.Server.DataDir)
+
+	// S4: MCP access config validity. Empty means unconfigured (FR-009
+	// gating): no row at all, the same silence the disabled Ollama filter
+	// gets.
+	d.checkMCPConfig(settings.Server.MCPAccessConfig)
 }
 
 // checkConfigDir checks check 1 — config directory existence, permissions, and secret backend.
@@ -2198,6 +2239,194 @@ func (d *doctor) checkIngestHealth(endpoint string) {
 		return
 	}
 	d.pass(fmt.Sprintf("Ingest: healthy at %s", healthURL))
+}
+
+// expandServerDataDir resolves a server dataDir to a path the filesystem
+// probes can use: the configured default is the literal ~/.get-out/data,
+// so a leading tilde — bare or as ~/ — expands against the current
+// user's home. Any other value is used as-is; doctor never canonicalizes
+// beyond the tilde the default itself carries.
+func expandServerDataDir(dir string) string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return dir
+	}
+	switch {
+	case dir == "~":
+		return home
+	case strings.HasPrefix(dir, "~/"):
+		return filepath.Join(home, dir[2:])
+	}
+	return dir
+}
+
+// validateServerDataDir reuses pkg/config's traversal rule for
+// server.dataDir at the point of use — the same defense the collector
+// suite's stateDir guard provides: LoadSettings already rejects a
+// traversing value (the load failure degrades doctor to defaults), so
+// this guard exists for direct suite callers, which must never probe a
+// path ingest would refuse. The construction carries a valid default
+// bind because ServerConfig.Validate checks IngestBind unconditionally;
+// only the dataDir rule is exercised.
+func validateServerDataDir(dir string) error {
+	return (&config.ServerConfig{DataDir: dir, IngestBind: config.DefaultServerIngestBind}).Validate()
+}
+
+// checkDataDirWritable checks S1 — the server's data directory exists and
+// is writable (FR-009). The write probe creates and removes a temp file
+// inside the dir (os.CreateTemp), which exercises the same create+write
+// path the ingest receiver's raw/ appends need. An empty dir falls back
+// to the default (~/.get-out/data) with its tilde expanded; a traversing
+// dir is a validation-error diagnostic with no probe (spec Edge Case on
+// server.dataDir). Missing, not-a-directory, and not-writable all fail,
+// each with the path and a remediation hint.
+func (d *doctor) checkDataDirWritable(dir string) {
+	if err := validateServerDataDir(dir); err != nil {
+		d.fail(err.Error())
+		d.hint(`Use a server.dataDir without ".." segments`)
+		return
+	}
+	path := expandServerDataDir(dir)
+	info, err := os.Stat(path)
+	if err != nil {
+		d.fail(fmt.Sprintf("Data dir: %s missing — %v", path, err))
+		d.hint(fmt.Sprintf("Create it: mkdir -p %s", path))
+		return
+	}
+	if !info.IsDir() {
+		d.fail(fmt.Sprintf("Data dir: %s is not a directory", path))
+		d.hint(fmt.Sprintf("Point server.dataDir at a directory (currently a %s)", fileTypeLabel(info.Mode())))
+		return
+	}
+	probe, err := os.CreateTemp(path, ".doctor-probe-*")
+	if err != nil {
+		d.fail(fmt.Sprintf("Data dir: %s not writable — %v", path, err))
+		d.hint(fmt.Sprintf("Fix permissions: chmod 700 %s", path))
+		return
+	}
+	probe.Close()
+	os.Remove(probe.Name())
+	d.pass(fmt.Sprintf("Data dir: %s writable", path))
+}
+
+// fileTypeLabel renders a non-directory file mode for the not-a-directory
+// diagnostic without leaking more than the mode bits already say.
+func fileTypeLabel(m os.FileMode) string {
+	switch {
+	case m&os.ModeSocket != 0:
+		return "socket"
+	case m&os.ModeNamedPipe != 0:
+		return "named pipe"
+	case m&os.ModeSymlink != 0:
+		return "symlink"
+	default:
+		return "regular file"
+	}
+}
+
+// checkIngestListening checks S2 — the ingest receiver is listening on
+// the configured loopback bind (FR-009). A plain TCP dial through the
+// dialFunc seam (Decision 5) answers "listening"; the 2s budget FR-009
+// pins bounds it. An empty bind falls back to the default
+// 127.0.0.1:8080, mirroring the collector suite's unset-value pattern:
+// the check runs on the default, it never skips. A refused dial is a
+// fail naming the bind — the receiver not running is the server role's
+// core fault — with the start hint.
+func (d *doctor) checkIngestListening(bind string) {
+	if bind == "" {
+		bind = config.DefaultServerIngestBind
+	}
+	conn, err := dialFunc("tcp", bind, 2*time.Second)
+	if err != nil {
+		d.fail(fmt.Sprintf("Ingest receiver: not listening on %s — %v", bind, err))
+		d.hint("Start the receiver: get-out ingest")
+		return
+	}
+	conn.Close()
+	d.pass(fmt.Sprintf("Ingest receiver: listening on %s", bind))
+}
+
+// checkSlackDB checks S3 — the SQLite database built from the raw/
+// archive is present, fresh, and readable (FR-009, data-model.md
+// ServerDatabase). The probe is deliberately filesystem-only: os.Stat
+// for presence and mtime, os.Open for readability. doctor links no SQL
+// driver and runs no query — a corrupt database is the SQLite build's
+// own failure to report, and keeping doctor driver-free avoids pulling
+// CGO or a driver dependency into a diagnostic command (research.md
+// Decision 5). Freshness is the 24h collection cadence the Clarifications
+// pin: a database older than 24h is stale, named with its age and the
+// window. The dataDir traversal guard runs before any probe, the same
+// point-of-use rule S1 applies.
+func (d *doctor) checkSlackDB(dataDir string) {
+	if err := validateServerDataDir(dataDir); err != nil {
+		d.fail(err.Error())
+		d.hint(`Use a server.dataDir without ".." segments`)
+		return
+	}
+	path := filepath.Join(expandServerDataDir(dataDir), "slack.db")
+	info, err := os.Stat(path)
+	if err != nil {
+		d.warn(fmt.Sprintf("slack.db: no database yet at %s — run the ingest receiver and the SQLite build", path))
+		return
+	}
+	// Readability probe: Open only, no read — an Open that succeeds means
+	// the mode bits and the containing directory permit the SQLite build's
+	// own reads.
+	f, err := os.Open(path)
+	if err != nil {
+		d.fail(fmt.Sprintf("slack.db: unreadable at %s — %v", path, err))
+		d.hint(fmt.Sprintf("Fix permissions so the build user can read it: chmod 600 %s", path))
+		return
+	}
+	f.Close()
+	age := time.Since(info.ModTime())
+	if age >= 24*time.Hour {
+		d.warn(fmt.Sprintf("slack.db: stale at %s (age %.1fh, freshness window 24h)", path, age.Hours()))
+		d.hint("Run the SQLite build to refresh the database from the raw/ archive")
+		return
+	}
+	d.pass(fmt.Sprintf("slack.db: present and fresh (age %.1fh)", age.Hours()))
+}
+
+// checkMCPConfig checks S4 — the MCP access config file is present and
+// parses (FR-009). An empty path means MCP access is unconfigured and
+// emits no row at all (spec Edge Case on MCP empty — the same gating the
+// disabled Ollama filter gets), so a server without MCP plans sees no
+// warning. The parse is deliberately lenient: an JSON object unmarshals
+// into a map and passes; the access config's schema belongs to the MCP
+// server that consumes it, not doctor. Missing and invalid are warns —
+// the archive itself is healthy without MCP — always naming the path so
+// the operator can find the file (contracts/cli.md §2.4 S4). The
+// traversal guard runs before any probe, the same point-of-use rule S1
+// and S3 apply.
+func (d *doctor) checkMCPConfig(path string) {
+	if path == "" {
+		return
+	}
+	if err := (&config.ServerConfig{MCPAccessConfig: path, IngestBind: config.DefaultServerIngestBind}).Validate(); err != nil {
+		d.fail(err.Error())
+		d.hint(`Use a server.mcpAccessConfig without ".." segments`)
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			d.warn(fmt.Sprintf("MCP config: %s missing", path))
+			return
+		}
+		d.warn(fmt.Sprintf("MCP config: %s unreadable — %v", path, err))
+		return
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(data, &parsed); err != nil || parsed == nil {
+		if err == nil {
+			err = fmt.Errorf("not a config object")
+		}
+		d.warn(fmt.Sprintf("MCP config: %s invalid — %v", path, err))
+		d.hint("Fix or remove server.mcpAccessConfig")
+		return
+	}
+	d.pass(fmt.Sprintf("MCP config: %s valid", path))
 }
 
 // ---------------------------------------------------------------------------

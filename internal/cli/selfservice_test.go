@@ -1886,6 +1886,13 @@ func withNewOllamaClient(t *testing.T, f func(endpoint, model string, opts ...ol
 // runDoctor's exit contract (exit 1 when failCount > 0) is asserted at the
 // decision variable — the command wrapper is a thin os.Exit shell around
 // runDoctorChecks, the same note TestRunDoctor carries.
+// staticSettings lifts a constant settings document into the matrix's
+// cfgDir-parameterized shape; cases that need a temp path inlined build
+// their own closure instead.
+func staticSettings(doc string) func(cfgDir string) string {
+	return func(string) string { return doc }
+}
+
 func TestRunDoctorCollectorMatrix(t *testing.T) {
 	// Sentinel credentials proving FR-011 at the battery level: the full
 	// collector run never prints the token or the cookie.
@@ -1895,28 +1902,29 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 	)
 
 	tests := []struct {
-		name           string
-		settingsJSON   string
-		chromeUp       bool   // serve HTTP on the Chrome debug port vs closed port 1
-		wantPass       int    // exact pass/warn/fail counts per §2.5
-		wantWarn       int    //
-		wantFail       int    //
-		wantOllamaPing int    // expected calls into the fake Ollama client
-		wantIngestGet  int    // expected calls into the fake ingest getter
-		wantDialed     string // expected dialFunc address (SSH target resolution)
-		wantOutput     []string
-		notOutput      []string
+		name         string
+		settingsJSON func(cfgDir string) string
+		extraFiles   map[string]string // extra cfgDir fixtures (e.g. a fresh slack.db)
+		chromeUp     bool              // serve HTTP on the Chrome debug port vs closed port 1
+		wantPass     int               // exact pass/warn/fail counts per §2.5
+		wantWarn     int               //
+		wantFail     int               //
+		wantOllamaPing int             // expected calls into the fake Ollama client
+		wantIngestGet  int             // expected calls into the fake ingest getter
+		wantDialed   []string          // expected dialFunc address sequence
+		wantOutput   []string
+		notOutput    []string
 	}{
 		{
 			// All six collector checks pass (Ollama enabled → C4 emits its
 			// reachability and model rows; the other checks one row each).
 			name:         "all collector checks pass with ollama enabled",
-			settingsJSON: `{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": true}}`,
+			settingsJSON: staticSettings(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": true}}`),
 			chromeUp:     true,
 			wantPass:     11, // 4 baseline + Chrome, Slack tab, token, Ollama, model, SSH, ingest
 			wantWarn:     0,
 			wantFail:     0,
-			wantDialed:   "lap1:22",
+			wantDialed:   []string{"lap1:22"},
 			wantOllamaPing: 1,
 			wantIngestGet:  1,
 			wantOutput: []string{
@@ -1936,12 +1944,12 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			// Chrome failure is the suite's only fail, so runDoctor's exit
 			// condition (failCount > 0) holds.
 			name:         "chrome down skips slack tab and token as warns",
-			settingsJSON: `{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": true}}`,
+			settingsJSON: staticSettings(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": true}}`),
 			chromeUp:     false,
 			wantPass:     8, // 4 baseline + Ollama, model, SSH, ingest
 			wantWarn:     2, // Slack tab skipped, Slack token skipped
 			wantFail:     1, // Chrome unreachable
-			wantDialed:   "lap1:22",
+			wantDialed:   []string{"lap1:22"},
 			wantOllamaPing: 1,
 			wantIngestGet:  1,
 			wantOutput: []string{
@@ -1955,12 +1963,12 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			// Edge Case 5 (FR-010): ollama.enabled == false → no Ollama or
 			// model rows at all and the Ollama seam is never reached.
 			name:         "ollama disabled emits no ollama rows",
-			settingsJSON: `{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": false}}`,
+			settingsJSON: staticSettings(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": false}}`),
 			chromeUp:     true,
 			wantPass:     9, // 4 baseline + Chrome, Slack tab, token, SSH, ingest
 			wantWarn:     0,
 			wantFail:     0,
-			wantDialed:   "lap1:22",
+			wantDialed:   []string{"lap1:22"},
 			wantOllamaPing: 0,
 			wantIngestGet:  1,
 			notOutput:      []string{"Ollama:", "Sensitivity model:", "── Collector ──"},
@@ -1971,12 +1979,12 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			// all — the MISSING half of Edge Case 5) and the empty
 			// ingestEndpoint warns, never fails.
 			name:         "empty collector section defaults ssh target and warns on unset ingest",
-			settingsJSON: `{"collector": {}}`,
+			settingsJSON: staticSettings(`{"collector": {}}`),
 			chromeUp:     true,
 			wantPass:     8, // 4 baseline + Chrome, Slack tab, token, SSH
 			wantWarn:     1, // no ingestEndpoint configured
 			wantFail:     0,
-			wantDialed:     "lap1:22",
+			wantDialed:     []string{"lap1:22"},
 			wantOllamaPing: 0,
 			wantIngestGet:  0,
 			wantOutput: []string{
@@ -1986,20 +1994,31 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			notOutput: []string{"── Collector ──", "No role configured", "Ollama:"},
 		},
 		{
-			// Dual-role config (collector + server sections): the collector
-			// suite renders its `── Collector ──` label (T006's section
-			// contract; the server suite itself lands with Phase 5).
-			name:         "dual role config labels the collector suite",
-			settingsJSON: `{"collector": {}, "server": {}}`,
-			chromeUp:     true,
-			wantPass:     8, // 4 baseline + Chrome, Slack tab, token, SSH
-			wantWarn:     1, // no ingestEndpoint configured
-			wantFail:     0,
-			wantDialed:     "lap1:22",
+			// Dual-role config (collector + server sections): both suites
+			// render their T006 section labels, and the server suite's S1-S3
+			// run against a real data dir (the cfgDir itself, holding a fresh
+			// slack.db) with S2 satisfied through the faked dial — the
+			// default bind 127.0.0.1:8080 is the second dial after lap1:22.
+			name: "dual role config labels both suites",
+			settingsJSON: func(cfgDir string) string {
+				return fmt.Sprintf(`{"collector": {}, "server": {"dataDir": %q}}`, cfgDir)
+			},
+			extraFiles: map[string]string{"slack.db": "{}"},
+			chromeUp:   true,
+			wantPass:   11, // 4 baseline + Chrome, tab, token, SSH + data dir, ingest listening, slack.db
+			wantWarn:   1,  // no ingestEndpoint configured (collector)
+			wantFail:   0,
+			wantDialed:   []string{"lap1:22", "127.0.0.1:8080"},
 			wantOllamaPing: 0,
 			wantIngestGet:  0,
-			wantOutput:     []string{"── Collector ──"},
-			notOutput:      []string{"No role configured"},
+			wantOutput: []string{
+				"── Collector ──",
+				"── Server ──",
+				"Data dir:",
+				"Ingest receiver: listening on 127.0.0.1:8080",
+				"slack.db: present and fresh",
+			},
+			notOutput: []string{"No role configured"},
 		},
 	}
 
@@ -2012,12 +2031,15 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 				t.Fatal(err)
 			}
 			files := map[string]string{
-				"settings.json": tt.settingsJSON,
+				"settings.json": tt.settingsJSON(dir),
 				// One valid conversation and a people.json pin the baseline
 				// at 4 passes (config dir, conversations, people,
 				// collector-state first run) with no warnings.
 				"conversations.json": `{"conversations":[{"id":"C123ABCDEFG","name":"general","type":"channel","mode":"browser","export":true}]}`,
 				"people.json":        `{"people":[]}`,
+			}
+			for name, content := range tt.extraFiles {
+				files[name] = content
 			}
 			for name, content := range files {
 				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
@@ -2057,9 +2079,9 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			withNewOllamaClient(t, func(endpoint, model string, opts ...ollama.Option) ollamaClient {
 				return fakeOllama
 			})
-			var dialed string
+			var dialed []string
 			withDialFunc(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
-				dialed = addr
+				dialed = append(dialed, addr)
 				// net.Pipe's error is documented as always nil; the peer
 				// end is dropped because checkSSHReach only Close()s.
 				conn, _ := net.Pipe()
@@ -2100,8 +2122,8 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 				}
 			}
 
-			if tt.wantDialed != "" && dialed != tt.wantDialed {
-				t.Errorf("SSH dialed %q; want %q", dialed, tt.wantDialed)
+			if got := strings.Join(dialed, " -> "); got != strings.Join(tt.wantDialed, " -> ") {
+				t.Errorf("dialed %q; want %q", got, strings.Join(tt.wantDialed, " -> "))
 			}
 			if fakeOllama.pings != tt.wantOllamaPing {
 				t.Errorf("Ollama seam reached %d time(s), want %d (FR-010 gating)", fakeOllama.pings, tt.wantOllamaPing)
@@ -2123,6 +2145,583 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 				t.Errorf("output missing summary %q\noutput: %s", wantSummary, out)
 			}
 		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// T031/T039: doctor harness — server-only matrix, direct suite guards,
+// dual-role exit independence, and the no-role baseline
+// ---------------------------------------------------------------------------
+//
+// The server matrix drives the full doctor battery on server-role configs.
+// S2 (ingest listening) rides real loopback listeners the test owns — a
+// live 127.0.0.1:0 listener for the listening cases, a bound-then-released
+// port for the deterministic refusal — so the production dialFunc stays in
+// place and the check's real dial behavior is what runs. The default-bind
+// resolution ("" → 127.0.0.1:8080) is covered by the direct suite test
+// below, where the dialFunc seam is faked: dialing the machine's actual
+// 8080 from the matrix would not be hermetic. The baseline fixtures pin
+// the baseline at exactly 4 passes and 0 warns/fails, so every case's
+// counts are exact.
+func TestRunDoctorServerMatrix(t *testing.T) {
+	tests := []struct {
+		name       string
+		settingsFn func(dataDir, mcpPath, bind string) string
+		prep       func(t *testing.T, dataDir, mcpPath string)
+		listen     bool // real listener up vs bound-then-released (refused)
+		skipIfRoot bool // mode-bit probes are bypassed by a root runner
+		wantPass   int
+		wantWarn   int
+		wantFail   int
+		wantOutput []string
+		notOutput  []string
+	}{
+		{
+			// All reachable server rows pass: S1 (writable data dir),
+			// S2 (listening receiver), S3 (fresh readable slack.db);
+			// S4 emits no row — MCP access is unconfigured.
+			name: "all server checks pass with mcp unconfigured",
+			settingsFn: func(dataDir, mcpPath, bind string) string {
+				return fmt.Sprintf(`{"server": {"dataDir": %q, "ingestBind": %q}}`, dataDir, bind)
+			},
+			prep: func(t *testing.T, dataDir, mcpPath string) {
+				if err := os.WriteFile(filepath.Join(dataDir, "slack.db"), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			listen:   true,
+			wantPass: 7, // 4 baseline + data dir, ingest listening, slack.db
+			wantWarn: 0,
+			wantFail: 0,
+			wantOutput: []string{
+				"Data dir:",
+				"writable",
+				"Ingest receiver: listening on 127.0.0.1:",
+				"slack.db: present and fresh",
+			},
+			notOutput: []string{"── Server ──", "No role configured", "MCP config"},
+		},
+		{
+			// S1 fails on a missing data dir with the mkdir hint; S3's
+			// probe root is the same missing dir, so it warns (no database
+			// yet) rather than failing twice on the same absence.
+			name: "missing data dir fails with mkdir hint",
+			settingsFn: func(dataDir, mcpPath, bind string) string {
+				return fmt.Sprintf(`{"server": {"dataDir": %q, "ingestBind": %q}}`, filepath.Join(dataDir, "missing"), bind)
+			},
+			listen:   true,
+			wantPass: 5, // 4 baseline + ingest listening
+			wantWarn: 1, // slack.db missing under the absent data dir
+			wantFail: 1, // data dir missing
+			wantOutput: []string{
+				"Data dir:",
+				"missing",
+				"mkdir -p",
+				"slack.db: no database yet",
+			},
+			notOutput: []string{"── Server ──"},
+		},
+		{
+			// S1's write probe fails on a read-only data dir (chmod 0500:
+			// stat and open still work, create does not), so S3 still
+			// passes on the present, fresh, readable database — each check
+			// states its own outcome.
+			name: "read-only data dir fails the write probe only",
+			settingsFn: func(dataDir, mcpPath, bind string) string {
+				return fmt.Sprintf(`{"server": {"dataDir": %q, "ingestBind": %q}}`, dataDir, bind)
+			},
+			prep: func(t *testing.T, dataDir, mcpPath string) {
+				if err := os.WriteFile(filepath.Join(dataDir, "slack.db"), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(dataDir, 0500); err != nil {
+					t.Fatal(err)
+				}
+				// Restore writability so t.TempDir's RemoveAll cleanup can
+				// unlink the tree (a 0500 dir blocks entry removal).
+				t.Cleanup(func() { os.Chmod(dataDir, 0700) })
+			},
+			listen:     true,
+			skipIfRoot: true,
+			wantPass:   6, // 4 baseline + ingest listening, slack.db
+			wantWarn:   0,
+			wantFail:   1, // data dir not writable
+			wantOutput: []string{
+				"Data dir:",
+				"not writable",
+				"chmod 700",
+			},
+			notOutput: []string{"── Server ──"},
+		},
+		{
+			// S2 fails on a refused bind, naming the bind address and the
+			// get-out ingest start hint.
+			name: "ingest receiver down fails naming the bind",
+			settingsFn: func(dataDir, mcpPath, bind string) string {
+				return fmt.Sprintf(`{"server": {"dataDir": %q, "ingestBind": %q}}`, dataDir, bind)
+			},
+			prep: func(t *testing.T, dataDir, mcpPath string) {
+				if err := os.WriteFile(filepath.Join(dataDir, "slack.db"), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			listen:   false,
+			wantPass: 6, // 4 baseline + data dir, slack.db
+			wantWarn: 0,
+			wantFail: 1, // ingest not listening
+			wantOutput: []string{
+				"Ingest receiver: not listening on 127.0.0.1:",
+				"Start the receiver: get-out ingest",
+			},
+			notOutput: []string{"── Server ──"},
+		},
+		{
+			// S3 warns when the database has not been built yet.
+			name: "missing slack db warns",
+			settingsFn: func(dataDir, mcpPath, bind string) string {
+				return fmt.Sprintf(`{"server": {"dataDir": %q, "ingestBind": %q}}`, dataDir, bind)
+			},
+			listen:   true,
+			wantPass: 6, // 4 baseline + data dir, ingest listening
+			wantWarn: 1, // no database yet
+			wantFail: 0,
+			wantOutput: []string{
+				"slack.db: no database yet",
+			},
+			notOutput: []string{"── Server ──"},
+		},
+		{
+			// S3 warns on a stale database (mtime -30h against the 24h
+			// cadence window), naming the age and the window.
+			name: "stale slack db warns naming the 24h window",
+			settingsFn: func(dataDir, mcpPath, bind string) string {
+				return fmt.Sprintf(`{"server": {"dataDir": %q, "ingestBind": %q}}`, dataDir, bind)
+			},
+			prep: func(t *testing.T, dataDir, mcpPath string) {
+				db := filepath.Join(dataDir, "slack.db")
+				if err := os.WriteFile(db, []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				stale := time.Now().Add(-30 * time.Hour)
+				if err := os.Chtimes(db, stale, stale); err != nil {
+					t.Fatal(err)
+				}
+			},
+			listen:   true,
+			wantPass: 6, // 4 baseline + data dir, ingest listening
+			wantWarn: 1, // stale database
+			wantFail: 0,
+			wantOutput: []string{
+				"slack.db: stale",
+				"30.0h",
+				"24h",
+			},
+			notOutput: []string{"── Server ──"},
+		},
+		{
+			// S3 fails on an unreadable database (chmod 0000 blocks the
+			// Open probe) while S1 still passes on the writable dir.
+			name: "unreadable slack db fails",
+			settingsFn: func(dataDir, mcpPath, bind string) string {
+				return fmt.Sprintf(`{"server": {"dataDir": %q, "ingestBind": %q}}`, dataDir, bind)
+			},
+			prep: func(t *testing.T, dataDir, mcpPath string) {
+				if err := os.WriteFile(filepath.Join(dataDir, "slack.db"), []byte("{}"), 0000); err != nil {
+					t.Fatal(err)
+				}
+			},
+			listen:     true,
+			skipIfRoot: true,
+			wantPass:   6, // 4 baseline + data dir, ingest listening
+			wantWarn:   0,
+			wantFail:   1, // slack.db unreadable
+			wantOutput: []string{
+				"slack.db: unreadable",
+			},
+			notOutput: []string{"── Server ──"},
+		},
+		{
+			// S4 warns on a configured-but-missing MCP config.
+			name: "missing mcp config warns",
+			settingsFn: func(dataDir, mcpPath, bind string) string {
+				return fmt.Sprintf(`{"server": {"dataDir": %q, "ingestBind": %q, "mcpAccessConfig": %q}}`, dataDir, bind, mcpPath)
+			},
+			prep: func(t *testing.T, dataDir, mcpPath string) {
+				if err := os.WriteFile(filepath.Join(dataDir, "slack.db"), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			listen:   true,
+			wantPass: 7, // 4 baseline + data dir, ingest listening, slack.db
+			wantWarn: 1, // MCP config missing
+			wantFail: 0,
+			wantOutput: []string{
+				"MCP config:",
+				"missing",
+			},
+			notOutput: []string{"── Server ──"},
+		},
+		{
+			// S4 warns on an unparseable MCP config, carrying the parse
+			// error.
+			name: "invalid mcp config warns with the parse error",
+			settingsFn: func(dataDir, mcpPath, bind string) string {
+				return fmt.Sprintf(`{"server": {"dataDir": %q, "ingestBind": %q, "mcpAccessConfig": %q}}`, dataDir, bind, mcpPath)
+			},
+			prep: func(t *testing.T, dataDir, mcpPath string) {
+				if err := os.WriteFile(filepath.Join(dataDir, "slack.db"), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(mcpPath, []byte("{ not valid json"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			listen:   true,
+			wantPass: 7, // 4 baseline + data dir, ingest listening, slack.db
+			wantWarn: 1, // MCP config invalid
+			wantFail: 0,
+			wantOutput: []string{
+				"MCP config:",
+				"invalid",
+			},
+			notOutput: []string{"── Server ──"},
+		},
+		{
+			// S4 passes on a parseable MCP config object.
+			name: "valid mcp config passes",
+			settingsFn: func(dataDir, mcpPath, bind string) string {
+				return fmt.Sprintf(`{"server": {"dataDir": %q, "ingestBind": %q, "mcpAccessConfig": %q}}`, dataDir, bind, mcpPath)
+			},
+			prep: func(t *testing.T, dataDir, mcpPath string) {
+				if err := os.WriteFile(filepath.Join(dataDir, "slack.db"), []byte("{}"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(mcpPath, []byte(`{"allowed": ["C123ABCDEFG"]}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			listen:   true,
+			wantPass: 8, // 4 baseline + data dir, ingest listening, slack.db, mcp config
+			wantWarn: 0,
+			wantFail: 0,
+			wantOutput: []string{
+				"MCP config:",
+				"valid",
+			},
+			notOutput: []string{"── Server ──"},
+		},
+		{
+			// A traversing server.dataDir never reaches the suite through
+			// the settings file: LoadSettings rejects it, doctor degrades
+			// to defaults, and the run is baseline-only with the load
+			// warning and the no-role hint — no Data dir or Ingest
+			// receiver rows, no probe on the traversing path.
+			name: "traversing data dir is rejected at load not probed",
+			settingsFn: func(dataDir, mcpPath, bind string) string {
+				return fmt.Sprintf(`{"server": {"dataDir": "../escape", "ingestBind": %q}}`, bind)
+			},
+			listen:   true, // listener runs; the suite never dials it
+			wantPass: 4,    // baseline only
+			wantWarn: 1,    // settings.json failed to load
+			wantFail: 0,
+			wantOutput: []string{
+				"settings.json failed to load",
+				"No role configured — run: get-out init --role collector|server",
+			},
+			notOutput: []string{"── Server ──", "Data dir:", "Ingest receiver:"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.skipIfRoot && os.Geteuid() == 0 {
+				t.Skip("running as root: mode-bit probes are bypassed")
+			}
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]string{
+				"settings.json": "", // filled below once bind is known
+				"conversations.json": `{"conversations":[{"id":"C123ABCDEFG","name":"general","type":"channel","mode":"browser","export":true}]}`,
+				"people.json":        `{"people":[]}`,
+			}
+			for name, content := range files {
+				if content == "" {
+					continue
+				}
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			withConfigDir(t, dir)
+
+			// S2's bind: a live loopback listener the test owns, or a
+			// bound-then-released port for the deterministic refusal —
+			// both keep the production dialFunc in place.
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			bind := l.Addr().String()
+			if tt.listen {
+				t.Cleanup(func() { l.Close() })
+			} else {
+				l.Close()
+			}
+
+			dataDir := t.TempDir()
+			mcpPath := filepath.Join(dataDir, "mcp.json")
+			if tt.prep != nil {
+				tt.prep(t, dataDir, mcpPath)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(tt.settingsFn(dataDir, mcpPath, bind)), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			origStore, origBackend := secretStore, secretBackend
+			secretStore = newFakeSecretStore()
+			secretBackend = secrets.BackendFile
+			t.Cleanup(func() { secretStore, secretBackend = origStore, origBackend })
+
+			var buf bytes.Buffer
+			home := t.TempDir()
+			d := runDoctorChecks(&buf, home, "linux")
+
+			if d.passCount != tt.wantPass {
+				t.Errorf("passCount = %d, want %d\noutput: %s", d.passCount, tt.wantPass, buf.String())
+			}
+			if d.warnCount != tt.wantWarn {
+				t.Errorf("warnCount = %d, want %d\noutput: %s", d.warnCount, tt.wantWarn, buf.String())
+			}
+			if d.failCount != tt.wantFail {
+				t.Errorf("failCount = %d, want %d\noutput: %s", d.failCount, tt.wantFail, buf.String())
+			}
+			if tt.wantFail > 0 && d.failCount <= 0 {
+				t.Errorf("failCount = %d; runDoctor would not exit 1 on a failing battery", d.failCount)
+			}
+
+			out := buf.String()
+			for _, sub := range tt.wantOutput {
+				if !strings.Contains(out, sub) {
+					t.Errorf("output missing %q\noutput: %s", sub, out)
+				}
+			}
+			for _, sub := range tt.notOutput {
+				if strings.Contains(out, sub) {
+					t.Errorf("output must not contain %q\noutput: %s", sub, out)
+				}
+			}
+		})
+	}
+}
+
+// TestRunServerSuite_DataDirTraversalGuard exercises the S1/S3 point-of-use
+// traversal guards directly: a traversing server.dataDir is a validation
+// error in pkg/config's own words for both checks, and no probe runs. The
+// guard is unreachable through LoadSettings (the load itself rejects the
+// value and degrades doctor to defaults — the matrix covers that path), so
+// it is exercised by calling the suite directly, the same reason the
+// collector suite's stateDir guard test does.
+func TestRunServerSuite_DataDirTraversalGuard(t *testing.T) {
+	var dialed []string
+	withDialFunc(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		conn, _ := net.Pipe()
+		return conn, nil
+	})
+
+	settings := &config.Settings{
+		Server: &config.ServerConfig{DataDir: "../escape", IngestBind: "127.0.0.1:18080"},
+	}
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.runServerSuite(settings)
+
+	// Both state-derived checks (S1, S3) fail on the guard; S2 passes
+	// through the fake dial; S4 is unconfigured and emits nothing.
+	if d.failCount != 2 || d.passCount != 1 || d.warnCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 1/0/2\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	if !strings.Contains(buf.String(), `server.dataDir "../escape" contains a ".." path segment`) {
+		t.Errorf("output missing the pkg/config validation-error text\noutput: %s", buf.String())
+	}
+	if got := strings.Join(dialed, ","); got != "127.0.0.1:18080" {
+		t.Errorf("dialed %q; want only the ingest bind (no probe of the traversing path)", got)
+	}
+}
+
+// TestRunServerSuite_MCPTraversalGuardAndDefaultBind covers the S4
+// point-of-use traversal guard plus the S2 default-bind resolution: an
+// empty ingestBind dials DefaultServerIngestBind (127.0.0.1:8080), never
+// skips, and a traversing mcpAccessConfig fails without a ReadFile probe.
+func TestRunServerSuite_MCPTraversalGuardAndDefaultBind(t *testing.T) {
+	dataDir := t.TempDir()
+	var dialed []string
+	withDialFunc(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		dialed = append(dialed, addr)
+		conn, _ := net.Pipe()
+		return conn, nil
+	})
+
+	settings := &config.Settings{
+		Server: &config.ServerConfig{DataDir: dataDir, MCPAccessConfig: "../escape.json"},
+	}
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.runServerSuite(settings)
+
+	// S1 passes on the temp dir; S2 passes on the default bind through
+	// the fake dial; S3 warns (no database yet); S4 fails on the guard.
+	if d.passCount != 2 || d.warnCount != 1 || d.failCount != 1 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 2/1/1\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	if !strings.Contains(buf.String(), `server.mcpAccessConfig "../escape.json" contains a ".." path segment`) {
+		t.Errorf("output missing the pkg/config validation-error text\noutput: %s", buf.String())
+	}
+	if got := strings.Join(dialed, ","); got != config.DefaultServerIngestBind {
+		t.Errorf("dialed %q; want the default bind %q", got, config.DefaultServerIngestBind)
+	}
+}
+
+// TestRunDoctorDualRoleExitIndependence covers T039's combined battery:
+// a dual-role host whose collector suite fails (ingest health HTTP 500)
+// and whose server suite passes. Both section labels print, the failure
+// counts toward failCount (runDoctor's exit-1 decision variable), and the
+// server rows still print after the collector failure — one suite's
+// failure never hides the other's results (FR-007).
+func TestRunDoctorDualRoleExitIndependence(t *testing.T) {
+	const (
+		tokenValue  = "xoxc-dual-secret"
+		cookieValue = "d-dual-secret"
+	)
+
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	settings := fmt.Sprintf(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "server": {"dataDir": %q}}`, dir)
+	files := map[string]string{
+		"settings.json":     settings,
+		"conversations.json": `{"conversations":[{"id":"C123ABCDEFG","name":"general","type":"channel","mode":"browser","export":true}]}`,
+		"people.json":        `{"people":[]}`,
+		"slack.db":           "{}",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	withConfigDir(t, dir)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	withChromePort(t, srv.Listener.Addr().(*net.TCPAddr).Port)
+
+	origStore, origBackend := secretStore, secretBackend
+	secretStore = newFakeSecretStore()
+	secretBackend = secrets.BackendFile
+	t.Cleanup(func() { secretStore, secretBackend = origStore, origBackend })
+
+	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
+		targets: []chrome.TargetInfo{slackTabTarget()},
+		creds:   &chrome.SlackCredentials{Token: tokenValue, Cookie: cookieValue, TeamID: "T000", TeamDomain: "get-out"},
+	}})
+	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
+		return &slackapi.AuthTestResponse{OK: true, Team: "get-out", User: "op"}, nil
+	})
+	withDialFunc(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		conn, _ := net.Pipe()
+		return conn, nil
+	})
+	withHTTPClient(t, &fakeHTTPGetter{status: http.StatusInternalServerError})
+
+	var buf bytes.Buffer
+	home := t.TempDir()
+	d := runDoctorChecks(&buf, home, "linux")
+
+	// 4 baseline + collector (Chrome, Slack tab, token, SSH) + server
+	// (data dir, ingest listening, slack.db); the collector's ingest
+	// health check fails on the HTTP 500.
+	if d.passCount != 11 || d.warnCount != 0 || d.failCount != 1 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 11/0/1\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	if d.failCount <= 0 {
+		t.Fatalf("failCount = %d; runDoctor would not exit 1 with a failing collector suite", d.failCount)
+	}
+
+	out := buf.String()
+	collectorIdx := strings.Index(out, "── Collector ──")
+	serverIdx := strings.Index(out, "── Server ──")
+	failIdx := strings.Index(out, "(HTTP 500)")
+	if collectorIdx < 0 || serverIdx < 0 || failIdx < 0 {
+		t.Fatalf("output missing a section label or the failure row\noutput: %s", out)
+	}
+	if !(collectorIdx < failIdx && failIdx < serverIdx) {
+		t.Errorf("collector failure must print before the server rows (collector %d, fail %d, server %d)\noutput: %s", collectorIdx, failIdx, serverIdx, out)
+	}
+	for _, sub := range []string{
+		"Ingest: health check failed",
+		"Data dir:",
+		"Ingest receiver: listening on 127.0.0.1:8080",
+		"slack.db: present and fresh",
+	} {
+		if !strings.Contains(out, sub) {
+			t.Errorf("output missing %q\noutput: %s", sub, out)
+		}
+	}
+	// FR-011: no secret values from the browser credential path.
+	for _, secret := range []string{tokenValue, cookieValue} {
+		if strings.Contains(out, secret) {
+			t.Errorf("output leaked %q\noutput: %s", secret, out)
+		}
+	}
+}
+
+// TestRunDoctorNoRoleBaselineOnly covers T039's baseline-only case: a
+// settings.json with no role sections runs exactly the baseline checks,
+// hints at init, and emits no suite rows or labels.
+func TestRunDoctorNoRoleBaselineOnly(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"settings.json":      `{}`,
+		"conversations.json": `{"conversations":[{"id":"C123ABCDEFG","name":"general","type":"channel","mode":"browser","export":true}]}`,
+		"people.json":        `{"people":[]}`,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	withConfigDir(t, dir)
+
+	origStore, origBackend := secretStore, secretBackend
+	secretStore = newFakeSecretStore()
+	secretBackend = secrets.BackendFile
+	t.Cleanup(func() { secretStore, secretBackend = origStore, origBackend })
+
+	var buf bytes.Buffer
+	home := t.TempDir()
+	d := runDoctorChecks(&buf, home, "linux")
+
+	if d.passCount != 4 || d.warnCount != 0 || d.failCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 4/0/0\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	out := buf.String()
+	if !strings.Contains(out, "No role configured — run: get-out init --role collector|server") {
+		t.Errorf("output missing the no-role hint\noutput: %s", out)
+	}
+	for _, sub := range []string{"── Collector ──", "── Server ──", "Chrome", "SSH:", "Data dir:", "Ingest receiver:", "slack.db:", "MCP config"} {
+		if strings.Contains(out, sub) {
+			t.Errorf("baseline-only output must not contain %q\noutput: %s", sub, out)
+		}
 	}
 }
 
