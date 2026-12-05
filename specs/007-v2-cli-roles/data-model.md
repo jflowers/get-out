@@ -183,18 +183,39 @@ func (s *FileStateStore) Load() (*CollectorState, error)          // missing →
 
 | Table | Columns relevant to this feature | Notes |
 |-------|----------------------------------|-------|
-| `messages` | `conversation_id TEXT`, `ts TEXT` (Slack `ts`), `team TEXT`, `payload JSON` | One row per `MessageRecord`; `conversation_id` FK to conversations scope |
+| `messages` | `conversation_id TEXT`, `ts TEXT`, `team_id TEXT`, `deleted INT`, `redacted INT`, `collected_at TEXT`, `content_sha256 TEXT`, `reactions/files/attachments/edited JSON` | One row per `(conversation_id, ts)`; `team_id` not `team`; no `payload` column — raw blob deliberately not duplicated |
 | `conversations` | `id TEXT PK`, `name TEXT`, `type TEXT` | Denormalized conversation metadata for display-name resolution (when present; fallback to `conversations.json`) |
 
-**Schema for status query** (authoritative when driver present):
+No `payload` column — the raw blob is deliberately not
+duplicated; queryable record fields are real columns and richer
+Slack metadata rides as JSON columns (`reactions`, `files`,
+`attachments`, `edited`, `redaction_categories`).
+
+`modernc.org/sqlite v1.59.0` is linked into the binary
+(`go.mod`), so the driver-absent `Stat`-only degradation is
+moot; `pkg/store.OpenReadOnly` provides the read-only open with
+version-skew and WAL-recovery diagnostics.
+
+**Schema for status query** (authoritative):
 ```sql
 SELECT conversation_id, max(ts) AS last_ts, count(*) AS msg_count
 FROM messages
+WHERE deleted = 0
 GROUP BY conversation_id
 ORDER BY conversation_id;
 ```
-- `max(ts)` yields the latest Slack `ts` per conversation — lexicographic max equals chronological max because Slack ts is fixed-width `seconds.microseconds` (`research.md` Decision 4).
-- `count(*)` yields the exact per-conversation message total (server path's advantage over collector-checkpoint approximation).
+- `max(ts)` yields the latest Slack `ts` per conversation —
+  lexicographic max equals chronological max because Slack ts is
+  fixed-width `seconds.microseconds` (`research.md` Decision 4).
+- `count(*)` yields the exact per-conversation message total
+  (server path's advantage over collector-checkpoint
+  approximation).
+- `WHERE deleted = 0` is the tombstone predicate the store
+  applies on every read; status's single read-only aggregate
+  query (tasks T042/T045, contracts §3.7) composes the same
+  predicate directly rather than routing through `pkg/store`'s
+  `View` allowlist. An additive `View` summary method is noted
+  as a possible follow-up, out of scope this slice.
 
 **Doctor freshness contract** (FR-009, Clarifications 24h):
 - `checkSlackDB` probes: `os.Stat(path)` → mtime → `age = time.Since(mtime)` → `fresh = age < 24*time.Hour` → readable via `os.Open` (not SQL). Pass if exists+fresh+readable with age printed; warn if missing ("no DB yet — run ingest+SQLite build"), stale (age + window printed), unreadable (error printed). No SQL query needed for doctor.
@@ -238,10 +259,10 @@ func formatDoctorSummary(w io.Writer, pass, warn, fail int)
 | `checkConversations(dir)` | always | void | pass/warn/fail |
 | `checkPeople(dir)` | always | void | pass/warn |
 | `checkCollectorState(dir)` | always | void | pass/warn (non-blocking, contracts/collector.md) |
-| `checkChrome(port)` | always | bool (ok) | pass/fail |
-| `checkSlackTab(port, slackURL)` | when chromeOK | void | pass/warn, skipped when Chrome down |
-| `checkTokenValid(port)` | when chromeOK && slackTab found | void | pass/fail, skipped when no Slack tab |
-| `checkOllama(endpoint, model)` | when `ollama.enabled==true` | void | pass/fail, skipped otherwise |
+| `checkChrome(port)` | when collector role present | bool (ok) | pass/fail |
+| `checkSlackTab(port, slackURL)` | when collector role present (skipped when Chrome down) | void | pass/warn, skipped when Chrome down |
+| `checkTokenValid(port)` | when collector role present (skipped when no Slack tab) | void | pass/fail, skipped when no Slack tab |
+| `checkOllama(endpoint, model)` | when collector role present && `ollama.enabled==true` | void | pass/fail, skipped otherwise |
 | `checkSSHReach(target)` | when collector role present | bool | pass/fail with target + hint |
 | `checkIngestHealth(endpoint)` | when collector role present | void | pass/warn/fail with endpoint URL |
 | `checkDataDirWritable(path)` | when server role present | void | pass/fail |
@@ -268,6 +289,7 @@ type StatusRow struct {
     LastSeenTS     string // Slack ts
     MessageCount   *int   // nil → "—" when count not deterministically derivable from checkpoint (collector path); non-nil on server DB path
     InScope        bool   // false → " (not in current scope)" suffix
+    Diagnostics    string // empty on happy path; holds degraded-state message
 }
 func statusCore(w io.Writer) // top-level: role detection → dispatch → always return nil
 func statusFromCollector(w io.Writer, configDir string, sourceFilter string)
@@ -311,7 +333,14 @@ type initFlags struct { Role, SlackWorkspaceURL, IngestEndpoint, SSHTarget, Stat
 
 **Merge invariant** (FR-004): only the chosen role's pointer is replaced; the inactive role's pointer (when non-nil) is carried forward byte-equal from `PreviousSettings`. No other field is reset.
 
-**Validation gate** (FR-006): `MergedSettings.Validate()` must succeed before any write; any validation error is returned with the field prefix (`collector.ingestEndpoint: ...`) as the user-facing message, and no file is touched.
+**Validation gate** (FR-006): `MergedSettings.Validate()` must succeed
+before any write; any validation error is returned with the field
+prefix (`collector.ingestEndpoint: ...`) as the user-facing
+message, and no file is touched. The `--role` guard (T014) and
+traversal guard (T022) run before `scaffoldConfigDir` creates
+anything; the scaffold's empty `settings.json` template is only
+reached after validation passes and the role-aware atomic write
+(T018) supersedes it (contracts §1.8).
 
 **Idempotency** (FR-005): re-running with the same role seeds huh Inputs with current values; submitting unchanged values produces a merged file where only that section is re-marshaled with identical content — logical idempotency; byte equality holds when formatting is stable (`json.MarshalIndent` with `  ` indent).
 

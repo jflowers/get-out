@@ -97,7 +97,11 @@ func runDoctorChecks(w io.Writer, home, goos string) *doctor {
 
 - Failures in one suite do not suppress the other (dual-role edge case). Counts are additive; exit 1 if `d.failCount > 0` regardless of role mix.
 - Each check reports `pass`/`warn`/`fail` + hint with remediation (`get-out setup-browser`, `ollama pull`, `ssh-keygen`, `get-out ingest`, `sqlite build`, etc.). No check logs secrets (token/cookie/content).
-- Existing non-role checks remain baseline; new suites are appended so prior tests' pass/warn/fail counts are stable except for the new rows.
+- Existing non-role checks remain baseline; new suites are
+  appended so prior tests' pass/warn/fail counts are stable
+  except for the new rows. On no-role or server-only hosts three
+  checks move from unconditional to collector-gated, so baseline
+  check counts differ by role configuration.
 
 ### Rationale
 - Mirrors existing `runDoctorChecks` shape — one function owns banner → load → checks → summary → return, with `w` injection for test capture (no global stdout swap). Minimal churn to `doctorCmd.RunE` (still `runDoctorChecks(os.Stdout, home, goos)` then `os.Exit(1)` on failCount).
@@ -233,7 +237,14 @@ return os.Rename(tmp, filepath.Join(configDir, "settings.json"))
 - `--config` dir writability is checked via `os.Stat` before attempt; not-writable → error naming path, no truncated file (edge case).
 - Ctrl-C during huh prompt → huh returns error → `init` exits non-zero, no write (edge case).
 - `slackBotToken` plaintext is never written by `init` (edge case): loader's `UnknownKeys` scan is not replayed into the new file; init only writes the struct it constructed, so legacy key cannot reappear.
-- Idempotency: existing values prefill huh defaults; submitting identical values produces a byte-equal file (still valid to rewrite; mtime may advance but content identical).
+- Idempotency: existing values prefill huh defaults; submitting
+  identical values produces a byte-equal file (still valid to
+  rewrite; mtime may advance but content identical).
+- Ordering vs contracts §1.8 (validation failure → no file
+  written): the `--role` guard (T014) and traversal guard (T022)
+  run before `scaffoldConfigDir` creates anything; the scaffold's
+  empty `settings.json` template is only reached after validation
+  passes and the role-aware atomic write (T018) supersedes it.
 
 ### Rationale
 - Temp+rename is the same durability pattern as `FileStateStore.Save` and avoids truncation under `ENOSPC`.

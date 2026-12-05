@@ -61,7 +61,15 @@ Cancel (Ctrl-C): huh returns error → init exits non-zero, no file written.
 ### 1.4 Non-interactive flow
 
 - Require `--role collector|server` when stdin is not a TTY. Missing → `error: --role collector|server is required in non-interactive mode` (exact wording required), no file written (edge case).
-- Require that role-required flags be present or defaultable: e.g., `--ingest-endpoint` for collector can be omitted only if an existing valid value already exists in `settings.json`; otherwise error naming the flag.
+- Require that role-required flags be present or defaultable:
+  e.g., `--ingest-endpoint` for collector can be omitted only if
+  an existing valid value already exists in `settings.json`;
+  otherwise error naming the flag. An explicitly empty
+  `--ingest-endpoint ""` behaves like an omitted flag —
+  `buildCollectorConfig` (T015) falls back to the existing value;
+  the missing-flag error fires only when no existing valid value
+  remains. Empty means not-yet-configured per FR-002 and is
+  valid at init.
 - All flag values validated via `Settings.Validate()` before any write.
 
 ### 1.5 Merge semantics (FR-004, FR-005)
