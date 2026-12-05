@@ -49,7 +49,7 @@ dual-role valid (FR-004).
 - [x] T005 Add injectable seams and interface types for hermetic doctor/status tests in `internal/cli/selfservice.go` (declare `dialFunc = net.DialTimeout` var, `httpClient` interface var, `chromeConnector` interface for `chrome.Connect`/`ListTargets`/`ExtractCredentials`, `ollamaClient` seam) and document seam usage per research.md Decisions 4-5
 - [x] T006 Extend `doctor` struct with `section(title string)` labeled header helper in `internal/cli/selfservice.go` — prints `── <Title> ──` separator when dual-role detected, no-op when single-role; keep existing `pass`/`warn`/`fail`/`hint` counters and `formatDoctorSummary` behavior unchanged
 - [x] T007 Add `StatusRow` shared model and `resolveDisplayName` + sorted-ID helper in `internal/cli/status.go` per data-model.md StatusRow — `ConversationID`, `DisplayName` resolved via `collector.CollectionScope.ByID[id].Name` or DB `conversations.name` with fallback to ID-only, `Source`, `LastSeenTS`, `MessageCount *int`, `InScope` bool, sorted by `ConversationID`
-- [ ] T008 Register `--source collector|server` flag on `statusCmd` in `internal/cli/status.go` (validate against allow-list, error naming allowed values; ignored with documented behavior when only one role present per contracts/cli.md §3.2)
+- [x] T008 Register `--source collector|server` flag on `statusCmd` in `internal/cli/status.go` (validate against allow-list, error naming allowed values; ignored with documented behavior when only one role present per contracts/cli.md §3.2)
 
 **Checkpoint**: Foundation ready — user story implementation can now begin in parallel
 
