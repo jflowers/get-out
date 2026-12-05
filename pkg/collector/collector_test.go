@@ -4521,6 +4521,492 @@ func TestCollect_EditedMessage_SecondRunEmitsRevisionWithNewerCollectedAt(t *tes
 	}
 }
 
+// TestCollect_Lifecycle_PaginationThreadsLateReplyEditAndIdempotentReRun is
+// the SC-006 end-to-end contract (T046): one conversation, one
+// FakeSlackClient, one MemoryStateStore, and three runs of the launchd
+// cadence, with no live Slack anywhere (FR-021). The suite pins each
+// capability in isolation — pagination
+// (TestCollect_Stream_FiftyPageCursorChain_EmitsAllMessagesInOrder), inline
+// threads (TestCollect_InlineThread_*), the late-reply re-check
+// (TestCollect_LateReplyReCheck_*), edits (TestCollect_EditedMessage_*), and
+// the idempotent re-run (TestCollect_IdempotentReRun_*) — while this test
+// pins that they compose, because the interactions are the surface the
+// isolated tests cannot show: the checkpoint run one writes is the boundary
+// run two's edit exception and FR-007 gate both derive from, and the thread
+// entry run two advances is the floor run three's quiet window leaves
+// alone.
+//
+// Run one is a first run over a fresh store: three cursor-linked history
+// pages — plain messages plus one threaded parent — whose reply chain
+// paginates across two cursor-linked conversations.replies pages fetched
+// inline mid-history. Run two serves the workspace's next state on one page:
+// the run-one boundary message re-served edited (same ts, changed text, edit
+// metadata — FR-017's revision shape) beside the run-one parent re-served
+// with latest_reply advanced past the floor run one staged (FR-007's gate),
+// so the edit revision and the gated re-check land in the same walk —
+// research.md Decision 4's separation under load: the revision emits from
+// history, the late reply from the gated re-fetch, and neither path
+// contaminates the other. Run three serves the empty terminal page an oldest
+// window over an unchanged workspace returns and must be a perfect no-op:
+// zero emissions, no state write, byte-equal state (FR-019, SC-002).
+func TestCollect_Lifecycle_PaginationThreadsLateReplyEditAndIdempotentReRun(t *testing.T) {
+	// Fixture ts values — six-digit fractions keep lexicographic order
+	// chronological (research.md Decision 4). boundaryTS is run one's
+	// history-page-two message, which run two re-serves edited at the same
+	// ts (an edit keeps the original ts, FR-017). lateReplyTS sits above
+	// the thread floor run one stages (thirdReplyTS) but below the run-one
+	// checkpoint (checkpointTS) — the placement where only thread state
+	// can advance, the same deliberate shape the LateReplyReCheck fixture
+	// places its reply in.
+	const (
+		parentTS      = "1712150400.000200"
+		firstReplyTS  = "1712150400.000250"
+		secondReplyTS = "1712150400.000300"
+		thirdReplyTS  = "1712150400.000350"
+		boundaryTS    = "1712150400.000400"
+		lateReplyTS   = "1712150400.000450"
+		checkpointTS  = "1712150400.000500"
+	)
+	runOneReplyTSs := []string{firstReplyTS, secondReplyTS, thirdReplyTS}
+
+	opts := validOptions(t)
+	client := opts.Client.(*FakeSlackClient)
+
+	parent := pageMessage(parentTS, "the parent three replies attach to")
+	parent.ReplyCount = 3
+	parent.LatestReply = thirdReplyTS
+
+	edited := pageMessage(boundaryTS, "the boundary message, re-served with its edit")
+	edited.Edited = &slackapi.Edited{User: "U012ABC34D", TS: "1712150400.000475"}
+
+	// The parent as run two's history re-serves it: the same message —
+	// unchanged text, no edit metadata, so it stays skipped history — with
+	// reply_count grown and latest_reply advanced past the floor run one
+	// staged. A re-served parent is the only place a thread's advancement
+	// is visible, because conversations.history never carries thread
+	// replies (FR-007).
+	recheckParent := parent
+	recheckParent.ReplyCount = 4
+	recheckParent.LatestReply = lateReplyTS
+
+	// The fake's per-conversation page queues span runs — the served-index
+	// counter is cumulative — so one History slice holds all three runs'
+	// workspace states in serving order, and the parent's Replies queue
+	// holds run one's inline pages followed by run two's re-check
+	// response. Run one's first thread page leads with the parent echo
+	// conversations.replies serves (specs/001 contracts/slack-api).
+	runOneThreadPageOne := []slackapi.Message{parent}
+	for _, ts := range []string{firstReplyTS, secondReplyTS} {
+		reply := pageMessage(ts, "run one thread reply")
+		reply.ThreadTS = parentTS
+		runOneThreadPageOne = append(runOneThreadPageOne, reply)
+	}
+	thirdReply := pageMessage(thirdReplyTS, "run one thread reply, page two")
+	thirdReply.ThreadTS = parentTS
+
+	// Run two's re-check response: the parent echo, the replies at or
+	// below the stored floor (thirdReplyTS sits at the floor exactly, the
+	// <= boundary of FR-007's filter), and the late reply beyond it.
+	recheckThread := []slackapi.Message{recheckParent}
+	for _, ts := range []string{firstReplyTS, secondReplyTS, thirdReplyTS, lateReplyTS} {
+		reply := pageMessage(ts, "thread reply the re-check re-serves")
+		reply.ThreadTS = parentTS
+		recheckThread = append(recheckThread, reply)
+	}
+
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		// Run one: three cursor-linked pages, the threaded parent on page
+		// one and the boundary message on page two.
+		historyPage([]slackapi.Message{
+			pageMessage("1712150400.000100", "run one, history page one, before the parent"),
+			parent,
+		}, true, "cursor-lifecycle-history-1"),
+		historyPage([]slackapi.Message{
+			pageMessage(boundaryTS, "run one, history page two, later edited in place"),
+		}, true, "cursor-lifecycle-history-2"),
+		historyPage([]slackapi.Message{
+			pageMessage(checkpointTS, "run one, history page three, the greatest ts"),
+		}, false, ""),
+		// Run two: one page carrying the edit and the re-check parent.
+		historyPage([]slackapi.Message{edited, recheckParent}, false, ""),
+		// Run three: the empty terminal page an oldest window over an
+		// unchanged workspace returns — the IdempotentReRun shape. The
+		// fake fails loudly on an unseeded page, so the empty page is
+		// seeded explicitly rather than left to queue exhaustion.
+		historyPage(nil, false, ""),
+	}
+	client.Replies["C012ABC34D"] = map[string][]*slackapi.RepliesResponse{
+		parentTS: {
+			repliesPage(runOneThreadPageOne, true, "cursor-lifecycle-thread-1"),
+			repliesPage([]slackapi.Message{thirdReply}, false, ""),
+			repliesPage(recheckThread, false, ""),
+		},
+	}
+
+	// The injected clock (the now seam, T045) fixes the three run instants
+	// an hour apart, so the edit revision's collected_at is exactly
+	// assertable and its strict ordering against run one's record for
+	// that ts provable rather than flaky — RFC 3339 at second granularity
+	// would collapse back-to-back wall-clock runs into the same second.
+	firstInstant := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	secondInstant := firstInstant.Add(time.Hour)
+	thirdInstant := firstInstant.Add(2 * time.Hour)
+
+	firstEmitter := &FakeRecordEmitter{}
+	opts.Emitter = firstEmitter
+	store := &MemoryStateStore{}
+
+	// Manual wiring — New plus direct field injection — because the store
+	// and now seams are unexported (the sanctioned test path Run's
+	// documentation names). The same collector, client, and store serve
+	// all three runs with only the emitter and clock swapped, the way the
+	// launchd cadence re-invokes get-out collect every 15 minutes.
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	c.store = store
+	c.now = func() time.Time { return firstInstant }
+
+	// Run one: the first run over the fresh store.
+	first, err := c.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run one Run() error = %v, want nil", err)
+	}
+	firstResult := first.Conversations[0]
+	if firstResult.Err != nil {
+		t.Fatalf("run one conversation err = %v, want nil", firstResult.Err)
+	}
+
+	// Pagination (FR-004): exactly three history requests, each carrying
+	// the previous page's next_cursor and no oldest (FR-005's first-run
+	// shape). The fake fails loudly on a fourth call, so three is the
+	// whole chain — it ended at has_more false, not early.
+	if got, want := len(client.HistoryCalls), 3; got != want {
+		t.Fatalf("run one history calls = %d, want %d (one per cursor-linked page)", got, want)
+	}
+	for i, call := range client.HistoryCalls {
+		if got, want := call.Oldest, ""; got != want {
+			t.Errorf("run one history call %d oldest = %q, want %q (first run; FR-005)", i, got, want)
+		}
+	}
+	wantCursors := []string{"", "cursor-lifecycle-history-1", "cursor-lifecycle-history-2"}
+	for i, want := range wantCursors {
+		if got := client.HistoryCalls[i].Cursor; got != want {
+			t.Errorf("run one history call %d cursor = %q, want %q (the previous page's next_cursor)", i, got, want)
+		}
+	}
+
+	// The inline thread fetch (FR-006, FR-008): the parent's reply chain
+	// paginates across two cursor-linked conversations.replies pages
+	// mid-history, each page's next_cursor carried to the following
+	// request.
+	if got, want := len(client.RepliesCalls), 2; got != want {
+		t.Fatalf("run one replies calls = %d, want %d (the thread's own cursor chain, to exhaustion)", got, want)
+	}
+	if got, want := client.RepliesCalls[1].Cursor, "cursor-lifecycle-thread-1"; got != want {
+		t.Errorf("run one replies call 1 cursor = %q, want %q (the previous thread page's next_cursor)", got, want)
+	}
+
+	// Emission order: every message and reply exactly once — the parent's
+	// own record from history, its three replies in thread-page order (the
+	// echo never emits), then the rest of the history pages. The boundary
+	// message before the page-three message also pins FR-008's
+	// sequencing: history page two emits only after the thread exhausted.
+	wantRunOneTSs := []string{"1712150400.000100", parentTS}
+	wantRunOneTSs = append(wantRunOneTSs, runOneReplyTSs...)
+	wantRunOneTSs = append(wantRunOneTSs, boundaryTS, checkpointTS)
+	if got := emittedTSs(firstEmitter); !slices.Equal(got, wantRunOneTSs) {
+		t.Fatalf("run one emitted ts = %v, want %v (all messages and replies exactly once, in order)", got, wantRunOneTSs)
+	}
+	for i, r := range firstEmitter.Records {
+		if !slices.Contains(runOneReplyTSs, r.TS) {
+			if r.ThreadTS != nil {
+				t.Errorf("run one record %d (ts %s) thread_ts = %q, want nil (only thread replies carry a parent)", i, r.TS, *r.ThreadTS)
+			}
+			continue
+		}
+		if r.ThreadTS == nil || *r.ThreadTS != parentTS {
+			t.Errorf("run one reply record %d (ts %s) thread_ts = %v, want the parent ts %q (FR-006)", i, r.TS, r.ThreadTS, parentTS)
+		}
+	}
+
+	// The walk's counts and candidates: three history pages, one thread
+	// fetch (a thread paginated across pages is one fetch), every
+	// emission, the checkpoint at the greatest ts, and the thread's staged
+	// floor at its greatest reply ts.
+	if got, want := firstResult.PagesStreamed, 3; got != want {
+		t.Errorf("run one PagesStreamed = %d, want %d", got, want)
+	}
+	if got, want := firstResult.ThreadsFetched, 1; got != want {
+		t.Errorf("run one ThreadsFetched = %d, want %d (one fetch per thread walk, not per page)", got, want)
+	}
+	if got, want := firstResult.MessagesEmitted, len(wantRunOneTSs); got != want {
+		t.Errorf("run one MessagesEmitted = %d, want %d", got, want)
+	}
+	if got, want := firstResult.NewLastSeenTS, checkpointTS; got != want {
+		t.Errorf("run one NewLastSeenTS = %q, want %q (the greatest ts emitted)", got, want)
+	}
+	if got, want := firstResult.NewThreadLatest[parentTS], thirdReplyTS; got != want {
+		t.Errorf("run one NewThreadLatest[%s] = %q, want %q (the thread's greatest reply ts)", parentTS, got, want)
+	}
+	if !first.StateAdvanced {
+		t.Error("run one StateAdvanced = false, want true (the walk advanced the checkpoint)")
+	}
+	if got, want := store.Writes, 1; got != want {
+		t.Fatalf("run one store.Writes = %d, want %d (the fresh store's only write is run one's save)", got, want)
+	}
+
+	// The promoted state run two derives from: the greatest ts as the
+	// conversation's last_seen_ts and the thread's greatest reply ts as
+	// its Threads entry — the values the next run's oldest window and
+	// FR-007 floor read.
+	stateAfterFirst, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after run one: %v", err)
+	}
+	entry := stateAfterFirst.Conversations["C012ABC34D"]
+	if entry == nil {
+		t.Fatal("state after run one has no entry for C012ABC34D")
+	}
+	if got, want := entry.LastSeenTS, checkpointTS; got != want {
+		t.Errorf("LastSeenTS after run one = %q, want %q (promoted by run one's save)", got, want)
+	}
+	if got, want := entry.Threads[parentTS], thirdReplyTS; got != want {
+		t.Errorf("Threads[%s] after run one = %q, want %q (staged at the greatest reply ts)", parentTS, got, want)
+	}
+
+	// Run two: the same collector, client, and store with the emitter and
+	// clock swapped through the fields. The edit and the late reply land
+	// in the same walk — the interaction the isolated tests cannot show:
+	// the edited boundary message is re-observed at the checkpoint run one
+	// promoted, the re-check parent's floor is the thread entry run one
+	// staged, and the walk must route the first through FR-017's revision
+	// path and the second through FR-007's gate without crossing them.
+	secondEmitter := &FakeRecordEmitter{}
+	c.emitter = secondEmitter
+	c.now = func() time.Time { return secondInstant }
+	second, err := c.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run two Run() error = %v, want nil", err)
+	}
+	secondResult := second.Conversations[0]
+	if secondResult.Err != nil {
+		t.Fatalf("run two conversation err = %v, want nil", secondResult.Err)
+	}
+
+	// The window run two asked for is the checkpoint run one promoted.
+	runTwoHistoryCalls := client.HistoryCalls[3:]
+	if got, want := len(runTwoHistoryCalls), 1; got != want {
+		t.Fatalf("run two history calls = %d, want %d (the single re-serving page)", got, want)
+	}
+	if got, want := runTwoHistoryCalls[0].Oldest, checkpointTS; got != want {
+		t.Errorf("run two history call oldest = %q, want %q (the checkpoint run one promoted; FR-005)", got, want)
+	}
+
+	// FR-007's gate fired exactly once more: two replies calls fed run
+	// one's inline fetch, so the third is run two's re-check — for the
+	// same parent, with a fresh cursor.
+	if got, want := len(client.RepliesCalls), 3; got != want {
+		t.Fatalf("replies calls after run two = %d, want %d (run one's two inline pages plus run two's re-check)", got, want)
+	}
+	if got, want := client.RepliesCalls[2].ThreadTS, parentTS; got != want {
+		t.Errorf("run two replies call thread ts = %q, want %q (the re-check fetches the same parent)", got, want)
+	}
+	if got, want := client.RepliesCalls[2].Cursor, ""; got != want {
+		t.Errorf("run two replies call cursor = %q, want %q (a fresh thread walk)", got, want)
+	}
+
+	// Exactly two emissions: the edit revision and only the late reply.
+	// The floor holds the re-served old replies back — thirdReplyTS sits
+	// at the floor exactly — the parent echo never emits, and the
+	// re-served parent itself is unchanged history, skipped without
+	// emission.
+	wantRunTwoTSs := []string{boundaryTS, lateReplyTS}
+	if got := emittedTSs(secondEmitter); !slices.Equal(got, wantRunTwoTSs) {
+		t.Fatalf("run two emitted ts = %v, want %v (the edit revision and only the late reply)", got, wantRunTwoTSs)
+	}
+
+	// The revision, clause by clause (FR-017, SC-005): same ts, the
+	// content hash of the re-observed edited message — distinct from the
+	// pre-edit record run one emitted for that ts, so the dedup key
+	// appends — and a strictly newer collected_at at the injected
+	// instants.
+	revision := secondEmitter.Records[0]
+	var runOneBoundary *rawrecord.MessageRecord
+	for _, r := range firstEmitter.Records {
+		if r.TS == boundaryTS {
+			runOneBoundary = r
+		}
+	}
+	if runOneBoundary == nil {
+		t.Fatalf("run one emitted no record for %q; want the pre-edit boundary record to compare against", boundaryTS)
+	}
+	if got, want := revision.TS, boundaryTS; got != want {
+		t.Errorf("run two revision TS = %q, want %q (an edit keeps the original ts)", got, want)
+	}
+	if revision.Edited == nil {
+		t.Error("run two revision Edited = nil, want the observed edit metadata")
+	}
+	editedRaw, err := json.Marshal(edited)
+	if err != nil {
+		t.Fatalf("marshaling the edited message: %v", err)
+	}
+	wantHash, err := rawrecord.ContentHash(editedRaw)
+	if err != nil {
+		t.Fatalf("hashing the edited message: %v", err)
+	}
+	if got, want := revision.ContentSHA256, wantHash; got != want {
+		t.Errorf("run two revision ContentSHA256 = %s, want the hash of the edited message %s", got, want)
+	}
+	if got, want := revision.ContentSHA256, runOneBoundary.ContentSHA256; got == want {
+		t.Errorf("run two revision ContentSHA256 = run one record's %s, want a different hash (changed text means changed content)", want)
+	}
+	if got, want := revision.CollectedAt, "2026-12-04T11:00:00Z"; got != want {
+		t.Errorf("run two revision CollectedAt = %q, want %q (the injected second instant, RFC 3339)", got, want)
+	}
+	if revision.CollectedAt <= runOneBoundary.CollectedAt {
+		t.Errorf("run two revision CollectedAt = %q, want strictly newer than run one's %q (SC-005)", revision.CollectedAt, runOneBoundary.CollectedAt)
+	}
+
+	// The late reply: stamped with its parent's ts (SC-003), emitted
+	// beyond the floor that held its elders back.
+	lateReply := secondEmitter.Records[1]
+	if lateReply.ThreadTS == nil || *lateReply.ThreadTS != parentTS {
+		t.Errorf("run two late reply thread_ts = %v, want the parent ts %q (SC-003)", lateReply.ThreadTS, parentTS)
+	}
+
+	// The walk's counts: one re-check fetch, one page, and two emissions
+	// of which one is a revision.
+	if got, want := secondResult.EditsEmitted, 1; got != want {
+		t.Errorf("run two EditsEmitted = %d, want %d", got, want)
+	}
+	if got, want := secondResult.MessagesEmitted, 2; got != want {
+		t.Errorf("run two MessagesEmitted = %d, want %d (a revision is a MessageRecord emission too)", got, want)
+	}
+	if got, want := secondResult.ThreadsFetched, 1; got != want {
+		t.Errorf("run two ThreadsFetched = %d, want %d (the gated re-check fetch)", got, want)
+	}
+	if got, want := secondResult.PagesStreamed, 1; got != want {
+		t.Errorf("run two PagesStreamed = %d, want %d", got, want)
+	}
+
+	// The late reply sits below the checkpoint, so the checkpoint cannot
+	// move — NewLastSeenTS stays empty — while the thread's staging is
+	// still a save-worthy advancement (FR-019 keys on any advancement,
+	// not only checkpoint movement).
+	if got := secondResult.NewLastSeenTS; got != "" {
+		t.Errorf("run two NewLastSeenTS = %q, want empty (the late reply is below the checkpoint; only thread state advanced)", got)
+	}
+	if got, want := secondResult.NewThreadLatest[parentTS], lateReplyTS; got != want {
+		t.Errorf("run two NewThreadLatest[%s] = %q, want %q (advanced to the late reply's ts)", parentTS, got, want)
+	}
+	if !second.StateAdvanced {
+		t.Error("run two StateAdvanced = false, want true (thread-only advancement is still save-worthy)")
+	}
+	if got, want := store.Writes, 2; got != want {
+		t.Errorf("store.Writes after run two = %d, want %d (run one's save and run two's)", got, want)
+	}
+
+	// What the file would hold entering run three: the checkpoint and its
+	// diagnostic timestamp untouched — promoteConversation's empty
+	// last_seen_ts leaves the entry alone — and the thread's entry at the
+	// late reply's ts.
+	stateAfterSecond, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after run two: %v", err)
+	}
+	entry = stateAfterSecond.Conversations["C012ABC34D"]
+	if entry == nil {
+		t.Fatal("state after run two has no entry for C012ABC34D")
+	}
+	if got, want := entry.LastSeenTS, checkpointTS; got != want {
+		t.Errorf("LastSeenTS after run two = %q, want %q (thread-only advancement leaves the checkpoint)", got, want)
+	}
+	if got, want := entry.Threads[parentTS], lateReplyTS; got != want {
+		t.Errorf("Threads[%s] after run two = %q, want %q (advanced to the late reply's ts)", parentTS, got, want)
+	}
+
+	// Run three: the idempotent re-run (FR-019, SC-002) — the empty
+	// terminal page over an unchanged workspace. The state the file would
+	// hold is captured before the run so the after-run comparison is
+	// byte-level, the same in-memory form of the file comparison the
+	// IdempotentReRun test performs.
+	beforeThird, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() before run three: %v", err)
+	}
+	beforeBytes, err := json.Marshal(beforeThird)
+	if err != nil {
+		t.Fatalf("marshaling state before run three: %v", err)
+	}
+	repliesCallsBeforeThird := len(client.RepliesCalls)
+
+	thirdEmitter := &FakeRecordEmitter{}
+	c.emitter = thirdEmitter
+	c.now = func() time.Time { return thirdInstant }
+	third, err := c.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run three Run() error = %v, want nil", err)
+	}
+	thirdResult := third.Conversations[0]
+	if thirdResult.Err != nil {
+		t.Fatalf("run three conversation err = %v, want nil", thirdResult.Err)
+	}
+
+	if got := len(thirdEmitter.Records); got != 0 {
+		t.Errorf("run three emitted %d records, want 0 (the emitter is not invoked for any conversation)", got)
+	}
+	if got, want := thirdResult.PagesStreamed, 1; got != want {
+		t.Errorf("run three PagesStreamed = %d, want %d (one window probe; the empty terminal page ends the walk)", got, want)
+	}
+	if got, want := thirdResult.ThreadsFetched, 0; got != want {
+		t.Errorf("run three ThreadsFetched = %d, want %d (no parent surfaced on an empty page)", got, want)
+	}
+	if got, want := thirdResult.MessagesEmitted, 0; got != want {
+		t.Errorf("run three MessagesEmitted = %d, want %d", got, want)
+	}
+	if got := thirdResult.NewLastSeenTS; got != "" {
+		t.Errorf("run three NewLastSeenTS = %q, want empty (nothing advanced)", got)
+	}
+	if len(thirdResult.NewThreadLatest) != 0 {
+		t.Errorf("run three NewThreadLatest = %v, want none staged", thirdResult.NewThreadLatest)
+	}
+	if third.StateAdvanced {
+		t.Error("run three StateAdvanced = true, want false (no advancement means no save; FR-019)")
+	}
+	if got, want := store.Writes, 2; got != want {
+		t.Errorf("store.Writes after run three = %d, want %d (run three must not call Save)", got, want)
+	}
+	if got, want := len(client.RepliesCalls), repliesCallsBeforeThird; got != want {
+		t.Errorf("replies calls after run three = %d, want %d (no thread work on an empty window)", got, want)
+	}
+
+	// The window run three asked for is the unchanged checkpoint — run
+	// two's thread-only advancement moved the floor, not the boundary.
+	runThreeHistoryCalls := client.HistoryCalls[4:]
+	if got, want := len(runThreeHistoryCalls), 1; got != want {
+		t.Fatalf("run three history calls = %d, want %d", got, want)
+	}
+	if got, want := runThreeHistoryCalls[0].Oldest, checkpointTS; got != want {
+		t.Errorf("run three history call oldest = %q, want %q (the checkpoint run one promoted and run two left alone)", got, want)
+	}
+
+	// SC-002's byte-equality clause: the state the file would hold is
+	// unchanged across run three.
+	afterThird, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after run three: %v", err)
+	}
+	afterBytes, err := json.Marshal(afterThird)
+	if err != nil {
+		t.Fatalf("marshaling state after run three: %v", err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Errorf("state bytes changed across run three: before %s, after %s", beforeBytes, afterBytes)
+	}
+}
+
 func TestCollect_AuthorlessDeletion_FailsConstruction(t *testing.T) {
 	// The raw-record schema requires a non-empty user on every complete
 	// record, and a deletion broadcast carries no author of its own —
