@@ -408,6 +408,92 @@ func buildServerConfig(flags initFlags, existing *config.Settings) (*config.Serv
 	return built, nil
 }
 
+// ---------------------------------------------------------------------------
+// T017: init merge semantics
+// ---------------------------------------------------------------------------
+
+// mergeSettings is init's merge step (T017, FR-004/FR-005/FR-006,
+// contracts/cli.md §1.5, research.md Decision 7): it splices the freshly
+// built role section — buildCollectorConfig's (T015) or buildServerConfig's
+// (T016) output — into the loaded settings and returns the merged Settings
+// for atomicWriteSettings (T018) to persist. The merge is
+// preserve-and-replace, never a rebuild:
+//
+//   - existing is what config.LoadSettings produced: tolerant of legacy
+//     keys (each stale key loads as a warning, never an error) and
+//     defaulted when the file is missing, so the merge starts from the
+//     file's real typed contents — and because only this struct-constructed
+//     result is ever marshaled, a legacy plaintext key such as
+//     slackBotToken cannot survive into the written file. A load error MUST
+//     abort before the merge (FR-004: init never merges from
+//     silently-degraded defaults over a file it could not read); that gate
+//     lives in the runInit wiring (T021), which is why a nil existing is
+//     rejected here rather than quietly defaulted.
+//   - merged := *existing copies the top-level Settings by value, so every
+//     non-role field — slackWorkspaceUrl, logLevel, and the optional
+//     ollama section — survives the merge untouched.
+//   - Only the chosen role's pointer is replaced. The inactive role's
+//     pointer is carried over by the copy, byte-equal: the merged file
+//     re-marshals the exact section the loader produced — never a rebuilt
+//     or re-defaulted copy — so what init last wrote for the inactive role
+//     is exactly what it writes again (FR-004's inactive-section
+//     preservation rule; the T010 contract checks it on the raw JSON).
+//   - merged.Validate() runs before any write (FR-004/FR-006): a merge
+//     that would produce settings the loader itself would reject returns
+//     the validation error and no Settings, so the existing file stays
+//     byte-identical. This is the second gate — the T015/T016 builders
+//     already validated each built section in isolation; this one
+//     validates the combined result, preserved sections included.
+//
+// Dual-role hosts require two invocations per the spec Clarifications:
+// `get-out init --role collector` and then `get-out init --role server`
+// (either order) — each run merges exactly one section, and no single-run
+// dual-role flag is offered.
+//
+// newSection arrives as any because the two builders return distinct
+// section types; role selects which pointer type is required, and a nil or
+// mistyped section is rejected with the received type named — merging a
+// nil section would silently drop the role from settings.json, which no
+// init path may do.
+func mergeSettings(existing *config.Settings, role string, newSection any) (*config.Settings, error) {
+	if existing == nil {
+		return nil, fmt.Errorf("existing settings must not be nil: load settings.json via config.LoadSettings and abort on a load error before merging (FR-004)")
+	}
+
+	// Copy the top-level Settings by value: every non-role field and the
+	// inactive role's pointer carry over untouched, and only the chosen
+	// role's pointer is replaced below. The caller's existing is never
+	// written through — the builders' snapshot-by-value discipline
+	// (T015/T016) keeps it that way on the way in.
+	merged := *existing
+
+	switch role {
+	case initRoleCollector:
+		section, ok := newSection.(*config.CollectorConfig)
+		if !ok || section == nil {
+			return nil, fmt.Errorf("role %s requires a non-nil *config.CollectorConfig section, got %T", role, newSection)
+		}
+		merged.Collector = section
+	case initRoleServer:
+		section, ok := newSection.(*config.ServerConfig)
+		if !ok || section == nil {
+			return nil, fmt.Errorf("role %s requires a non-nil *config.ServerConfig section, got %T", role, newSection)
+		}
+		merged.Server = section
+	default:
+		return nil, fmt.Errorf("invalid role %q: must be %s or %s", role, initRoleCollector, initRoleServer)
+	}
+
+	// FR-004/FR-006: the merged Settings validates before any write. The
+	// wrapped error keeps the validator's field prefix
+	// (collector.ingestEndpoint: ...) for the contracts/cli.md §1.6 error
+	// shape.
+	if err := merged.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid merged settings: %w", err)
+	}
+	return &merged, nil
+}
+
 func runInit(cmd *cobra.Command, args []string) error {
 	newDir := configDir
 

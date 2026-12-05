@@ -2652,6 +2652,341 @@ func TestBuildServerConfig_DoesNotMutateExisting(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// T017 (specs/007-v2-cli-roles): US1 merge semantics — preserve-and-replace
+// splice of one role section into the loaded settings
+// ---------------------------------------------------------------------------
+
+// TestMergeSettings_ReplacesChosenRoleAndPreservesInactive covers the T017
+// merge decision table in isolation (AP-003: the loaded settings and the
+// built section are injected, so the merge is testable without the command
+// path that wires it in T021 — the T009-T012 command-path cases stay the
+// end-to-end contract and turn green as T018-T022 land). Every case pins
+// the FR-004 preserve-and-replace rule at the pointer level the merge
+// actually operates on: the chosen role's pointer becomes the built
+// section, the inactive role's pointer stays the loaded one (nil stays
+// nil), and the top-level fields — slackWorkspaceUrl, logLevel, and the
+// optional ollama section — survive the merge untouched.
+func TestMergeSettings_ReplacesChosenRoleAndPreservesInactive(t *testing.T) {
+	t.Parallel()
+
+	// Seed values shared by the cases. Every field is non-default so a
+	// merge that rebuilt sections from defaults (or clobbered the
+	// inactive role) fails the assertion instead of passing by
+	// coincidence.
+	const (
+		workspace = "https://myteam.slack.com"
+		logLevel  = "DEBUG"
+		endpointA = "https://ingest.example.invalid"
+		endpointB = "https://ingest-b.example.invalid/push"
+		sshKeep   = "jay@lap1:2222"
+		stateKeep = "/srv/get-out/collector-state"
+		dataKeep  = "/srv/get-out/data"
+		bindKeep  = "localhost:9443"
+	)
+
+	dualRole := &config.Settings{
+		SlackWorkspaceURL: workspace,
+		LogLevel:          logLevel,
+		Ollama:            &config.OllamaConfig{Enabled: true, Endpoint: "http://localhost:11434", Model: "granite-guardian:8b"},
+		Collector:         &config.CollectorConfig{IngestEndpoint: endpointA, SSHTarget: sshKeep, StateDir: stateKeep},
+		Server:            &config.ServerConfig{DataDir: dataKeep, IngestBind: bindKeep},
+	}
+	newCollector := &config.CollectorConfig{IngestEndpoint: endpointB, SSHTarget: "archive-1.example.com", StateDir: "/srv/state-b"}
+	newServer := &config.ServerConfig{DataDir: "/srv/data-b", IngestBind: "127.0.0.1:9001", MCPAccessConfig: "/srv/mcp-b.json"}
+
+	tests := []struct {
+		// name identifies the case in test output.
+		name string
+		// role is the role whose section this merge replaces.
+		role string
+		// existing is the loaded settings the merge splices into; a nil
+		// role section models a host where that role is absent.
+		existing *config.Settings
+		// newSection is the freshly built section for role.
+		newSection any
+	}{
+		{
+			name:       "collector merge onto a dual-role file replaces only the collector pointer",
+			role:       initRoleCollector,
+			existing:   dualRole,
+			newSection: newCollector,
+		},
+		{
+			name:       "server merge onto a dual-role file replaces only the server pointer",
+			role:       initRoleServer,
+			existing:   dualRole,
+			newSection: newServer,
+		},
+		{
+			name:       "collector merge onto a server-only file adds the collector and preserves the server",
+			role:       initRoleCollector,
+			existing:   &config.Settings{SlackWorkspaceURL: workspace, Server: &config.ServerConfig{DataDir: dataKeep, IngestBind: bindKeep}},
+			newSection: newCollector,
+		},
+		{
+			name:       "server merge onto fresh defaults adds the only section",
+			role:       initRoleServer,
+			existing:   config.DefaultSettings(),
+			newSection: newServer,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Top-level snapshot: the merge must never write through the
+			// caller's settings (the T015/T016 builders guarantee the same
+			// on the way in; FR-004's preserve semantics hold end to end).
+			existingBefore := *tt.existing
+
+			merged, err := mergeSettings(tt.existing, tt.role, tt.newSection)
+			if err != nil {
+				t.Fatalf("mergeSettings(%s) error = %v, want nil", tt.role, err)
+			}
+			if merged == nil {
+				t.Fatal("mergeSettings returned nil settings with a nil error")
+			}
+
+			switch tt.role {
+			case initRoleCollector:
+				built := tt.newSection.(*config.CollectorConfig)
+				if merged.Collector != built {
+					t.Errorf("merged collector pointer is not the built section — the merge must replace the chosen role's pointer wholesale (FR-004)")
+				}
+				if merged.Server != tt.existing.Server {
+					t.Errorf("merged server pointer changed across a collector merge — the inactive role's pointer must be preserved (FR-004)")
+				}
+			case initRoleServer:
+				built := tt.newSection.(*config.ServerConfig)
+				if merged.Server != built {
+					t.Errorf("merged server pointer is not the built section — the merge must replace the chosen role's pointer wholesale (FR-004)")
+				}
+				if merged.Collector != tt.existing.Collector {
+					t.Errorf("merged collector pointer changed across a server merge — the inactive role's pointer must be preserved (FR-004)")
+				}
+			}
+
+			// Top-level fields survive the merge by value copy.
+			if merged.SlackWorkspaceURL != tt.existing.SlackWorkspaceURL {
+				t.Errorf("slackWorkspaceUrl = %q after the merge, want the loaded %q", merged.SlackWorkspaceURL, tt.existing.SlackWorkspaceURL)
+			}
+			if merged.LogLevel != tt.existing.LogLevel {
+				t.Errorf("logLevel = %q after the merge, want the loaded %q", merged.LogLevel, tt.existing.LogLevel)
+			}
+			if merged.Ollama != tt.existing.Ollama {
+				t.Errorf("ollama section pointer changed across the merge — the optional filter config must survive role merges untouched")
+			}
+
+			// The caller's settings are never mutated.
+			if *tt.existing != existingBefore {
+				t.Errorf("merge mutated the existing settings: got %+v, want %+v (the merge must receive the caller's settings intact, FR-004)", *tt.existing, existingBefore)
+			}
+		})
+	}
+}
+
+// TestMergeSettings_InactiveSectionMarshalsByteEqual pins FR-004's
+// byte-equal preservation at the serialization level the T010 contract
+// checks on the raw file: because the merge carries the inactive role's
+// pointer over unchanged, marshaling the merged settings reproduces the
+// inactive section's JSON byte-for-byte — the property that makes a server
+// add a no-op for the collector section init wrote last run. The chosen
+// role's section must differ, proving the splice actually landed.
+func TestMergeSettings_InactiveSectionMarshalsByteEqual(t *testing.T) {
+	t.Parallel()
+
+	existing := &config.Settings{
+		SlackWorkspaceURL: "https://myteam.slack.com",
+		Collector:         &config.CollectorConfig{IngestEndpoint: "https://ingest.example.invalid", SSHTarget: "jay@lap1:2222", StateDir: "/srv/get-out/collector-state"},
+		Server:            &config.ServerConfig{DataDir: "/srv/get-out/data", IngestBind: "localhost:9443", MCPAccessConfig: "/srv/get-out/mcp-access.json"},
+	}
+	before, err := json.Marshal(existing)
+	if err != nil {
+		t.Fatalf("json.Marshal(existing) error: %v", err)
+	}
+
+	merged, err := mergeSettings(existing, initRoleCollector, &config.CollectorConfig{
+		IngestEndpoint: "https://ingest-b.example.invalid/push",
+		SSHTarget:      "archive-1.example.com",
+		StateDir:       "/srv/state-b",
+	})
+	if err != nil {
+		t.Fatalf("mergeSettings(collector) error = %v, want nil", err)
+	}
+	after, err := json.Marshal(merged)
+	if err != nil {
+		t.Fatalf("json.Marshal(merged) error: %v", err)
+	}
+
+	if got, want := string(sectionRaw(t, after, "server")), string(sectionRaw(t, before, "server")); got != want {
+		t.Errorf("inactive server section changed across the collector merge (FR-004 byte-equal preservation):\nbefore: %s\nafter:  %s", want, got)
+	}
+	if string(sectionRaw(t, after, "collector")) == string(sectionRaw(t, before, "collector")) {
+		t.Errorf("collector section is unchanged across a collector merge — the built section must replace it:\n%s", sectionRaw(t, after, "collector"))
+	}
+}
+
+// TestMergeSettings_ValidatesMergedBeforeWrite covers the FR-004/FR-006
+// write gate: mergeSettings validates the merged Settings — chosen and
+// preserved sections together — and returns no Settings on failure, so a
+// blocked merge leaves the caller nothing to write and the existing file
+// byte-identical. The first two cases are sections the T015/T016 builders
+// would already have rejected (defense in depth: the merge does not trust
+// its callers); the third proves the merged gate sees the preserved
+// section too — an invalid inactive section blocks an otherwise valid
+// merge, exactly the combined-shape check the builders' isolated
+// Settings{one section} validation cannot make.
+func TestMergeSettings_ValidatesMergedBeforeWrite(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		// name identifies the case in test output.
+		name string
+		// role is the role whose section this merge replaces.
+		role string
+		// existing is the loaded settings the merge splices into.
+		existing *config.Settings
+		// newSection is the freshly built section for role.
+		newSection any
+		// wantErrParts are the substrings the returned error must carry:
+		// the §1.6 field prefix plus the violated rule keyword.
+		wantErrParts []string
+	}{
+		{
+			name:         "traversing state dir in the built section is rejected with the field prefix",
+			role:         initRoleCollector,
+			existing:     config.DefaultSettings(),
+			newSection:   &config.CollectorConfig{IngestEndpoint: "https://ingest.example.invalid", SSHTarget: "lap1", StateDir: "../escape"},
+			wantErrParts: []string{"collector.stateDir", `contains a ".." path segment`},
+		},
+		{
+			name:         "non-loopback bind in the built section is rejected with the field prefix",
+			role:         initRoleServer,
+			existing:     config.DefaultSettings(),
+			newSection:   &config.ServerConfig{DataDir: "/srv/data", IngestBind: "0.0.0.0:8080"},
+			wantErrParts: []string{"server.ingestBind", "loopback"},
+		},
+		{
+			name:         "invalid inactive server section blocks an otherwise valid collector merge",
+			role:         initRoleCollector,
+			existing:     &config.Settings{Server: &config.ServerConfig{DataDir: "/srv/data", IngestBind: "0.0.0.0:8080"}},
+			newSection:   &config.CollectorConfig{IngestEndpoint: "https://ingest.example.invalid", SSHTarget: "lap1", StateDir: "/srv/state"},
+			wantErrParts: []string{"server.ingestBind", "loopback"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			merged, err := mergeSettings(tt.existing, tt.role, tt.newSection)
+			if err == nil {
+				t.Fatalf("mergeSettings(%s) succeeded; the merged settings must fail Settings.Validate before any write (FR-004/FR-006)", tt.role)
+			}
+			for _, part := range tt.wantErrParts {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("mergeSettings error = %q, want it to name %q (contracts/cli.md §1.6 error contract)", err.Error(), part)
+				}
+			}
+			if merged != nil {
+				t.Errorf("mergeSettings returned settings alongside the error; a rejected merge must return nil so no write can happen (FR-006)")
+			}
+		})
+	}
+}
+
+// TestMergeSettings_RejectsInvalidInvocations covers the merge's own
+// invocation guards — misuse the T021 wiring must never produce, made loud
+// instead of silent: an unknown role, a section of the wrong type for the
+// role, a nil section (which would silently drop the role from
+// settings.json), and a nil existing (which in the wired flow can only
+// mean the caller skipped FR-004's load-error gate). Every case asserts
+// the error names what was received and that no merged Settings escapes.
+func TestMergeSettings_RejectsInvalidInvocations(t *testing.T) {
+	t.Parallel()
+
+	validCollector := &config.CollectorConfig{IngestEndpoint: "https://ingest.example.invalid", SSHTarget: "lap1", StateDir: "/srv/state"}
+	validServer := &config.ServerConfig{DataDir: "/srv/data", IngestBind: "127.0.0.1:8080"}
+
+	tests := []struct {
+		// name identifies the case in test output.
+		name string
+		// role is passed to mergeSettings verbatim.
+		role string
+		// existing is passed to mergeSettings verbatim.
+		existing *config.Settings
+		// newSection is passed to mergeSettings verbatim.
+		newSection any
+		// wantErrParts are the substrings the returned error must carry.
+		wantErrParts []string
+	}{
+		{
+			name:         "unknown role names the allowed values",
+			role:         "both",
+			existing:     config.DefaultSettings(),
+			newSection:   validCollector,
+			wantErrParts: []string{"invalid role", "must be collector or server"},
+		},
+		{
+			name:         "empty role names the allowed values",
+			role:         "",
+			existing:     config.DefaultSettings(),
+			newSection:   validCollector,
+			wantErrParts: []string{"invalid role", "must be collector or server"},
+		},
+		{
+			name:         "server section under the collector role names the received type",
+			role:         initRoleCollector,
+			existing:     config.DefaultSettings(),
+			newSection:   validServer,
+			wantErrParts: []string{"non-nil *config.CollectorConfig", "*config.ServerConfig"},
+		},
+		{
+			name:         "collector section under the server role names the received type",
+			role:         initRoleServer,
+			existing:     config.DefaultSettings(),
+			newSection:   validCollector,
+			wantErrParts: []string{"non-nil *config.ServerConfig", "*config.CollectorConfig"},
+		},
+		{
+			name:         "nil section for the collector role is rejected",
+			role:         initRoleCollector,
+			existing:     config.DefaultSettings(),
+			newSection:   nil,
+			wantErrParts: []string{"non-nil", "<nil>"},
+		},
+		{
+			name:         "typed-nil collector section is rejected so the role cannot be dropped",
+			role:         initRoleCollector,
+			existing:     config.DefaultSettings(),
+			newSection:   (*config.CollectorConfig)(nil),
+			wantErrParts: []string{"non-nil", "got *config.CollectorConfig"},
+		},
+		{
+			name:         "nil existing is rejected as a skipped load gate",
+			role:         initRoleCollector,
+			existing:     nil,
+			newSection:   validCollector,
+			wantErrParts: []string{"existing settings must not be nil", "FR-004"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			merged, err := mergeSettings(tt.existing, tt.role, tt.newSection)
+			if err == nil {
+				t.Fatalf("mergeSettings(%q) succeeded; the invocation must be rejected", tt.role)
+			}
+			for _, part := range tt.wantErrParts {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("mergeSettings error = %q, want it to name %q", err.Error(), part)
+				}
+			}
+			if merged != nil {
+				t.Errorf("mergeSettings returned settings alongside the error; a rejected merge must return nil so no write can happen (FR-006)")
+			}
+		})
+	}
+}
+
 // TestCheckChrome_Reachable covers checkChrome's passing path: a live HTTP
 // server on 127.0.0.1 counts as a reachable Chrome debug port.
 func TestCheckChrome_Reachable(t *testing.T) {
