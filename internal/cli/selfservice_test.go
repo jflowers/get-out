@@ -1221,7 +1221,9 @@ func TestRunDoctor(t *testing.T) {
 // hermetic environment: temp HOME (so the ~/.config/get-out migration path is
 // skipped), temp config dir, non-TTY stdin (go test runs without a terminal,
 // so isTerminal() reports false and init's secret migration runs
-// non-interactively), and a file-backed secret store. Verifies the Phase 0
+// non-interactively), a file-backed secret store, and --role collector (the
+// T014 guard rejects a role-less non-TTY run per spec Edge Case 1, so the
+// scaffolding contract rides a valid invocation). Verifies the Phase 0
 // contract: starter files scaffolded, no orphaned Drive credentials created
 // or auto-deleted.
 func TestRunInit_Phase0ScaffoldsConfigDir(t *testing.T) {
@@ -1234,6 +1236,14 @@ func TestRunInit_Phase0ScaffoldsConfigDir(t *testing.T) {
 	secretStore = &secrets.FileStore{ConfigDir: dir}
 	secretBackend = secrets.BackendFile
 	t.Cleanup(func() { secretStore, secretBackend = origStore, origBackend })
+
+	// T014: a role-less init on non-interactive stdin is now a guard error
+	// (spec Edge Case 1), so the Phase 0 scaffolding contract rides a valid
+	// invocation — --role collector, assigned exactly as cobra's StringVar
+	// parsing would assign it. The cleanup restore keeps the case
+	// order-independent (Go pack TC-010).
+	initFlagValues.Role = initRoleCollector
+	t.Cleanup(func() { initFlagValues.Role = "" })
 
 	if err := runInit(initCmd, nil); err != nil {
 		t.Fatalf("runInit() error = %v, want nil", err)
@@ -2101,6 +2111,216 @@ func TestRunInit_NonInteractiveGuardFailsWithoutPartialWrite(t *testing.T) {
 			}
 			if len(lingering) > 0 {
 				t.Errorf("failed init left files in the config dir (%v); tmp and partial writes must be cleaned up and no file written (FR-006, contracts/cli.md §1.4/§1.7)", lingering)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// T014 (specs/007-v2-cli-roles): US1 role validation — guard decision table
+// and command-path atomicity
+// ---------------------------------------------------------------------------
+
+// TestValidateInitInvocation covers the T014 guard's decision table in
+// isolation (AP-003: TTY detection and flag values are injected, so the
+// guard is testable without a terminal or the command path). wantErr pins
+// the exact message — contracts/cli.md §1.4 requires exact wording for the
+// missing-role error, and the remaining messages are this task's contract
+// surface for the §1.2 error-not-ignore choice documented on
+// validateInitInvocation.
+func TestValidateInitInvocation(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name        string
+		flags       initFlags
+		interactive bool
+		wantErr     string // exact expected error text; "" expects success
+	}{
+		{
+			name:        "missing role on non-interactive stdin uses the exact required wording",
+			interactive: false,
+			wantErr:     "--role collector|server is required in non-interactive mode",
+		},
+		{
+			name:        "missing role on a TTY defers selection to the interactive flow",
+			interactive: true,
+		},
+		{
+			name: "collector with its own flags and the common flag passes",
+			flags: initFlags{
+				Role:              initRoleCollector,
+				SlackWorkspaceURL: "https://app.slack.com",
+				IngestEndpoint:    "https://ingest.example.invalid",
+				SSHTarget:         "lap1",
+				StateDir:          "/tmp/state",
+			},
+		},
+		{
+			name: "server with its own flags and the common flag passes",
+			flags: initFlags{
+				Role:              initRoleServer,
+				SlackWorkspaceURL: "https://app.slack.com",
+				DataDir:           "/tmp/data",
+				IngestBind:        "127.0.0.1:8080",
+				MCPAccessConfig:   "/tmp/mcp.json",
+			},
+		},
+		{
+			name:    "invalid role value names the allowed values",
+			flags:   initFlags{Role: "workstation"},
+			wantErr: `invalid --role value "workstation": must be collector or server`,
+		},
+		{
+			name:    "role value is case-sensitive",
+			flags:   initFlags{Role: "Collector"},
+			wantErr: `invalid --role value "Collector": must be collector or server`,
+		},
+		{
+			name:        "invalid role value on a TTY still fails",
+			flags:       initFlags{Role: "workstation"},
+			interactive: true,
+			wantErr:     `invalid --role value "workstation": must be collector or server`,
+		},
+		{
+			name:    "server-only --ingest-bind with collector names the mismatch",
+			flags:   initFlags{Role: initRoleCollector, IngestBind: "127.0.0.1:8080"},
+			wantErr: "--ingest-bind is a server-only flag and cannot be combined with --role collector (remove the flag or re-run with --role server)",
+		},
+		{
+			name:    "server-only --data-dir with collector names the mismatch",
+			flags:   initFlags{Role: initRoleCollector, DataDir: "/tmp/data"},
+			wantErr: "--data-dir is a server-only flag and cannot be combined with --role collector (remove the flag or re-run with --role server)",
+		},
+		{
+			name:    "server-only --mcp-config with collector names the mismatch",
+			flags:   initFlags{Role: initRoleCollector, MCPAccessConfig: "/tmp/mcp.json"},
+			wantErr: "--mcp-config is a server-only flag and cannot be combined with --role collector (remove the flag or re-run with --role server)",
+		},
+		{
+			name:    "collector-only --ingest-endpoint with server names the mismatch",
+			flags:   initFlags{Role: initRoleServer, IngestEndpoint: "https://ingest.example.invalid"},
+			wantErr: "--ingest-endpoint is a collector-only flag and cannot be combined with --role server (remove the flag or re-run with --role collector)",
+		},
+		{
+			name:    "collector-only --ssh-target with server names the mismatch",
+			flags:   initFlags{Role: initRoleServer, SSHTarget: "lap1"},
+			wantErr: "--ssh-target is a collector-only flag and cannot be combined with --role server (remove the flag or re-run with --role collector)",
+		},
+		{
+			name:    "collector-only --state-dir with server names the mismatch",
+			flags:   initFlags{Role: initRoleServer, StateDir: "/tmp/state"},
+			wantErr: "--state-dir is a collector-only flag and cannot be combined with --role server (remove the flag or re-run with --role collector)",
+		},
+		{
+			name: "explicitly empty role-inactive flag behaves like an omitted one",
+			flags: initFlags{
+				Role:       initRoleCollector,
+				IngestBind: "", // §1.4: --ingest-bind "" with collector is not a mismatch
+				SSHTarget:  "lap1",
+			},
+		},
+		{
+			name:        "role-flag mismatch on a TTY still fails",
+			flags:       initFlags{Role: initRoleServer, IngestEndpoint: "https://ingest.example.invalid"},
+			interactive: true,
+			wantErr:     "--ingest-endpoint is a collector-only flag and cannot be combined with --role server (remove the flag or re-run with --role collector)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateInitInvocation(tt.flags, tt.interactive)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("validateInitInvocation(%+v, interactive=%t) error = %q, want nil", tt.flags, tt.interactive, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("validateInitInvocation(%+v, interactive=%t) = nil, want error %q", tt.flags, tt.interactive, tt.wantErr)
+			}
+			if err.Error() != tt.wantErr {
+				t.Errorf("validateInitInvocation error = %q, want exactly %q", err.Error(), tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestIsTerminal_NotATerminalUnderGoTest pins the /dev/null regression that
+// made isTerminal() report true under every `go test` run: exec gives test
+// binaries /dev/null as stdin (verified empirically: plain runs, piped
+// stdin, and PTY parents all yield /dev/null in the binary), and /dev/null
+// is a character device — so the old ModeCharDevice-only check called it a
+// terminal. A /dev/null stdin is the scripted non-interactive mode the T014
+// guard exists for (contracts/cli.md §1.4); if this test fails, the guard
+// is bypassed for `get-out init < /dev/null`. Nothing in this package ever
+// reassigns os.Stdin, so the concurrent read is race-free.
+func TestIsTerminal_NotATerminalUnderGoTest(t *testing.T) {
+	t.Parallel()
+	if isTerminal() {
+		t.Error("isTerminal() = true under go test; stdin is /dev/null — a character device but not a TTY — so the T014 non-interactive guard would be bypassed (contracts/cli.md §1.4)")
+	}
+}
+
+// TestRunInit_RoleValidationFailsWithoutPartialWrite covers the command-path
+// half of T014: role validation failures through the real cobra path error
+// before any write, so a role-inactive flag value is never persisted into
+// the wrong section — nothing is persisted at all, exactly the T012
+// directory contract, because the guard runs before scaffoldConfigDir and
+// every other write.
+func TestRunInit_RoleValidationFailsWithoutPartialWrite(t *testing.T) {
+	tests := []struct {
+		name         string
+		args         []string
+		wantErrParts []string
+	}{
+		{
+			name:         "server-only bind with collector role names the mismatch",
+			args:         []string{"--role", initRoleCollector, "--ingest-bind", "127.0.0.1:8080"},
+			wantErrParts: []string{"--ingest-bind", "server-only", "--role collector"},
+		},
+		{
+			name:         "collector-only endpoint with server role names the mismatch",
+			args:         []string{"--role", initRoleServer, "--ingest-endpoint", "https://ingest.example.invalid"},
+			wantErrParts: []string{"--ingest-endpoint", "collector-only", "--role server"},
+		},
+		{
+			name:         "invalid role value names the allowed values",
+			args:         []string{"--role", "workstation"},
+			wantErrParts: []string{"invalid --role value", "must be collector or server"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// No t.Parallel: the case drives package-level cobra/flag state
+			// (configDir, noKeyring, rootCmd args) restored via t.Cleanup —
+			// the same sequential discipline withConfigDir follows.
+			dir := t.TempDir()
+
+			err := executeInitCommand(t, dir, tt.args...)
+			if err == nil {
+				t.Fatalf("init with args %v succeeded; role validation must fail this invocation before any write (contracts/cli.md §1.2, FR-006)", tt.args)
+			}
+			for _, part := range tt.wantErrParts {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("init error = %q, want it to name %q (contracts/cli.md §1.2 error contract)", err.Error(), part)
+				}
+			}
+
+			// Atomicity (FR-006, contracts/cli.md §1.2/§1.7): the failed
+			// run writes nothing — no settings.json, no scaffolded starter,
+			// no *.tmp artifact — so the mismatched value cannot leak into
+			// the wrong section.
+			entries, readErr := os.ReadDir(dir)
+			if readErr != nil {
+				t.Fatalf("os.ReadDir(config dir) error: %v", readErr)
+			}
+			var lingering []string
+			for _, e := range entries {
+				lingering = append(lingering, e.Name())
+			}
+			if len(lingering) > 0 {
+				t.Errorf("failed init left files in the config dir (%v); role validation must reject before any write (FR-006, contracts/cli.md §1.2)", lingering)
 			}
 		})
 	}

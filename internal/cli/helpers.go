@@ -26,12 +26,29 @@ func truncateURL(url string) string {
 
 // isTerminal returns true when stdin is a real TTY (interactive terminal).
 // Used to decide whether to show spinners and interactive prompts.
+//
+// ModeCharDevice alone is not sufficient: /dev/null is also a character
+// device, and it is exactly what scripts, cron jobs, and — critically —
+// `go test` (exec.Cmd with nil Stdin) attach to stdin. A /dev/null stdin is
+// not interactive, so it is excluded by identity (os.SameFile against
+// os.DevNull) before the char-device check can report true. Without this,
+// `get-out init < /dev/null` would bypass the T014 non-interactive --role
+// guard (contracts/cli.md §1.4, spec Edge Case 1) and the T012 missing-role
+// case could never pass under go test. Pipes and regular files remain
+// non-terminals via the ModeCharDevice check; real TTYs (ptys, /dev/tty)
+// are character devices distinct from /dev/null and still report true.
 func isTerminal() bool {
 	fi, err := os.Stdin.Stat()
 	if err != nil {
 		return false
 	}
-	return (fi.Mode() & os.ModeCharDevice) != 0
+	if (fi.Mode() & os.ModeCharDevice) == 0 {
+		return false
+	}
+	if null, err := os.Stat(os.DevNull); err == nil && os.SameFile(fi, null) {
+		return false
+	}
+	return true
 }
 
 // hasTraversalSegments reports whether any segment of p is exactly "..": the
