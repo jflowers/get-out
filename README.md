@@ -275,9 +275,18 @@ get-out collect
 
 # Or point at a specific config directory
 ./get-out collect --config ./config
+
+# Re-stream from oldest (ignores stored checkpoint, ingest dedups)
+get-out collect --full
+
+# Only one conversation
+get-out collect --conversation C04KFBJTDJR
+
+# Compose
+get-out collect --full --conversation C04KFBJTDJR
 ```
 
-Each pass streams message history, thread replies, and user profiles through the existing Chrome session (`setup-browser` must have run first), appends raw records under `<configDir>/raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl`, prints a per-conversation summary to stdout (failures to stderr), and advances the checkpoint atomically only when something was collected. A re-run with no new activity emits no records and leaves the checkpoint byte-equal.
+Each pass loads scope, extracts Slack credentials from the Chrome session (`setup-browser` must have run first), streams history pages and inline thread replies (FR-003) with `oldest` bound from `collector-state.json`, classifies through Granite Guardian and redacts sensitive text (FR-004), opens or reuses an SSH local forward to lap1 (`collector.sshTarget`, `collector.ingestEndpoint` from `settings.json`), POSTs batches to the ingest receiver, and advances the checkpoint atomically only after the ingest acks (FR-009/FR-010). When `collector.ingestEndpoint` is configured, M1's only durable artifact is `collector-state.json`; records live durably on lap1 after ack (raw/ tree on M1 retired, FR-019). When the endpoint is absent (tests / pre-v2), the legacy raw/ tree path is used. A re-run with no new activity emits no records and leaves the checkpoint byte-equal.
 
 Example output:
 
@@ -289,7 +298,18 @@ collect: users refreshed: 12 checked, 1 updated
 collect: run complete — 3421 records, state advanced
 ```
 
-Exit codes: `0` on success or partial success (at least one conversation succeeded); non-zero only when the scope is missing, the state file is corrupt, or every conversation failed — safe to schedule.
+Exit codes (FR-015, stable for launchd alerting):
+
+| Code | Meaning |
+|------|---------|
+| 0 | Success or empty no-new-data |
+| 2 | Bad flags or unknown `--conversation` ID |
+| 3 | Missing scope, corrupt state, or unconfigured `collector.ingestEndpoint` |
+| 4 | Slack auth / session expired |
+| 5 | Lap1/transport unreachable (tunnel or ingest 5xx/413) |
+| 6 | Ollama/classifier down |
+| 7 | Partial success (≥1 conversation succeeded, ≥1 failed non-auth) |
+| 1 | Unexpected |
 
 #### Collector state file
 
@@ -350,20 +370,23 @@ A missing state file is the healthy pre-collect state; a corrupt one is a warnin
 --debug              Enable debug output
 ```
 
-### Export Flags (removed in #19)
+### Collect Flags
 
-> All export flags removed with `export` command. `collect` takes no command-specific flags — it uses the global `--config` flag above.
+`collect` takes two command-specific flags, composable with each other and with the global flags above:
+
+```text
+--full               Re-stream from the oldest message, ignoring the stored checkpoint (FR-012)
+--conversation id    Restrict the pass to one conversation already in scope (FR-013)
+```
+
+Combined, `--full --conversation <id>` re-streams exactly that one conversation from oldest (FR-014).
 
 
 ## Output Structure
 
-Collected messages land in a day-bucketed local archive under the config directory:
+When `collector.ingestEndpoint` is configured (M1 → lap1), the only durable artifact on M1 is `<configDir>/collector-state.json` (0600, atomic rename); records are POSTed as bare JSON arrays to `https://lap1/ingest` over the SSH forward and land durably on lap1 as `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` (0600 files, 0700 dirs, O_APPEND+fsync, per-file lock). A re-run with no new data POSTs nothing and leaves state byte-equal; an interrupted POST leaves state unadvanced for the affected conversations (FR-009/FR-010), so resume replays without loss and the ingest dedups by `DedupKey` without duplicates. When `collector.ingestEndpoint` is absent (tests/pre-v2), the legacy `<configDir>/raw/...` path is used as a test-only fallback.
 
-```text
-<configDir>/raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl
-```
-
-Each JSONL line is one raw `MessageRecord` (message, thread reply, edit revision, or deletion tombstone) with a content hash for deduplication. Transport to the archive host and ingest receipts are #24; Docs export remains removed.
+Each JSONL line is one raw `MessageRecord` (message, thread reply, edit revision, or deletion tombstone) with a content hash for deduplication; the ingest receipts are `accepted/duplicate/rejected` per #24, and Docs export remains removed.
 
 
 ### Sensitivity Filtering (removed in #19 — `sensitivity.go` deleted with markdown layer; reintroduced in #22 with JSONL enrichment)
@@ -380,7 +403,8 @@ get-out/
 ├── internal/cli/         # Command implementations
 │   ├── root.go           # Base command and global flags
 │   ├── selfservice.go    # Self-service commands (init, doctor, setup-browser)
-│   ├── collect.go        # collect command — one incremental pass, per-conversation RunSummary (006)
+│   ├── collect.go        # collect command — streams, redacts, pushes over SSH tunnel (007); flags --full/--conversation
+│   ├── exitcodes.go      # stable exit codes 0/1/2/3/4/5/6/7 for launchd (007)
 │   ├── helpers.go        # Shared formatting helpers
 │   ├── spinner.go        # Progress spinner used by collect's streaming loop
 │   └── status.go         # Show collector checkpoint status (read-only, exit 0)
@@ -388,7 +412,11 @@ get-out/
 │   ├── chrome/           # Chrome DevTools Protocol client
 │   ├── slackapi/         # Slack API client (browser + bot modes)
 │   ├── rawrecord/        # Raw JSONL record schema + on-disk layout (#21)
-│   ├── collector/        # Incremental streaming collection with inline threads (006)
+│   ├── collector/        # Incremental streaming collection with inline threads (006) + Full flag (007)
+│   ├── redact/           # Granite Guardian classification + redaction (#22)
+│   ├── ingest/           # Append-only ingest receiver — sole writer to raw/ (#24)
+│   ├── push/             # HTTP POST /ingest bare-array client with retries (007)
+│   ├── tunnel/           # SSH local-forward manager: probe-or-spawn ssh -N -L (007)
 │   ├── ollama/           # Ollama REST API client and Granite Guardian classifier
 │   ├── parser/           # Slack mrkdwn, user/person resolution (Docs-neutral)
 │   ├── config/           # Configuration loading
@@ -468,7 +496,7 @@ The `Gaze quality report` step requires an `OPENCODE_API_KEY` secret set in the 
 3. Extracts Slack credentials from the Chrome session (`xoxc` token + `d` cookie)
 4. Streams each conversation's history forward from its `last_seen_ts`, fetching thread replies inline
 5. Refreshes user profiles (full state-tracked set) and emits a snapshot only when a user's `updated` advances
-6. Appends raw records to the day-bucketed JSONL archive and advances the checkpoint atomically
+6. Redacts each record (Granite Guardian classification when the `ollama` section is enabled), POSTs it to the ingest endpoint over the SSH local forward, and advances the checkpoint atomically only after the ingest ack
 
 ## Security Notes
 

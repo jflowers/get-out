@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/jflowers/get-out/pkg/collector"
 	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/models"
+	"github.com/jflowers/get-out/pkg/push"
 	"github.com/jflowers/get-out/pkg/rawrecord"
 	"github.com/jflowers/get-out/pkg/slackapi"
 )
@@ -99,6 +101,68 @@ func TestCollectCmd_RegisteredOnRoot(t *testing.T) {
 		}
 	}
 	t.Error("collectCmd is not registered on rootCmd: `get-out collect` would fail as an unknown command")
+}
+
+// TestCollectCommand_FlagRegistrationPins pins collect's flag registration:
+// --full and --conversation must exist as flags and be bound to the
+// collectFull/collectConversation package variables the command reads, so
+// cobra parsing drives the same state collectRun consumes (FR-012/FR-013
+// depend on that binding; setting the flag value is the observable proof).
+func TestCollectCommand_FlagRegistrationPins(t *testing.T) {
+	resetCollectFlags(t)
+
+	full := collectCmd.Flags().Lookup("full")
+	if full == nil {
+		t.Fatal("collectCmd has no --full flag: FR-012's re-stream switch is unreachable")
+	}
+	if err := full.Value.Set("true"); err != nil {
+		t.Fatalf("setting --full through its registered flag: %v", err)
+	}
+	if !collectFull {
+		t.Error("--full is not bound to collectFull: setting the flag left the variable false")
+	}
+
+	conv := collectCmd.Flags().Lookup("conversation")
+	if conv == nil {
+		t.Fatal("collectCmd has no --conversation flag: FR-013's scope filter is unreachable")
+	}
+	if err := conv.Value.Set("C123ABC45"); err != nil {
+		t.Fatalf("setting --conversation through its registered flag: %v", err)
+	}
+	if collectConversation != "C123ABC45" {
+		t.Errorf("--conversation is not bound to collectConversation: setting the flag left %q", collectConversation)
+	}
+}
+
+// TestCollectCommand_UnknownFlagExitsBadArgs pins the flag-error delivery
+// layer (FR-015 exit 2): a bogus flag must surface from Execute as an
+// ExitError carrying ExitBadArgs — through rootCmd's FlagErrorFunc, which
+// subcommands inherit — instead of falling through to main's generic
+// unexpected-exit 1. Flag parsing fails before PersistentPreRunE, so no
+// store is built and no command body runs.
+func TestCollectCommand_UnknownFlagExitsBadArgs(t *testing.T) {
+	resetCollectFlags(t)
+
+	var out, errW bytes.Buffer
+	rootCmd.SetOut(&out)
+	rootCmd.SetErr(&errW)
+	t.Cleanup(func() {
+		rootCmd.SetOut(nil)
+		rootCmd.SetErr(nil)
+		rootCmd.SetArgs(nil)
+	})
+
+	rootCmd.SetArgs([]string{"collect", "--bogus"})
+	err := rootCmd.Execute()
+	if err == nil {
+		t.Fatal("rootCmd.Execute with a bogus flag returned nil, want the flag-parse failure")
+	}
+	if code := ExitCode(err); code != ExitBadArgs {
+		t.Fatalf("exit code = %d, want ExitBadArgs (%d) for a flag-parse failure (err: %v)", code, ExitBadArgs, err)
+	}
+	if !strings.Contains(err.Error(), "unknown flag") {
+		t.Errorf("error = %v, want the underlying flag-parse error named", err)
+	}
 }
 
 // TestRootHelp_DescribesCollect pins the T042 help-text contract: the root
@@ -490,7 +554,7 @@ func TestCollectExitError(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "partial success exits clean",
+			name: "partial success is exit 7",
 			summary: &collector.RunSummary{
 				Conversations: []collector.ConversationResult{
 					{ConversationID: "C012ABC34", Err: failure},
@@ -498,7 +562,7 @@ func TestCollectExitError(t *testing.T) {
 				},
 				Err: failure,
 			},
-			wantErr: false,
+			wantErr: true,
 		},
 		{
 			name: "full success exits clean",
@@ -533,7 +597,31 @@ func TestCollectExitError(t *testing.T) {
 	}
 }
 
+// TestCollectExitError_ClassifierSentinelOutranksTransportNeedle pins the
+// runErr branch's classification ordering (FR-005/FR-015, review iteration
+// 3): a real Ollama-down error surfaces as a dial failure whose text
+// carries "connection refused" — an isTransportError needle — wrapped in
+// the classifier sentinel, exactly the shape pushingEmitter.Emit produces
+// (fmt.Errorf("%w: %v", errClassifierDown, err)). The sentinel must win:
+// exit 6, not 5. The pure-transport control asserts the same branch still
+// classifies a genuine transport failure as exit 5, so the ordering is
+// pinned from both sides.
+func TestCollectExitError_ClassifierSentinelOutranksTransportNeedle(t *testing.T) {
+	classifierShaped := fmt.Errorf("%w: fake classifier: POST http://localhost:11434: connection refused", errClassifierDown)
+	err := collectExitError(nil, classifierShaped)
+	if code := ExitCode(err); code != ExitClassifier {
+		t.Fatalf("exit code = %d, want ExitClassifier (%d): the sentinel must outrank the transport needle in the error text (err: %v)", code, ExitClassifier, err)
+	}
+
+	transportShaped := errors.New("transport: push failed: POST http://127.0.0.1:8765/ingest: connection refused")
+	err = collectExitError(nil, transportShaped)
+	if code := ExitCode(err); code != ExitTransport {
+		t.Fatalf("exit code = %d, want ExitTransport (%d) for a genuine transport failure (err: %v)", code, ExitTransport, err)
+	}
+}
+
 func TestCollectRun_FirstRunThenIdempotentReRun(t *testing.T) {
+	resetCollectFlags(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir, config.ConversationConfig{
 		ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
@@ -551,7 +639,7 @@ func TestCollectRun_FirstRunThenIdempotentReRun(t *testing.T) {
 	fake.Users["U111AAA11"] = &slackapi.User{ID: "U111AAA11", Updated: 100}
 
 	var out, errW bytes.Buffer
-	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"))
+	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil)
 	if err != nil {
 		t.Fatalf("first run failed: %v\nstdout:\n%s\nstderr:\n%s", err, out.String(), errW.String())
 	}
@@ -620,7 +708,7 @@ func TestCollectRun_FirstRunThenIdempotentReRun(t *testing.T) {
 
 	out.Reset()
 	errW.Reset()
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD")); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
 		t.Fatalf("re-run failed: %v\nstdout:\n%s\nstderr:\n%s", err, out.String(), errW.String())
 	}
 
@@ -693,14 +781,49 @@ func TestRawTreeEmitter_EmitErrorPaths(t *testing.T) {
 	})
 }
 
+// TestPushingEmitter_EmitErrorPaths pins the pushing emitter's two
+// pre-POST defensive branches (review iteration 3): a nil record is
+// rejected before any classification or POST, and a record whose Raw
+// payload cannot marshal fails the encode before any POST — surfacing as
+// the encode error, never as a transport error or a silent success.
+func TestPushingEmitter_EmitErrorPaths(t *testing.T) {
+	pusher, err := push.New(push.Options{IngestURL: "http://127.0.0.1:1/ingest"})
+	if err != nil {
+		t.Fatalf("building the pusher: %v", err)
+	}
+	em := newPushingEmitter(pusher, nil)
+
+	t.Run("nil record is rejected before any POST", func(t *testing.T) {
+		err := em.Emit(context.Background(), nil)
+		if err == nil {
+			t.Fatal("Emit(nil record) = nil error, want the nil-record rejection")
+		}
+		if !strings.Contains(err.Error(), "record is nil") {
+			t.Errorf("Emit(nil record) error = %v, want the nil-record rejection named", err)
+		}
+	})
+	t.Run("unmarshalable record fails the encode before any POST", func(t *testing.T) {
+		record := fixtureRecord("T0123ABCD", "C123ABC45", "1712150400.000100")
+		record.Raw = json.RawMessage(`{invalid`) // json.Marshal validates RawMessage
+		err := em.Emit(context.Background(), record)
+		if err == nil {
+			t.Fatal("Emit with an unmarshalable raw object = nil error, want the encoding failure")
+		}
+		if !strings.Contains(err.Error(), "encoding record for push") {
+			t.Errorf("error = %v, want the encoding step named (never a POST or a silent success)", err)
+		}
+	})
+}
+
 func TestCollectRun_InvalidTeamIDFailsFast(t *testing.T) {
+	resetCollectFlags(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir, config.ConversationConfig{
 		ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
 	})
 
 	var out, errW bytes.Buffer
-	err := collectRun(context.Background(), &out, &errW, dir, staticWire(collector.NewFakeSlackClient(), "t0123abcd"))
+	err := collectRun(context.Background(), &out, &errW, dir, staticWire(collector.NewFakeSlackClient(), "t0123abcd"), nil)
 	if err == nil {
 		t.Fatal("collectRun with a team ID outside the safe-ID charset succeeded, want a construction error")
 	}
@@ -714,9 +837,10 @@ func TestCollectRun_InvalidTeamIDFailsFast(t *testing.T) {
 }
 
 func TestCollectRun_MissingScopeFailsFast(t *testing.T) {
+	resetCollectFlags(t)
 	dir := t.TempDir() // no conversations.json
 	var out, errW bytes.Buffer
-	err := collectRun(context.Background(), &out, &errW, dir, staticWire(collector.NewFakeSlackClient(), "T0123ABCD"))
+	err := collectRun(context.Background(), &out, &errW, dir, staticWire(collector.NewFakeSlackClient(), "T0123ABCD"), nil)
 	if err == nil {
 		t.Fatal("collectRun on a config dir without conversations.json succeeded, want a fail-fast error")
 	}
@@ -732,6 +856,7 @@ func TestCollectRun_MissingScopeFailsFast(t *testing.T) {
 }
 
 func TestCollectRun_CorruptStateFailsFastWithoutRepair(t *testing.T) {
+	resetCollectFlags(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir, config.ConversationConfig{
 		ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
@@ -746,7 +871,7 @@ func TestCollectRun_CorruptStateFailsFastWithoutRepair(t *testing.T) {
 	}
 
 	var out, errW bytes.Buffer
-	err := collectRun(context.Background(), &out, &errW, dir, staticWire(collector.NewFakeSlackClient(), "T0123ABCD"))
+	err := collectRun(context.Background(), &out, &errW, dir, staticWire(collector.NewFakeSlackClient(), "T0123ABCD"), nil)
 	if err == nil {
 		t.Fatal("collectRun with a corrupt state file succeeded, want a fail-fast error")
 	}
@@ -765,6 +890,7 @@ func TestCollectRun_CorruptStateFailsFastWithoutRepair(t *testing.T) {
 }
 
 func TestCollectRun_EveryConversationFailedExitsNonZero(t *testing.T) {
+	resetCollectFlags(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir,
 		config.ConversationConfig{ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true},
@@ -777,7 +903,7 @@ func TestCollectRun_EveryConversationFailedExitsNonZero(t *testing.T) {
 	fake.HistoryErrors["D098WXYZ1"] = []error{cause}
 
 	var out, errW bytes.Buffer
-	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"))
+	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil)
 	if err == nil {
 		t.Fatal("collectRun with every conversation failed exited clean, want a non-zero exit")
 	}
@@ -798,7 +924,8 @@ func TestCollectRun_EveryConversationFailedExitsNonZero(t *testing.T) {
 	}
 }
 
-func TestCollectRun_PartialFailureExitsZero(t *testing.T) {
+func TestCollectRun_PartialFailureExitsSeven(t *testing.T) {
+	resetCollectFlags(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir,
 		config.ConversationConfig{ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true},
@@ -818,9 +945,12 @@ func TestCollectRun_PartialFailureExitsZero(t *testing.T) {
 	fake.Users["U222BBB22"] = &slackapi.User{ID: "U222BBB22", Updated: 200}
 
 	var out, errW bytes.Buffer
-	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"))
-	if err != nil {
-		t.Fatalf("partial-success run exited non-zero: %v\nstderr:\n%s", err, errW.String())
+	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil)
+	if err == nil {
+		t.Fatalf("partial-success run exited zero, want exit 7\nstderr:\n%s", errW.String())
+	}
+	if ExitCode(err) != ExitPartial {
+		t.Fatalf("partial-success exit = %d, want %d", ExitCode(err), ExitPartial)
 	}
 
 	if !strings.Contains(errW.String(), "collect: C123ABC45 [ops] — failed:") {
@@ -840,6 +970,7 @@ func TestCollectRun_PartialFailureExitsZero(t *testing.T) {
 }
 
 func TestCollectRun_WireFailureFailsFastBeforeAnyRun(t *testing.T) {
+	resetCollectFlags(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir, config.ConversationConfig{
 		ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
@@ -849,9 +980,12 @@ func TestCollectRun_WireFailureFailsFastBeforeAnyRun(t *testing.T) {
 	var out, errW bytes.Buffer
 	err := collectRun(context.Background(), &out, &errW, dir, func(ctx context.Context) (collectClient, error) {
 		return collectClient{}, wireErr
-	})
+	}, nil)
 	if !errors.Is(err, wireErr) {
 		t.Fatalf("collectRun() error = %v, want the wiring failure to fail the run", err)
+	}
+	if code := ExitCode(err); code != ExitUnexpected {
+		t.Fatalf("exit code = %d, want ExitUnexpected (%d) for a non-auth wiring failure (err: %v)", code, ExitUnexpected, err)
 	}
 	// The scope line printed, the run never started, and no state or raw
 	// artifacts exist.
@@ -860,6 +994,65 @@ func TestCollectRun_WireFailureFailsFastBeforeAnyRun(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, collector.StateFileName)); statErr == nil {
 		t.Error("the state file exists, want no state write for a run that never started")
+	}
+}
+
+// TestCollectRun_WireAuthFailureExitsAuth pins the wiring failure's auth
+// classification (FR-015): a wire error carrying slackapi.AuthError exits 4
+// — the classification collectRun applies before any tunnel or emitter
+// work — instead of the unexpected exit a generic wiring failure takes.
+func TestCollectRun_WireAuthFailureExitsAuth(t *testing.T) {
+	resetCollectFlags(t)
+	dir := t.TempDir()
+	writeConversationsFile(t, dir, config.ConversationConfig{
+		ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
+	})
+
+	var out, errW bytes.Buffer
+	err := collectRun(context.Background(), &out, &errW, dir, func(ctx context.Context) (collectClient, error) {
+		return collectClient{}, &slackapi.AuthError{Code: slackapi.ErrCodeInvalidAuth}
+	}, nil)
+	if err == nil {
+		t.Fatal("collectRun with an auth wiring failure exited clean, want the auth exit")
+	}
+	if code := ExitCode(err); code != ExitAuth {
+		t.Fatalf("exit code = %d, want ExitAuth (%d) for a wiring auth failure (err: %v)", code, ExitAuth, err)
+	}
+	// The scope line printed, the run never started, and no state was
+	// written — the same fail-fast shape as the generic wiring failure.
+	if !strings.Contains(out.String(), "collect: 1 conversation(s) in scope") {
+		t.Errorf("stdout = %q, want the scope line before the wiring step", out.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, collector.StateFileName)); statErr == nil {
+		t.Error("the state file exists, want no state write for a run that never started")
+	}
+}
+
+// TestPortFromHostPort pins the port derivation loadPushConfig leans on:
+// net.SplitHostPort rejects portless and multi-colon (IPv6-shaped) values,
+// and portFromHostPort defaults to 8765 only on that rejection — a
+// trailing colon splits cleanly to an empty port, which loadPushConfig's
+// empty-port guard then rejects as a config error.
+func TestPortFromHostPort(t *testing.T) {
+	tests := []struct {
+		name        string
+		in          string
+		wantDerived string
+	}{
+		{name: "host and port", in: "127.0.0.1:8765", wantDerived: "8765"},
+		{name: "named host", in: "localhost:9999", wantDerived: "9999"},
+		{name: "bracketed IPv6 host splits to its port", in: "[::1]:9443", wantDerived: "9443"},
+		{name: "multi-colon value errors and defaults", in: "a:b:c", wantDerived: "8765"},
+		{name: "portless value errors and defaults", in: "127.0.0.1", wantDerived: "8765"},
+		{name: "trailing colon yields an empty port without error", in: "127.0.0.1:", wantDerived: ""},
+		{name: "empty value errors and defaults", in: "", wantDerived: "8765"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := portFromHostPort(tt.in); got != tt.wantDerived {
+				t.Errorf("portFromHostPort(%q) = %q, want %q", tt.in, got, tt.wantDerived)
+			}
+		})
 	}
 }
 
