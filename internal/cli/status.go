@@ -98,3 +98,81 @@ func writeCheckpointSummary(w io.Writer, dir string) {
 		fmt.Fprintf(w, "  %s last_seen %s\n", id, state.Conversations[id].LastSeenTS)
 	}
 }
+
+// StatusRow is one conversation's freshness line — the shared row model both
+// status sources derive and render (data-model.md, StatusRow). The collector
+// source builds rows from collector-state.json, where ConversationState's
+// LastSeenTS is the ground truth and no cumulative message count is stored
+// (MessageCount stays nil, spec FR-013); the server source builds rows from
+// the slack.db aggregate query, where max(ts) and count(*) are exact
+// (MessageCount is non-nil, spec FR-014). Whatever the source, rows pass
+// through sortStatusRowsByID before rendering so a given state file or
+// database always produces identical output.
+type StatusRow struct {
+	// ConversationID is the Slack conversation ID (^[CDGW][A-Z0-9]+$)
+	// whose freshness the row reports.
+	ConversationID string
+
+	// DisplayName is the conversation's human-readable name as resolved by
+	// resolveDisplayName — the conversations.json scope entry or the server
+	// database's conversations.name. Empty means unresolved: the renderer
+	// falls back to the ID-only form.
+	DisplayName string
+
+	// Source names the row's provenance: "collector" for checkpoint rows,
+	// "server" for slack.db rows.
+	Source string
+
+	// LastSeenTS is the greatest Slack ts observed for the conversation —
+	// fixed-width seconds.microseconds, so its lexicographic max equals its
+	// chronological max.
+	LastSeenTS string
+
+	// MessageCount is the exact per-conversation message total when the
+	// source can derive one deterministically, nil when it cannot: the
+	// collector checkpoint stores last_seen_ts and thread checkpoints but
+	// no cumulative count, while the server database's count(*) is exact.
+	// The pointer keeps "not derivable" (rendered "—" or omitted)
+	// distinguishable from every real count value.
+	MessageCount *int
+
+	// InScope reports whether the conversation is in the current
+	// conversations.json scope; false marks the row an orphan for the
+	// "(not in current scope)" suffix.
+	InScope bool
+
+	// Diagnostics is empty on the happy path and carries the row's
+	// degraded-state message otherwise.
+	Diagnostics string
+}
+
+// resolveDisplayName returns the display name for conversation id, falling
+// back through the two sources data-model.md defines for StatusRow and
+// ending at the ID-only contract: the conversations.json scope entry's Name
+// (scope.ByID[id].Name) first, then dbFallback — the server database's
+// conversations.name — and "" when neither resolves, which tells the caller
+// to render the ID alone. A nil scope is tolerated because the server
+// source runs where conversations.json is absent and that absence is a
+// warning, not a fatal error (contracts/cli.md §3.3). An empty name at
+// either tier falls through rather than shadowing a resolvable one.
+func resolveDisplayName(scope *collector.CollectionScope, id string, dbFallback string) string {
+	if scope != nil {
+		if entry, ok := scope.ByID[id]; ok && entry.Name != "" {
+			return entry.Name
+		}
+	}
+	return dbFallback
+}
+
+// sortStatusRowsByID sorts rows by ConversationID in place — the single
+// ordering choke point behind status's deterministic output. The collector
+// block's checkpoint rows and the server block's database rows both pass
+// through it so every happy-path render is sorted by conversation ID
+// (FR-013/FR-014; data-model.md's "per row, deterministic sorted by
+// ConversationID" output shape); the server query's ORDER BY is
+// defense-in-depth beneath this guarantee, not a substitute for it.
+func sortStatusRowsByID(rows []StatusRow) {
+	sort.Slice(rows, func(i, j int) bool {
+		return rows[i].ConversationID < rows[j].ConversationID
+	})
+}
