@@ -13,8 +13,11 @@ package batch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"time"
 
 	"github.com/jflowers/get-out/pkg/collector"
 	"github.com/jflowers/get-out/pkg/push"
@@ -179,10 +182,35 @@ type batchingEmitter struct {
 // checkpoint does not advance and the error is recorded on its result
 // (FR-013).
 func (b *batchingEmitter) Emit(ctx context.Context, r *rawrecord.MessageRecord) error {
-	// T015 skeleton, TDD red by mandate: the validation, buffering,
-	// staging, and flush-trigger logic lands with T016; the
-	// emitter_test.go matrix fails its assertions against this nil
-	// return until then.
+	if r == nil {
+		return errors.New("batch: emitting record: record is nil")
+	}
+	if err := rawrecord.Validate(r); err != nil {
+		return fmt.Errorf("batch: validating record for buffering: %w", err)
+	}
+	// Flush trigger (b), the conversation boundary: r starts a new
+	// conversation, so the buffered one flushes before r buffers — no
+	// record waits behind a conversation switch (FR-008) — which also
+	// preserves the buffer's invariant that every buffered record shares
+	// buf[0]'s conversation, the single-conversation shape the fill
+	// check's one batch relies on. A boundary arriving on an empty
+	// buffer flushes nothing.
+	if len(b.buf) > 0 && b.buf[0].ConversationID != r.ConversationID {
+		prev := b.buf[0].ConversationID
+		if err := b.flushBuffer(ctx); err != nil {
+			return fmt.Errorf("batch: flushing %s at conversation boundary: %w", prev, err)
+		}
+	}
+	b.stage(r)
+	b.buf = append(b.buf, r)
+	// Flush trigger (a), the buffer fill: the buffer now carries
+	// ingestBatchSize records of one conversation, so the flush POSTs
+	// exactly that conversation's batch and the buffer starts over.
+	if len(b.buf) >= b.ingestBatchSize {
+		if err := b.flushBuffer(ctx); err != nil {
+			return fmt.Errorf("batch: flushing %s at buffer fill: %w", r.ConversationID, err)
+		}
+	}
 	return nil
 }
 
@@ -200,9 +228,326 @@ func (b *batchingEmitter) Emit(ctx context.Context, r *rawrecord.MessageRecord) 
 // Saving. Draining an empty buffer is a no-op: no classification, no
 // POST, no Save (data-model §8).
 func (b *batchingEmitter) Flush(ctx context.Context) error {
-	// T015 skeleton, TDD red by mandate: the batch pipeline — clone,
-	// redact, POST, promote, Save — lands with T017; the
-	// emitter_test.go matrix fails its assertions against this nil
-	// return until then.
+	// Trigger (c) drains through the same pipeline (a) and (b) use, so a
+	// conversation tail smaller than ingestBatchSize still reaches the
+	// archive; flushBuffer's empty-buffer branch is the no-op, and T017's
+	// promotion-and-Save landing point inside it serves all three
+	// triggers.
+	return b.flushBuffer(ctx)
+}
+
+// stage accumulates r's conversation advancement into staged (FR-008):
+// greatestSeen takes r's ts when it is the greatest seen for the
+// conversation, and a thread reply — ThreadTS non-nil, the shape
+// pkg/collector emits only for replies whose parent ts differs from their
+// own (threadTSField) — advances threadLatest for its parent. Staging only
+// accumulates here; it promotes when the batch carrying these records acks
+// (flushBuffer), never before (FR-009). The staged map inits lazily so a
+// struct-literal construction that omits it — the harness builds the
+// data-model §8 field set directly, with no constructor — behaves exactly
+// like a constructed emitter.
+func (b *batchingEmitter) stage(r *rawrecord.MessageRecord) {
+	if b.staged == nil {
+		b.staged = make(map[string]batchStaging)
+	}
+	s := b.staged[r.ConversationID]
+	s.greatestSeen = laterSlackTS(s.greatestSeen, r.TS)
+	if r.ThreadTS != nil {
+		if s.threadLatest == nil {
+			s.threadLatest = make(map[string]string)
+		}
+		s.threadLatest[*r.ThreadTS] = laterSlackTS(s.threadLatest[*r.ThreadTS], r.TS)
+	}
+	b.staged[r.ConversationID] = s
+}
+
+// flushBuffer is the batch pipeline's single landing point — the one path
+// every flush trigger (buffer fill, conversation boundary, end-of-run)
+// drains through (data-model §4): it takes ownership of the buffer,
+// classifies and redacts the batch through redactor.RedactBatch — which
+// clones each buffered record and chunks the classification at the
+// redactor's own chunk size, so one flush's Classify calls span chunks
+// with no per-record call (FR-002) — encodes the redacted batch as one
+// bare JSON array, and POSTs it through pusher.PostBatch. The batch's ack
+// gate is two-layered (FR-009): PostBatch's own error return fails closed
+// on transport failure, a non-200, or a response whose accounting it
+// rejects, and validateAck re-derives the same policy over the returned
+// push.Result before anything promotes — so a 200 with short or rejected
+// accounting is an un-acked outcome: no promotion, no Save. Only then
+// does the landing point run: promoteAndSave merges the flushed
+// conversation's staged advancement into a cloned checkpoint, persists
+// the clone through store — every ack durable across process death
+// (FR-008) — and swaps it in as b.state only after the Save succeeds, so
+// a Save failure after an ack discards the promotion wholesale: the
+// aborting error wraps the store's cause ("checkpoint save failed"), the
+// in-memory checkpoint stays at its last durably-saved value, and the
+// next run re-collects the batch from the prior last_seen_ts (spec Edge
+// Cases). Every return from this function — acked or failed — consumes
+// the flushed conversation's staging through the deferred delete below:
+// the consume on ack keeps staging covering exactly the buffered records,
+// and the discard on failure is FR-009's contract — a failed batch's
+// advancement can never leak through a later conversation's Save. The
+// drain precedes the pipeline, so a failed pass has already dropped the
+// batch's records: they are not re-POSTed within the run, and
+// re-collection is the next run's work (FR-009). Draining an empty buffer
+// is a no-op — no classification, no POST, no Save (data-model §8).
+func (b *batchingEmitter) flushBuffer(ctx context.Context) error {
+	if len(b.buf) == 0 {
+		return nil
+	}
+	batch := b.buf
+	b.buf = nil
+	// Emit's boundary flush keeps the buffer single-conversation, so
+	// batch[0]'s conversation is the whole batch's, and the staging this
+	// flush consumes covers exactly these records: stage and buffer append
+	// together in Emit, and this deferred delete is both halves of the
+	// staging lifecycle — the consume on ack (the next batch's staging
+	// starts from the checkpoint it can actually advance, never merging
+	// over a failed range) and the discard on failure (no failure path can
+	// forget it). delete on a missing entry or nil map is a no-op, so a
+	// struct-literal construction that omitted staged stays safe.
+	convID := batch[0].ConversationID
+	defer delete(b.staged, convID)
+
+	classifyStart := time.Now()
+	redacted, err := b.redactor.RedactBatch(ctx, batch)
+	classifyMs := time.Since(classifyStart).Milliseconds()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrClassifierDown, err)
+	}
+	rawBatch, err := marshalBatch(redacted)
+	if err != nil {
+		return fmt.Errorf("batch: encoding batch for push: %w", err)
+	}
+	result, err := b.pusher.PostBatch(ctx, rawBatch)
+	if err != nil {
+		return fmt.Errorf("batch: pushing batch: %w", err)
+	}
+	if err := validateAck(result, len(batch)); err != nil {
+		return fmt.Errorf("batch: %s: %w", convID, err)
+	}
+	// T017's landing point: the batch acked, so promote its conversation's
+	// staged advancement and Save through store — every ack durable across
+	// process death (FR-008, FR-009). A Save failure returns the aborting
+	// error and leaves the in-memory checkpoint at its last saved value,
+	// which is the discard. Totals record only after the Save: a failed
+	// batch is re-collected by the next run, so counting it here would
+	// double-count on resume.
+	if err := b.promoteAndSave(convID, batch); err != nil {
+		return err
+	}
+	b.recordTotals(convID, redacted, classifyMs)
 	return nil
+}
+
+// promoteAndSave is the ack-gated landing point's state half (FR-008,
+// FR-009, data-model §4): it merges the flushed conversation's staged
+// advancement into a deep clone of the run's checkpoint, persists the
+// clone through store — the immediate, 0600 atomic temp+rename write
+// FileStateStore already provides — and swaps the clone in as b.state
+// only after the Save succeeds. The clone is the discard mechanism for
+// the spec's Save-failure-after-ack edge case (ENOSPC, permission denied,
+// I/O error on the collector machine): the batch is treated as failed
+// despite the ingest ack — the aborting error wraps the store's cause so
+// errors.Is recovers it (CS-006) — and b.state still holds the last
+// durably-saved checkpoint, so the promotion cannot leak into a later
+// batch's Save. The run continues past a per-conversation Emit error and
+// only the CLI layer aborts, so an in-place promotion would otherwise
+// ride the next conversation's successful Save into the file and break
+// the re-run's re-collection guarantee. records is the acked batch;
+// latestCollectedAt derives from it the LastSeenAt the promotion stamps.
+func (b *batchingEmitter) promoteAndSave(convID string, records []*rawrecord.MessageRecord) error {
+	promoted := cloneState(b.state)
+	promoteStaging(promoted, convID, b.staged[convID], latestCollectedAt(records))
+	if err := b.store.Save(promoted); err != nil {
+		return fmt.Errorf("batch: checkpoint save failed after acking %s: %w", convID, err)
+	}
+	b.state = promoted
+	return nil
+}
+
+// promoteStaging merges one conversation's staged advancement into state
+// — the batch path's re-derivation of the promote-after-success merge
+// pkg/collector's Run applies per conversation (research.md §2,
+// data-model §4). It restates collector.CollectorState's unexported
+// promoteConversation by value — the same restatement laterSlackTS makes
+// — because the never-backward rules are an externally defined contract
+// each package re-derives rather than shares a seam for:
+// staged.greatestSeen advances the entry's LastSeenTS only when strictly
+// greater — an empty stored value sorts below every candidate, and an
+// equal candidate is not an advancement — stamping lastSeenAt (the
+// collected_at of the record that moved the checkpoint) only with that
+// advance; each threadLatest entry creates the Threads entry for its
+// parent ts or moves it only forward, never rewinding it. A conversation
+// absent from the map is created: its first successful emission. The
+// thread merge is order-independent — every entry merges against the
+// stored value alone — so the map iteration order Go randomizes is free
+// to stand.
+func promoteStaging(state *collector.CollectorState, convID string, staged batchStaging, lastSeenAt string) {
+	if state.Conversations == nil {
+		state.Conversations = make(map[string]*collector.ConversationState)
+	}
+	entry := state.Conversations[convID]
+	if entry == nil {
+		entry = &collector.ConversationState{}
+		state.Conversations[convID] = entry
+	}
+	// The never-backward guard, identical to the collector's: Slack ts
+	// strings are fixed-width, so lexicographic > is chronological
+	// comparison.
+	if staged.greatestSeen > entry.LastSeenTS {
+		entry.LastSeenTS = staged.greatestSeen
+		entry.LastSeenAt = lastSeenAt
+	}
+	for threadTS, latest := range staged.threadLatest {
+		if existing, ok := entry.Threads[threadTS]; ok && existing >= latest {
+			continue
+		}
+		if entry.Threads == nil {
+			entry.Threads = make(map[string]string, len(staged.threadLatest))
+		}
+		entry.Threads[threadTS] = latest
+	}
+}
+
+// cloneState returns a deep copy of state: a new CollectorState whose
+// Conversations map holds a copy of every ConversationState and, inside
+// each, a copy of its Threads map, plus a copy of Users. The deep copy is
+// what makes promoteAndSave's swap a real transaction: a promotion merged
+// into the clone can be dropped whole when the Save fails, because
+// nothing the merge touched is shared with b.state. It mirrors the
+// unexported clone helpers collector.MemoryStateStore snapshots with
+// (cloneConversations, cloneUserState), restated here for the same reason
+// promoteStaging restates the merge: no shared seam. Entries are never
+// nil — the state a run Loads comes through validation, which rejects
+// null entries on both JSON boundaries.
+func cloneState(state *collector.CollectorState) *collector.CollectorState {
+	cloned := &collector.CollectorState{
+		Conversations: make(map[string]*collector.ConversationState, len(state.Conversations)),
+	}
+	for id, entry := range state.Conversations {
+		copied := *entry
+		if entry.Threads != nil {
+			copied.Threads = make(map[string]string, len(entry.Threads))
+			for ts, latest := range entry.Threads {
+				copied.Threads[ts] = latest
+			}
+		}
+		cloned.Conversations[id] = &copied
+	}
+	if state.Users != nil {
+		cloned.Users = make(collector.UserState, len(state.Users))
+		for id, updated := range state.Users {
+			cloned.Users[id] = updated
+		}
+	}
+	return cloned
+}
+
+// latestCollectedAt returns the collected_at of the batch's greatest-ts
+// record — the value ConversationState.LastSeenAt documents itself as
+// holding: "the collected_at of the record that moved the checkpoint".
+// The collector's Run stamps the field from its own run clock because it
+// builds the records; the batch path receives records already stamped, so
+// it derives the instant from the record that would move the checkpoint —
+// the same greatest-ts candidate staging accumulated. Slack ts strings
+// are fixed-width, so lexicographic order is chronological order and the
+// running max is the checkpoint mover.
+func latestCollectedAt(records []*rawrecord.MessageRecord) string {
+	var greatestTS, collectedAt string
+	for _, rec := range records {
+		if rec.TS > greatestTS {
+			greatestTS = rec.TS
+			collectedAt = rec.CollectedAt
+		}
+	}
+	return collectedAt
+}
+
+// recordTotals accumulates the conversation's convTotals for one acked
+// batch (FR-013): the batch count, the classification wall clock its
+// RedactBatch call burned, and the redacted/clean split of the records
+// the redactor produced — the post-classification records, whose
+// Redaction block is authoritative. Totals are observability only — the
+// persisted checkpoint carries advancement, never counts — and count
+// acked batches alone: a failed batch's records are dropped from the run
+// and re-collected by the next, so counting them would double-count on
+// resume. The map inits lazily for the same reason stage's does: a
+// struct-literal construction that omits it behaves exactly like a
+// constructed emitter. T020 and T021 read these counters for the
+// per-batch progress line and the summary's batch fields.
+func (b *batchingEmitter) recordTotals(convID string, records []*rawrecord.MessageRecord, classifyMs int64) {
+	if b.totals == nil {
+		b.totals = make(map[string]convTotals)
+	}
+	totals := b.totals[convID]
+	totals.batches++
+	totals.classifyMs += classifyMs
+	for _, rec := range records {
+		if rec.Redaction.Redacted {
+			totals.redacted++
+		} else {
+			totals.clean++
+		}
+	}
+	b.totals[convID] = totals
+}
+
+// validateAck enforces the FR-009 ack policy over the Result PostBatch
+// returned for a successful call: the batch is acknowledged only when no
+// record was rejected and the reported counts account for exactly the
+// batch — accepted+duplicate+rejected == batchLen, with server-counted
+// duplicates acks, because the ingest's content-hash dedup is what makes
+// a re-run's re-POST of an acked batch safe (spec Edge Cases). The error
+// strings carry identifiers and counts only, never record content
+// (MR-FR-001). push.PostBatch already fails its own call on a rejected or
+// short-accounted response, so this gate is defense in depth at the
+// promotion boundary — the layer that owns the checkpoint — and it
+// restates pkg/push's unexported validateAck policy by value rather than
+// sharing a seam, the same restatement laterSlackTS and promoteStaging
+// make. A 200 with short or rejected accounting is an un-acked outcome:
+// the caller promotes nothing, Saves nothing, and the batch's records are
+// already gone from the buffer — never re-POSTed within the run.
+func validateAck(result push.Result, batchLen int) error {
+	if result.Rejected > 0 {
+		return fmt.Errorf("ingest response rejected %d of %d records", result.Rejected, batchLen)
+	}
+	if accounted := result.Accepted + result.Duplicate + result.Rejected; accounted != batchLen {
+		return fmt.Errorf("ingest response accounting mismatch: accepted %d + duplicate %d + rejected %d = %d, but the batch carries %d records",
+			result.Accepted, result.Duplicate, result.Rejected, accounted, batchLen)
+	}
+	return nil
+}
+
+// marshalBatch encodes redacted records as the bare JSON array POST
+// /ingest carries: one json.RawMessage per record, in batch order — emit
+// order, which the redaction pipeline preserves. MessageRecord's
+// MarshalJSON produces each element's version 1 wire form; the ingest
+// receiver re-validates every element at its own boundary
+// (rawrecord.ValidateBytes).
+func marshalBatch(records []*rawrecord.MessageRecord) ([]json.RawMessage, error) {
+	rawBatch := make([]json.RawMessage, 0, len(records))
+	for _, rec := range records {
+		b, err := json.Marshal(rec)
+		if err != nil {
+			return nil, fmt.Errorf("batch: encoding record for push: %w", err)
+		}
+		rawBatch = append(rawBatch, b)
+	}
+	return rawBatch, nil
+}
+
+// laterSlackTS returns the later of two Slack ts strings. It restates
+// pkg/collector's unexported laterSlackTS by value — the same way that
+// package mirrors rawrecord's idPattern — because the rule is an
+// externally defined contract each package re-derives rather than shares a
+// seam for. Slack pads ts values to a fixed width — seconds.microseconds —
+// so lexicographic order is chronological order (research.md Decision 4);
+// staging's greatest-ts and latest-reply candidates advance through the
+// same rule the collector's walks apply.
+func laterSlackTS(a, b string) string {
+	if b > a {
+		return b
+	}
+	return a
 }
