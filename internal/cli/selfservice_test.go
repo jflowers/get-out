@@ -967,3 +967,191 @@ func TestCheckChrome_Reachable(t *testing.T) {
 		t.Errorf("warn = %d, want 0", w)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// T043 (specs/006-collector-incremental-streaming): collector-state doctor
+// health note — non-blocking per contracts/collector.md CLI contract
+// ---------------------------------------------------------------------------
+
+// TestCheckOrphanedExportIndex covers T043's orphaned v1 checkpoint warning
+// contract: read-only detection of the Drive-era export-index.json, warning
+// only when present with a manual removal hint, nothing auto-deleted, and
+// zero output when the file is absent.
+func TestCheckOrphanedExportIndex(t *testing.T) {
+	tests := []struct {
+		name          string
+		file          bool // create export-index.json in the config dir
+		wantWarnCount int
+		wantContains  []string
+	}{
+		{
+			name:          "absent file is silent",
+			wantWarnCount: 0,
+		},
+		{
+			name:          "present file warns with manual removal hint",
+			file:          true,
+			wantWarnCount: 1,
+			wantContains:  []string{"Orphaned v1 export-index.json", "Run: rm"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "export-index.json")
+			if tt.file {
+				if err := os.WriteFile(path, []byte(`{"C123":"drive-folder-id"}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var warnCount int
+			out := captureStdout(t, func() {
+				checkOrphanedExportIndex(dir, &warnCount)
+			})
+
+			if warnCount != tt.wantWarnCount {
+				t.Errorf("warnCount = %d, want %d\noutput: %s", warnCount, tt.wantWarnCount, out)
+			}
+			for _, sub := range tt.wantContains {
+				if !strings.Contains(out, sub) {
+					t.Errorf("output missing %q\noutput: %s", sub, out)
+				}
+			}
+			if !tt.file && strings.Contains(out, "export-index") {
+				t.Errorf("unexpected warning with no orphan present\noutput: %s", out)
+			}
+			// Read-only contract: detection never deletes the artifact.
+			if tt.file {
+				if _, err := os.Stat(path); err != nil {
+					t.Errorf("checkOrphanedExportIndex() deleted %q (must be read-only): %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+// TestCheckCollectorState covers T043's collector checkpoint health note: a
+// missing file is the healthy first-run state, a loadable file passes with
+// its conversation count, and corrupt files are detected through the same
+// FileStateStore.Load the collect command uses. Every corrupt outcome is a
+// warning — the note is non-blocking by the contracts/collector.md CLI
+// contract, which the function's (pass_, warn_)-only signature enforces
+// structurally — and the corrupt file is never deleted or repaired.
+func TestCheckCollectorState(t *testing.T) {
+	// validState is a real collector-state.json wire document (data-model.md):
+	// two conversation checkpoints, one with an open thread, plus the
+	// reserved users map.
+	const validState = `{"C123ABCDE01":{"last_seen_ts":"1712150400.000100","threads":{"1712150400.000200":"1712150500.000300"}},"D234ABCDE02":{"last_seen_ts":"1712150400.000400"},"users":{"U123ABCDE01":1712150400}}`
+
+	tests := []struct {
+		name         string
+		stateJSON    string // content written to collector-state.json; empty means absent
+		wantPass     int
+		wantWarn     int
+		wantContains []string
+	}{
+		{
+			name:         "missing file is the healthy first-run state",
+			wantPass:     1,
+			wantContains: []string{"no checkpoint yet"},
+		},
+		{
+			name:         "valid state passes with conversation count",
+			stateJSON:    validState,
+			wantPass:     1,
+			wantContains: []string{"2 conversation checkpoint(s)"},
+		},
+		{
+			name:         "valid empty state object passes",
+			stateJSON:    "{}",
+			wantPass:     1,
+			wantContains: []string{"0 conversation checkpoint(s)"},
+		},
+		{
+			name:         "malformed JSON is a non-blocking warning",
+			stateJSON:    "bad{json",
+			wantWarn:     1,
+			wantContains: []string{"corrupt or unreadable", "collect will fail fast"},
+		},
+		{
+			name:         "non-object top level is a non-blocking warning",
+			stateJSON:    "[]",
+			wantWarn:     1,
+			wantContains: []string{"corrupt or unreadable"},
+		},
+		{
+			name:         "invalid conversation key is a non-blocking warning",
+			stateJSON:    `{"not-a-conversation-id":{}}`,
+			wantWarn:     1,
+			wantContains: []string{"corrupt or unreadable"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "collector-state.json")
+			if tt.stateJSON != "" {
+				if err := os.WriteFile(path, []byte(tt.stateJSON), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			var passCount, warnCount int
+			out := captureStdout(t, func() {
+				checkCollectorState(dir, &passCount, &warnCount)
+			})
+
+			if passCount != tt.wantPass {
+				t.Errorf("passCount = %d, want %d\noutput: %s", passCount, tt.wantPass, out)
+			}
+			if warnCount != tt.wantWarn {
+				t.Errorf("warnCount = %d, want %d\noutput: %s", warnCount, tt.wantWarn, out)
+			}
+			for _, sub := range tt.wantContains {
+				if !strings.Contains(out, sub) {
+					t.Errorf("output missing %q\noutput: %s", sub, out)
+				}
+			}
+			if tt.stateJSON != "" {
+				// Corrupt-state detection names the file path (the
+				// StateStore fail-fast contract) and never deletes or
+				// rewrites it.
+				if !strings.Contains(out, "collector-state.json") {
+					t.Errorf("output does not name the state file\noutput: %s", out)
+				}
+				got, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatalf("os.ReadFile(collector-state.json) error: %v", err)
+				}
+				if string(got) != tt.stateJSON {
+					t.Errorf("checkCollectorState() modified the state file (must be read-only): got %q, want %q", got, tt.stateJSON)
+				}
+			}
+		})
+	}
+}
+
+// TestCheckCollectorState_TraversalConfigDir covers the non-blocking path for
+// a --config value NewFileStateStore rejects: doctor warns — never fails —
+// and points at the --config flag, mirroring collect's refusal to derive a
+// state path outside the intended root.
+func TestCheckCollectorState_TraversalConfigDir(t *testing.T) {
+	// Built by concatenation, not filepath.Join: Join would Clean away the
+	// ".." segment before NewFileStateStore's traversal guard could see it.
+	dir := strings.Join([]string{t.TempDir(), "sub", "..", "escape"}, string(filepath.Separator))
+
+	var passCount, warnCount int
+	out := captureStdout(t, func() {
+		checkCollectorState(dir, &passCount, &warnCount)
+	})
+
+	if warnCount != 1 || passCount != 0 {
+		t.Errorf("got pass=%d warn=%d, want pass=0 warn=1\noutput: %s", passCount, warnCount, out)
+	}
+	for _, sub := range []string{"collector-state.json", "traversal", `--config`} {
+		if !strings.Contains(out, sub) {
+			t.Errorf("output missing %q\noutput: %s", sub, out)
+		}
+	}
+}

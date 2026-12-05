@@ -21,16 +21,31 @@ and print migration notes for orphaned Drive credentials.
 .B doctor
 Run health checks and print a styled pass/warn/fail summary. Exits 0 when
 all checks pass or only warnings exist; exits 1 on any failure. Warns about
-orphaned Drive credentials (credentials.json/token.json and keychain entries) per DR-FR-004.
+orphaned Drive credentials (credentials.json/token.json and keychain entries)
+per DR-FR-004, the orphaned v1 export-index.json checkpoint, and a corrupt
+collector-state.json — a non-blocking warning per the 006 collector contract;
+\fBget-out collect\fR fails fast on a corrupt state file.
 .TP
 .B setup-browser
 Run a guided 5-step wizard to verify Chrome is reachable, a Slack tab is open,
 and credentials can be extracted. Exits 0 when all steps pass; exits 1 on failure.
 .TP
+.B collect
+Run one incremental collection pass over every conversation conversations.json
+marks export enabled: streams history, thread replies, and user profiles through
+the existing Chrome session, appends raw records under
+<configDir>/raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl, prints a
+per-conversation summary, and advances the collector-state.json checkpoint
+atomically only when something was collected. Exit code 0 on success or partial
+success; non-zero only when the scope is missing, the state file is corrupt, or
+every conversation failed.
+.TP
 .B status
-Show export status in Phase 0: prints
-\fIcheckpoint: unavailable (Drive removal Phase 0, resume via JSONL in #20-#27)\fR
-deterministically with zero filesystem writes and exit 0 (DR-FR-009).
+Show the collector checkpoint summary from collector-state.json: the tracked
+conversation count and each conversation's last_seen_ts, sorted by ID.
+Read-only with zero filesystem writes; always exits 0 — a missing state file
+is the healthy pre-collect state and a corrupt one is a warning
+(\fBget-out collect\fR fails fast on it).
 .SH OPTIONS
 .TP
 .B \-\-config \fIpath\fR

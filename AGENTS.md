@@ -20,14 +20,15 @@ get-out/
 ├── internal/cli/             # Command implementations
 │   ├── root.go               # Base command and global flags
 │   ├── selfservice.go        # Self-service commands (init, doctor, setup-browser)
-│   ├── collect.go            # collect command — loads scope, runs collector, prints RunSummary (006, planned)
+│   ├── collect.go            # collect command — loads scope via pkg/collector, runs one incremental pass, prints per-conversation RunSummary (006)
 │   ├── helpers.go            # Shared formatting helpers
-│   └── status.go             # Show export status (Phase 0: checkpoint unavailable)
+│   ├── spinner.go            # Progress spinner used by collect's streaming loop
+│   └── status.go             # Show collector checkpoint status (read-only, exit 0)
 ├── pkg/
 │   ├── chrome/               # Chrome DevTools Protocol client
 │   ├── slackapi/             # Slack API client (browser + bot modes)
 │   ├── rawrecord/            # Raw JSONL record schema + on-disk layout (#21, a306e77)
-│   ├── collector/            # Incremental streaming collection with inline threads (006, planned: collector.go, state.go, scope.go, errors.go)
+│   ├── collector/            # Incremental streaming collection with inline threads (006: collector.go, state.go, scope.go, errors.go, fake_client.go, fake_emitter.go)
 │   ├── ollama/               # Ollama REST API client and Granite Guardian classifier
 │   ├── parser/               # Slack mrkdwn conversion (Docs-neutral)
 │   ├── config/               # Configuration loading
@@ -35,7 +36,7 @@ get-out/
 │   └── models/               # Shared domain types (ConversationType)
 ├── config/                   # Configuration files (gitignored except examples)
 │   ├── settings.json         # Application settings (Slack workspace URL, etc.)
-│   ├── conversations.json    # Conversations to export
+│   ├── conversations.json    # Conversations to export (collector scope: export-enabled entries drive get-out collect)
 │   ├── people.json           # User ID to name mappings
 
 ├── specs/                    # Feature specifications
@@ -61,7 +62,10 @@ go build -o get-out ./cmd/get-out
 # Auto-launches Chrome with dedicated profile at ~/.get-out/chrome-data/
 ./get-out setup-browser
 
-# Show export status (checkpoint unavailable Phase 0)
+# Run one incremental collection pass into the local archive
+./get-out collect
+
+# Show collector checkpoint status (read-only)
 ./get-out status --config ./config
 ```
 

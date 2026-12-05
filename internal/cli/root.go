@@ -56,8 +56,32 @@ Quick Start:
   # Verify Chrome + Slack setup
   get-out setup-browser
 
-  # Show export status (checkpoint unavailable in Phase 0, resume via JSONL in #20-#27)
-  get-out status`,
+  # Run one incremental collection pass into the local archive
+  get-out collect
+
+  # Show collector checkpoint status (read-only, always exits 0)
+  get-out status
+
+Collect:
+  get-out collect runs one incremental collection pass over every
+  conversation conversations.json marks export enabled. It streams
+  message history, thread replies, and user profiles through the
+  existing browser session, appends raw records under
+  <configDir>/raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl, prints a
+  per-conversation summary to stdout (failures to stderr), and advances
+  the <configDir>/collector-state.json checkpoint atomically only when
+  something was collected — a re-run with no new activity emits nothing
+  and leaves the checkpoint byte-equal.
+
+  The global --config <dir> flag overrides the config directory
+  (default ~/.get-out/) for every command; collect resolves its scope
+  (conversations.json), checkpoint (collector-state.json), and raw/
+  archive under that directory.
+
+  Exit codes for collect: 0 on success or partial success (at least one
+  conversation succeeded); non-zero when the scope is missing, the state
+  file is corrupt, the run aborted on an authentication failure, the
+  checkpoint could not be saved, or every conversation failed.`,
 	SilenceUsage: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		secretStore, secretBackend = secrets.NewStore(noKeyring, configDir)
@@ -77,6 +101,11 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&configDir, "config", defaultConfigDir(), "Config directory path")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "Verbose output")
 	rootCmd.PersistentFlags().BoolVar(&noKeyring, "no-keyring", false, "Disable OS keychain; store secrets in plaintext files (0600)")
+
+	// T042 (specs/006-collector-incremental-streaming): register the
+	// collect command (defined in collect.go) so `get-out collect` is
+	// reachable from the binary; the root help above names it.
+	rootCmd.AddCommand(collectCmd)
 }
 
 func defaultConfigDir() string {
