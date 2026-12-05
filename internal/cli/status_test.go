@@ -79,8 +79,8 @@ func writeStateFile(t *testing.T, dir, content string) string {
 	return path
 }
 
-// writeSettingsFile writes raw settings.json content into dir.
-func writeSettingsFile(t *testing.T, dir, content string) {
+// writeSettingsJSON writes raw settings.json content into dir.
+func writeSettingsJSON(t *testing.T, dir, content string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(content), 0600); err != nil {
 		t.Fatalf("os.WriteFile(settings.json) error: %v", err)
@@ -178,7 +178,7 @@ func mtimeOf(t *testing.T, path string) time.Time {
 func TestStatusCollector_NoStateYet(t *testing.T) {
 	dir := t.TempDir()
 	withConfigDir(t, dir)
-	writeSettingsFile(t, dir, collectorSettings)
+	writeSettingsJSON(t, dir, collectorSettings)
 	writeScopeFile(t, dir, twoConvScope)
 
 	var buf bytes.Buffer
@@ -206,7 +206,7 @@ func TestStatusCollector_NoStateYet(t *testing.T) {
 func TestStatusCollector_SortedRows(t *testing.T) {
 	dir := t.TempDir()
 	withConfigDir(t, dir)
-	writeSettingsFile(t, dir, collectorSettings)
+	writeSettingsJSON(t, dir, collectorSettings)
 	writeScopeFile(t, dir, twoConvScope)
 	// G first in the file to prove output order is the sort, not the file.
 	path := writeStateFile(t, dir, `{"G098WXYZ1":{"last_seen_ts":"1712150400.000200","threads":{"1712150400.000100":"1712150400.000150","1712150300.000100":"1712150300.000150"}},"C012ABC34":{"last_seen_ts":"1712150400.000100"},"C555ZZZZ99":{"last_seen_ts":"1712150400.000300"},"users":{}}`)
@@ -251,7 +251,7 @@ func TestStatusCollector_TraversalConfigDir(t *testing.T) {
 	}
 	dir := strings.Join([]string{base, "sub", "..", "escape"}, string(filepath.Separator))
 	withConfigDir(t, dir)
-	writeSettingsFile(t, dir, collectorSettings)
+	writeSettingsJSON(t, dir, collectorSettings)
 
 	var buf bytes.Buffer
 	statusCore(&buf) // MUST NOT panic and MUST NOT return an error
@@ -273,7 +273,7 @@ func TestStatusCollector_TraversalConfigDir(t *testing.T) {
 func TestStatusCollector_CorruptState(t *testing.T) {
 	dir := t.TempDir()
 	withConfigDir(t, dir)
-	writeSettingsFile(t, dir, collectorSettings)
+	writeSettingsJSON(t, dir, collectorSettings)
 	writeScopeFile(t, dir, twoConvScope)
 	path := writeStateFile(t, dir, "bad{json")
 
@@ -309,7 +309,7 @@ func TestStatusCore_ReadOnlyMtimes(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := t.TempDir()
 	withConfigDir(t, dir)
-	writeSettingsFile(t, dir, dualRoleSettingsJSON(dataDir))
+	writeSettingsJSON(t, dir, dualRoleSettingsJSON(dataDir))
 	writeScopeFile(t, dir, twoConvScope)
 	statePath := writeStateFile(t, dir, `{"C012ABC34":{"last_seen_ts":"1712150400.000100"}}`)
 	dbPath := createStatusDB(t, dataDir)
@@ -348,7 +348,7 @@ func TestStatusServer_NoDatabaseYet(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := t.TempDir()
 	withConfigDir(t, dir)
-	writeSettingsFile(t, dir, serverSettings(dataDir))
+	writeSettingsJSON(t, dir, serverSettings(dataDir))
 	writeScopeFile(t, dir, twoConvScope)
 
 	var buf bytes.Buffer
@@ -374,7 +374,7 @@ func TestStatusServer_NotADatabase(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := t.TempDir()
 	withConfigDir(t, dir)
-	writeSettingsFile(t, dir, serverSettings(dataDir))
+	writeSettingsJSON(t, dir, serverSettings(dataDir))
 	dbPath := filepath.Join(dataDir, "slack.db")
 	if err := os.WriteFile(dbPath, []byte("definitely not a sqlite database"), 0600); err != nil {
 		t.Fatalf("os.WriteFile(slack.db) error: %v", err)
@@ -400,7 +400,7 @@ func TestStatusServer_DBRows(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := t.TempDir()
 	withConfigDir(t, dir)
-	writeSettingsFile(t, dir, serverSettings(dataDir))
+	writeSettingsJSON(t, dir, serverSettings(dataDir))
 	writeScopeFile(t, dir, twoConvScope)
 	dbPath := createStatusDB(t, dataDir)
 
@@ -430,7 +430,7 @@ func TestStatusDualRole_BothBlocks(t *testing.T) {
 	dir := t.TempDir()
 	dataDir := t.TempDir()
 	withConfigDir(t, dir)
-	writeSettingsFile(t, dir, dualRoleSettingsJSON(dataDir))
+	writeSettingsJSON(t, dir, dualRoleSettingsJSON(dataDir))
 	writeScopeFile(t, dir, twoConvScope)
 	writeStateFile(t, dir, `{"C012ABC34":{"last_seen_ts":"1712150400.000100"}}`)
 	createStatusDB(t, dataDir)
@@ -463,7 +463,7 @@ func TestStatusDualRole_SourceFilter(t *testing.T) {
 		dir := t.TempDir()
 		dataDir := t.TempDir()
 		withConfigDir(t, dir)
-		writeSettingsFile(t, dir, dualRoleSettingsJSON(dataDir))
+		writeSettingsJSON(t, dir, dualRoleSettingsJSON(dataDir))
 		writeScopeFile(t, dir, twoConvScope)
 		writeStateFile(t, dir, `{"C012ABC34":{"last_seen_ts":"1712150400.000100"}}`)
 		createStatusDB(t, dataDir)
@@ -500,7 +500,7 @@ func TestStatusDualRole_SourceFilter(t *testing.T) {
 	t.Run("single-role host ignores the flag", func(t *testing.T) {
 		dir := t.TempDir()
 		withConfigDir(t, dir)
-		writeSettingsFile(t, dir, collectorSettings)
+		writeSettingsJSON(t, dir, collectorSettings)
 		writeScopeFile(t, dir, twoConvScope)
 		withStatusSource(t, "server")
 		var buf bytes.Buffer
@@ -540,7 +540,7 @@ func TestStatusCore_NoRole(t *testing.T) {
 	t.Run("empty settings", func(t *testing.T) {
 		dir := t.TempDir()
 		withConfigDir(t, dir)
-		writeSettingsFile(t, dir, `{}`)
+		writeSettingsJSON(t, dir, `{}`)
 		writeScopeFile(t, dir, twoConvScope)
 		var buf bytes.Buffer
 		statusCore(&buf)
@@ -566,7 +566,7 @@ func TestStatusCore_NoRole(t *testing.T) {
 func TestStatusCore_CorruptSettings(t *testing.T) {
 	dir := t.TempDir()
 	withConfigDir(t, dir)
-	writeSettingsFile(t, dir, "bad{json")
+	writeSettingsJSON(t, dir, "bad{json")
 	var buf bytes.Buffer
 	statusCore(&buf) // MUST NOT panic
 	got := buf.String()
@@ -586,7 +586,7 @@ func TestRunStatus_ExitsZero(t *testing.T) {
 	t.Run("no state file", func(t *testing.T) {
 		dir := t.TempDir()
 		withConfigDir(t, dir)
-		writeSettingsFile(t, dir, collectorSettings)
+		writeSettingsJSON(t, dir, collectorSettings)
 		writeScopeFile(t, dir, twoConvScope)
 		if err := runStatus(statusCmd, nil); err != nil {
 			t.Errorf("runStatus() error = %v, want nil (exit 0)", err)
@@ -595,7 +595,7 @@ func TestRunStatus_ExitsZero(t *testing.T) {
 	t.Run("corrupt state file is non-blocking", func(t *testing.T) {
 		dir := t.TempDir()
 		withConfigDir(t, dir)
-		writeSettingsFile(t, dir, collectorSettings)
+		writeSettingsJSON(t, dir, collectorSettings)
 		writeStateFile(t, dir, "bad{json")
 		if err := runStatus(statusCmd, nil); err != nil {
 			t.Errorf("runStatus() error = %v, want nil (exit 0)", err)
@@ -605,7 +605,7 @@ func TestRunStatus_ExitsZero(t *testing.T) {
 		dir := t.TempDir()
 		dataDir := t.TempDir()
 		withConfigDir(t, dir)
-		writeSettingsFile(t, dir, serverSettings(dataDir))
+		writeSettingsJSON(t, dir, serverSettings(dataDir))
 		if err := runStatus(statusCmd, nil); err != nil {
 			t.Errorf("runStatus() error = %v, want nil (exit 0)", err)
 		}
@@ -614,7 +614,7 @@ func TestRunStatus_ExitsZero(t *testing.T) {
 		dir := t.TempDir()
 		dataDir := t.TempDir()
 		withConfigDir(t, dir)
-		writeSettingsFile(t, dir, serverSettings(dataDir))
+		writeSettingsJSON(t, dir, serverSettings(dataDir))
 		if err := os.WriteFile(filepath.Join(dataDir, "slack.db"), []byte("junk"), 0600); err != nil {
 			t.Fatalf("os.WriteFile(slack.db) error: %v", err)
 		}
