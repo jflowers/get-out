@@ -8,8 +8,40 @@ import (
 	"github.com/jflowers/get-out/pkg/collector"
 )
 
-// ExitCode defines stable process exit codes for `get-out collect` (FR-015).
-// Launchd and alerting distinguish failure classes without parsing logs.
+// ExitCode defines the stable process exit codes shared by every
+// subcommand (collect FR-015; 008 FR-011). Launchd and alerting
+// distinguish failure classes without parsing logs, so the numeric
+// vocabulary is global rather than per-command, and ExitCode maps any
+// unclassified error to ExitUnexpected 1. The 008 `calibrate` and
+// `verify` commands reuse these constants instead of declaring their
+// own — every value their contracts require (contracts/calibrate.md
+// and contracts/verify.md, §Exit Codes) already exists:
+//
+//	calibrate  ExitSuccess      0  measurement completed; per-size
+//	                              failures are reported in the table
+//	                              as error% + reason, not fatal
+//	           ExitBadArgs      2  --batch-sizes/--iterations out of
+//	                              range, bad --endpoint URL, flag parse
+//	           ExitConfigScope  3  unreadable --message-file,
+//	                              unwritable --output
+//	           ExitClassifier   6  every Classify call failed (Ollama
+//	                              unreachable/model missing — the same
+//	                              classifier-down class as collect)
+//
+//	verify     ExitSuccess      0  census and diff completed; report
+//	                              `flag` entries do NOT change the exit
+//	                              code (FR-007: shortfall is explained,
+//	                              not failed)
+//	           ExitBadArgs      2  unknown --output format, flag parse
+//	           ExitConfigScope  3  archive root missing/unreadable,
+//	                              census walk error
+//
+// Neither command uses ExitAuth 4, ExitTransport 5, or ExitPartial 7:
+// calibrate contacts no Slack session or ingest, and verify is a
+// read-only local walk. ExitConfigScope is broader than its
+// collect-scoped inline examples suggest — it is the config/file-
+// environment class (unreadable inputs, unwritable outputs, missing
+// archive roots) that both 008 contracts pin as exit 3.
 const (
 	ExitSuccess     = 0 // success or empty no-new-data
 	ExitUnexpected  = 1 // unexpected internal error

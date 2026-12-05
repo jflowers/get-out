@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jflowers/get-out/pkg/batch"
 	"github.com/jflowers/get-out/pkg/collector"
 	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/models"
@@ -16,18 +17,21 @@ import (
 )
 
 // resetCollectFlags resets the collect command's package-level state — the
-// --full and --conversation bindings cobra's flag registration writes into,
-// plus the collectSSHPath stub seam and the collectTunnelReadyTimeout
-// window — to production defaults for one test (T007, plan.md's E2E
-// isolation constraints).
+// --full, --conversation, --redact-batch-size, and --ingest-batch-size
+// bindings cobra's flag registration writes into, plus the collectSSHPath
+// stub seam and the collectTunnelReadyTimeout window — to production
+// defaults for one test (007 T007, extended to the batch flags by 008 T008;
+// plan.md's E2E isolation constraints).
 //
-// collectFull, collectConversation, collectSSHPath, and
-// collectTunnelReadyTimeout are package variables rather than cobra-local
-// state, so a test that sets one and fails early would leak it into every
-// later test in the package (a leaked collectSSHPath stub would silently
-// redirect later tests' tunnel spawns; a leaked short
-// collectTunnelReadyTimeout would silently shorten them). The helper
-// defends both directions:
+// collectFull, collectConversation, collectRedactBatchSize,
+// collectIngestBatchSize, collectSSHPath, and collectTunnelReadyTimeout are
+// package variables rather than cobra-local state, so a test that sets one
+// and fails early would leak it into every later test in the package (a
+// leaked collectSSHPath stub would silently redirect later tests' tunnel
+// spawns; a leaked short collectTunnelReadyTimeout would silently shorten
+// them; a leaked batch size would silently re-pace later tests' batching —
+// a leaked --ingest-batch-size 1, say, would collapse every later batched
+// POST into a per-record one). The helper defends both directions:
 //
 //   - It resets immediately at call time, so a test cannot inherit a value
 //     leaked by an earlier test that forgot to call the helper (tests in a
@@ -38,17 +42,27 @@ import (
 //     its third run — cannot leak that value forward even when it fails
 //     before resetting by hand.
 //
+// The batch sizes reset to the pkg/batch constants rather than literals —
+// the same single source the data-model §3 defaults table names and the
+// flag registration itself defaults from — so the reset target cannot
+// drift from the registered flag default while the values are interim
+// pending M1 calibration (FR-005).
+//
 // Every test that invokes collectRun must call this first; tests that never
 // touch the collect flag state (shape, help, and formatting tests) need not.
 func resetCollectFlags(t *testing.T) {
 	t.Helper()
 	collectFull = false
 	collectConversation = ""
+	collectRedactBatchSize = batch.DefaultRedactBatchSize
+	collectIngestBatchSize = batch.DefaultIngestBatchSize
 	collectSSHPath = "ssh"
 	collectTunnelReadyTimeout = 5 * time.Second
 	t.Cleanup(func() {
 		collectFull = false
 		collectConversation = ""
+		collectRedactBatchSize = batch.DefaultRedactBatchSize
+		collectIngestBatchSize = batch.DefaultIngestBatchSize
 		collectSSHPath = "ssh"
 		collectTunnelReadyTimeout = 5 * time.Second
 	})
@@ -58,7 +72,11 @@ func resetCollectFlags(t *testing.T) {
 // isolation contract resetCollectFlags carries for every collect test
 // (TC-010, order independence): the helper zeroes inherited state at call
 // time and re-zeroes leaked state through its t.Cleanup when the test —
-// or a subtest that called the helper — ends.
+// or a subtest that called the helper — ends. The contract covers every
+// package var the helper resets: the 007 flag state and seams, extended
+// with the batch-size vars behind --redact-batch-size/--ingest-batch-size
+// (008 T008), so a future package var the helper forgets fails here
+// deterministically instead of leaking into whichever test runs next.
 func TestResetCollectFlags_IsolatesInheritedAndLeakedFlagState(t *testing.T) {
 	resetCollectFlags(t)
 
@@ -66,6 +84,8 @@ func TestResetCollectFlags_IsolatesInheritedAndLeakedFlagState(t *testing.T) {
 	// the subtest's call must zero this inherited state immediately.
 	collectFull = true
 	collectConversation = "C123ABC45"
+	collectRedactBatchSize = 25
+	collectIngestBatchSize = 5
 	collectSSHPath = "/tmp/leaked-ssh-stub"
 	collectTunnelReadyTimeout = 150 * time.Millisecond
 
@@ -83,10 +103,18 @@ func TestResetCollectFlags_IsolatesInheritedAndLeakedFlagState(t *testing.T) {
 		if collectTunnelReadyTimeout != 5*time.Second {
 			t.Errorf("collectTunnelReadyTimeout = %v after resetCollectFlags, want the production default 5s (inherited state is reset at call time)", collectTunnelReadyTimeout)
 		}
+		if collectRedactBatchSize != 100 {
+			t.Errorf("collectRedactBatchSize = %d after resetCollectFlags, want the production default 100 (batch.DefaultRedactBatchSize, inherited state is reset at call time)", collectRedactBatchSize)
+		}
+		if collectIngestBatchSize != 50 {
+			t.Errorf("collectIngestBatchSize = %d after resetCollectFlags, want the production default 50 (batch.DefaultIngestBatchSize, inherited state is reset at call time)", collectIngestBatchSize)
+		}
 		// Re-pollute: the cleanup the helper registered on the subtest
 		// must zero this before any later test observes it.
 		collectFull = true
 		collectConversation = "C456DEF67"
+		collectRedactBatchSize = 13
+		collectIngestBatchSize = 4
 		collectSSHPath = "/tmp/another-ssh-stub"
 		collectTunnelReadyTimeout = 250 * time.Millisecond
 	})
@@ -102,6 +130,89 @@ func TestResetCollectFlags_IsolatesInheritedAndLeakedFlagState(t *testing.T) {
 	}
 	if collectTunnelReadyTimeout != 5*time.Second {
 		t.Errorf("collectTunnelReadyTimeout = %v after the subtest ended, want the t.Cleanup to have reset the subtest's leaked state to the production default 5s", collectTunnelReadyTimeout)
+	}
+	if collectRedactBatchSize != 100 {
+		t.Errorf("collectRedactBatchSize = %d after the subtest ended, want the t.Cleanup to have reset the subtest's leaked state to the production default 100 (batch.DefaultRedactBatchSize)", collectRedactBatchSize)
+	}
+	if collectIngestBatchSize != 50 {
+		t.Errorf("collectIngestBatchSize = %d after the subtest ended, want the t.Cleanup to have reset the subtest's leaked state to the production default 50 (batch.DefaultIngestBatchSize)", collectIngestBatchSize)
+	}
+}
+
+// TestValidateBatchSize_RejectsOutOfRangeAndAcceptsBound pins
+// validateBatchSize's inclusive 1..500 bound (specs/008 T009, FR-003):
+// 0, -1, and 501 — FR-003's zero, negative, and over-500 rejection
+// classes — each fail with exactly the error contracts/collect.md
+// §Validation pins, `collect: <flag> must be 1..500: got <n>`, while 1,
+// 100, and 500 pass clean: both ends are inclusive, so the floor and the
+// ceiling are legal values and the interim --redact-batch-size default
+// (batch.DefaultRedactBatchSize, 100) sits inside the bound. The cases
+// span both flag spellings — name is the flag exactly as the user types
+// it and must appear verbatim in the error — so a misnamed flag fails
+// here rather than surfacing as a confusing exit 2 in an operator's
+// backfill. The helper is pure (it reads no flag state), so unlike the
+// collectRun tests below this one needs no resetCollectFlags isolation:
+// it can neither inherit nor leak package state (TC-010).
+func TestValidateBatchSize_RejectsOutOfRangeAndAcceptsBound(t *testing.T) {
+	cases := []struct {
+		desc    string
+		flag    string
+		value   int
+		wantErr string
+	}{
+		{
+			desc:    "zero below the floor",
+			flag:    "--redact-batch-size",
+			value:   0,
+			wantErr: "collect: --redact-batch-size must be 1..500: got 0",
+		},
+		{
+			desc:    "negative below the floor",
+			flag:    "--ingest-batch-size",
+			value:   -1,
+			wantErr: "collect: --ingest-batch-size must be 1..500: got -1",
+		},
+		{
+			desc:    "above the ceiling",
+			flag:    "--ingest-batch-size",
+			value:   501,
+			wantErr: "collect: --ingest-batch-size must be 1..500: got 501",
+		},
+		{
+			desc:    "the floor itself is legal",
+			flag:    "--redact-batch-size",
+			value:   1,
+			wantErr: "",
+		},
+		{
+			desc:    "the interim redact default is legal",
+			flag:    "--redact-batch-size",
+			value:   100,
+			wantErr: "",
+		},
+		{
+			desc:    "the ceiling itself is legal",
+			flag:    "--ingest-batch-size",
+			value:   500,
+			wantErr: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			err := validateBatchSize(tc.flag, tc.value)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateBatchSize(%q, %d) = %v, want nil (inside the inclusive 1..500 bound)", tc.flag, tc.value, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("validateBatchSize(%q, %d) = nil, want the rejection %q", tc.flag, tc.value, tc.wantErr)
+			}
+			if err.Error() != tc.wantErr {
+				t.Errorf("validateBatchSize(%q, %d) error = %q, want exactly %q (contracts/collect.md §Validation pins the format)", tc.flag, tc.value, err.Error(), tc.wantErr)
+			}
+		})
 	}
 }
 

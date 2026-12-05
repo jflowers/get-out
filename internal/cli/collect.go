@@ -15,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/jflowers/get-out/pkg/batch"
 	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/collector"
 	"github.com/jflowers/get-out/pkg/config"
@@ -46,6 +47,12 @@ Flags:
   --full                 Re-stream from oldest, ignoring stored last-seen ts (FR-012).
   --conversation <id>    Restrict to one conversation ID already in scope (FR-013).
   --full --conversation  Compose: re-stream that one ID from oldest (FR-014).
+  --redact-batch-size <n>  Texts per Classify call, bounded 1..500 (FR-003).
+  --ingest-batch-size <n>  Records per POST /ingest, bounded 1..500 (FR-003).
+
+Batch flags compose with all combinations. Their defaults are interim until
+the first calibration (see get-out calibrate); an out-of-range value exits 2
+before any Slack or tunnel work.
 
 Output is one summary line per conversation plus users and totals lines, each
 prefixed "collect:"; a failed conversation's line goes to stderr.
@@ -62,16 +69,23 @@ Exit codes (FR-015):
 	RunE: runCollect,
 }
 
-// CS-007 deviation (see plan.md's known-deviation note): the --full and
-// --conversation flag state, the ssh binary path, and the tunnel readiness
-// timeout are package-level variables rather than injected options, so
-// tests MUST isolate them via resetCollectFlags. collectSSHPath exists so
-// E2E tests can substitute a stub binary and the spawn path never execs a
-// real ssh; collectTunnelReadyTimeout exists so the interrupted-push E2E
-// test can shorten the spawn-fail wait below the production 5s.
+// CS-007 deviation (see plan.md's known-deviation note): the --full,
+// --conversation, --redact-batch-size, and --ingest-batch-size flag state,
+// the ssh binary path, and the tunnel readiness timeout are package-level
+// variables rather than injected options, so tests MUST isolate them via
+// resetCollectFlags. collectSSHPath exists so E2E tests can substitute a
+// stub binary and the spawn path never execs a real ssh;
+// collectTunnelReadyTimeout exists so the interrupted-push E2E test can
+// shorten the spawn-fail wait below the production 5s. The batch-size vars
+// initialize from the pkg/batch constants — the single source the
+// data-model §3 defaults table names — so the var-block defaults and the
+// registered flag defaults derive from one place and cannot drift while
+// the values are interim pending M1 calibration (FR-005).
 var (
 	collectFull               bool
 	collectConversation       string
+	collectRedactBatchSize    = batch.DefaultRedactBatchSize
+	collectIngestBatchSize    = batch.DefaultIngestBatchSize
 	collectSSHPath            = "ssh"
 	collectTunnelReadyTimeout = 5 * time.Second
 )
@@ -79,6 +93,49 @@ var (
 func init() {
 	collectCmd.Flags().BoolVar(&collectFull, "full", false, "Re-stream from oldest, ignoring stored checkpoint")
 	collectCmd.Flags().StringVar(&collectConversation, "conversation", "", "Restrict to one conversation ID (must be in scope)")
+	// Batch-size flags (specs/008 T005): the default argument and the
+	// package var's initializer are the same pkg/batch constant, so the
+	// two can never disagree. The 1..500 bound is not cobra flag
+	// validation — validateBatchSize enforces it at collectRun's early
+	// return so an out-of-range value exits 2 through the same
+	// ExitBadArgs path as an unknown --conversation, before any Slack
+	// or tunnel work (contracts/collect.md §Flags).
+	collectCmd.Flags().IntVar(&collectRedactBatchSize, "redact-batch-size", batch.DefaultRedactBatchSize, "Texts per Classify call (1..500)")
+	collectCmd.Flags().IntVar(&collectIngestBatchSize, "ingest-batch-size", batch.DefaultIngestBatchSize, "Records per POST /ingest (1..500, interim default until calibration)")
+}
+
+// minBatchSize and maxBatchSize bound the batch-size flags (specs/008,
+// FR-003): --redact-batch-size and --ingest-batch-size accept values
+// 1..500 inclusive. The 500 ceiling is a guardrail, not a tuning target —
+// above it a single bare-array POST body risks the ingest receiver's
+// request limit, and a rejected batch is harder to debug than a slower
+// one (specs/008 research.md §2). They are the single source for the
+// bound: validateBatchSize derives both its check and its error message
+// from them, so the two can never drift apart.
+const (
+	minBatchSize = 1
+	maxBatchSize = 500
+)
+
+// validateBatchSize checks one batch-size flag value against the 1..500
+// bound (FR-003). name is the flag spelled exactly as the user types it
+// ("--redact-batch-size" or "--ingest-batch-size") and appears verbatim
+// in the error, whose format contracts/collect.md §Validation pins:
+//
+//	collect: --redact-batch-size must be 1..500: got 0
+//
+// Both ends are inclusive: 1, 100, and 500 pass; 0, -5, and 501 fail.
+// The helper is pure — it reads no flag state — so collectRun calls it
+// before any Slack or tunnel work, the same early return the unknown
+// --conversation check uses (FR-012 pattern). The returned error already
+// carries the "collect:" prefix: wrap it directly as
+// &ExitError{Code: ExitBadArgs, Err: err} for exit 2, without further
+// prefixing.
+func validateBatchSize(name string, v int) error {
+	if v < minBatchSize || v > maxBatchSize {
+		return fmt.Errorf("collect: %s must be %d..%d: got %d", name, minBatchSize, maxBatchSize, v)
+	}
+	return nil
 }
 
 // runCollect binds streams and resolved --config to collectRun with production wiring.
@@ -166,6 +223,20 @@ func collectRun(ctx context.Context, out, errW io.Writer, cfgDir string, wire co
 	pushCfg, settingsRes, hasPush, err := loadPushConfig(cfgDir)
 	if err != nil {
 		return &ExitError{Code: ExitConfigScope, Err: err}
+	}
+	// FR-005: announce the run's batch sizes at start so duration
+	// estimates and debugging reference the pacing actually in effect
+	// (quickstart.md: every duration estimate assumes the batch sizes it
+	// was computed at). Gated on hasPush — batching paces only the
+	// classified push path; the raw-tree fallback has no batches to
+	// size. The values are the flag vars, so an explicit
+	// --redact-batch-size/--ingest-batch-size shows through and an
+	// unflagged run shows the pkg/batch defaults. The interim label
+	// marks those constants' uncalibrated status (data-model.md §3) and
+	// comes off in the same operator step that replaces them with
+	// calibrated values after the first M1 calibration.
+	if hasPush {
+		fmt.Fprintf(out, "collect: batch sizes — redact %d/call, ingest %d/POST (interim (uncalibrated))\n", collectRedactBatchSize, collectIngestBatchSize)
 	}
 
 	client, err := wire(ctx)

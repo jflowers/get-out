@@ -14,6 +14,7 @@ Auto-generated from all feature plans. Last updated: 2026-12-05
 - Go 1.25.0 + `net/http` (stdlib HTTP server), `github.com/spf13/cobra` v1.10.2 (CLI), `github.com/charmbracelet/log` (logging), `pkg/rawrecord` (record contract: `MessageRecord`, `ValidateBytes`, `RecordPath`, `DayBucket`, `DedupKey`, `FilePerm`/`DirPerm`), `golang.org/x/sync` already available via indirect (006-ingest-append-only-receiver)
 - Local filesystem `raw/` JSONL tree — `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` (0600 files, 0700 dirs); no database (006-ingest-append-only-receiver)
 - `get-out collect` (007): `pkg/push` (bare-array POST /ingest, 30s, 3×5xx retry), `pkg/tunnel` (ssh -N -L probe-or-spawn), `pkg/redact` enrichment, `collector.Full` re-stream, `--conversation` filter, exit codes 0/1/2/3/4/5/6/7, ack-gated `collector-state.json` only durable on M1 when `collector.ingestEndpoint` set (raw/ retired FR-019; fallback retained for tests) — implemented: all tasks complete, redaction wired, E2E + exit-code matrix + coverage floors verified (see specs/007-get-out-collect-collect-redact-and-push/spec.md Status)
+- Go 1.25.0 (existing stack) + new `pkg/batch` (batchingEmitter — `collector.RecordEmitter` decorator: buffer → `RedactBatch` per chunk → `PostBatch` bare array, ack-gated per-batch state promotion with immediate 0600 atomic `StateStore.Save`, `DefaultRedactBatchSize`/`DefaultIngestBatchSize` constants), `internal/cli/calibrate.go` + `verify.go` subcommands, `--redact-batch-size`/`--ingest-batch-size` collect flags (1..500) (008-one-time-backfill-of-full-history-into-r)
 
 ## Project Structure
 
@@ -23,7 +24,9 @@ get-out/
 ├── internal/cli/             # Command implementations
 │   ├── root.go               # Base command and global flags
 │   ├── selfservice.go        # Self-service commands (init, doctor, setup-browser)
-│   ├── collect.go            # collect command — streams, redacts, pushes over SSH tunnel (007); flags --full/--conversation
+│   ├── collect.go            # collect command — streams, redacts, pushes over SSH tunnel (007); flags --full/--conversation; batch flags --redact-batch-size/--ingest-batch-size, wires pkg/batch emitter (008)
+│   ├── calibrate.go          # calibrate command — Ollama throughput harness, batch-size recommendation (008)
+│   ├── verify.go             # verify command — raw/ census vs export-index.json baseline diff (008)
 │   ├── exitcodes.go          # stable exit codes 0/1/2/3/4/5/6/7 for launchd (007)
 │   ├── helpers.go            # Shared formatting helpers
 │   ├── spinner.go            # Progress spinner used by collect's streaming loop
@@ -34,6 +37,7 @@ get-out/
 │   ├── slackapi/             # Slack API client (browser + bot modes)
 │   ├── rawrecord/            # Raw record contract: MessageRecord, ValidateBytes, RecordPath, DayBucket, DedupKey, ContentHash, StripRaw, FilePerm/DirPerm — raw JSONL schema + on-disk layout (#21, a306e77)
 │   ├── collector/            # Incremental streaming collection with inline threads (006: collector.go, state.go, scope.go, errors.go, fake_client.go, fake_emitter.go)
+│   ├── batch/                # Batching emitter — RecordEmitter decorator: buffer, RedactBatch per chunk, PostBatch per batch, ack-gated per-batch state promote + durable Save (008: emitter.go)
 │   ├── redact/               # Granite Guardian classification + redaction (#22)
 │   ├── ollama/               # Ollama REST API client and Granite Guardian classifier
 │   ├── parser/               # Slack mrkdwn conversion (Docs-neutral)
@@ -105,6 +109,7 @@ When making changes, always review and update:
 3. **Constitution** - Architectural decisions
 
 ## Recent Changes
+- 008-one-time-backfill-of-full-history-into-r: Batched push path for `get-out collect --full` (~80K messages) — new `pkg/batch` batchingEmitter (buffer → `RedactBatch` per chunk → `PostBatch` bare array, ack-gated per-batch state promotion with immediate 0600 atomic Save), `--redact-batch-size`/`--ingest-batch-size` collect flags (1..500, interim defaults 100/50 until M1 calibration, per FR-005), new `get-out calibrate` (Ollama throughput harness → recommended batch size + pacing) and `get-out verify` (raw/ census vs `export-index.json` baseline diff, pass/flag per conversation) commands, FR-013 per-batch progress logging — see `specs/008-one-time-backfill-of-full-history-into-r/`
 - 007-get-out-collect-collect-redact-and-push: `get-out collect` v2 wiring — collector (#23) → Granite Guardian redaction (#22) → bare-array `POST /ingest` over an SSH local forward to lap1 (#24); ack-gated `collector-state.json` (FR-009/FR-010), composable `--full`/`--conversation` flags, stable exit codes 0/1/2/3/4/5/6/7 (FR-015), new `pkg/push` + `pkg/tunnel`, flag-parse errors exit 2 via root `FlagErrorFunc`; raw/ retired on M1 when `collector.ingestEndpoint` is set (FR-019) — see `specs/007-get-out-collect-collect-redact-and-push/spec.md`
 - 020-config-cleanup-v2: Stripped Google/local-export legacy fields from `pkg/config/types.go` and `*.json.example`, deleted legacy channels example, added `CollectorConfig`/`ServerConfig` with validation (loopback-only `IngestBind`, HTTPS `IngestEndpoint`, SSH `SSHTarget` allow-list, `..` traversal guard), loader tolerates old fields with warnings, `doctor` flags plaintext token — see `config/settings.json.example` for `collector` (M1) and `server` (lap1) role sections
 - 006-collector-incremental-streaming: Added Go 1.25.0 + Chromedp (CDP via `pkg/chrome`), `pkg/slackapi` (`client.go`, `ratelimit.go`, `errors.go`, `types.go`), `pkg/rawrecord` (commit a306e77 — `MessageRecord`, `RecordPath`, `ContentHash`, `StripRaw`, `FilePerm`), `pkg/config` (`conversations.json` scope), `pkg/secrets` (if credential helpers needed), cobra v1.10.2 (CLI), charmbracelet/huh + lipgloss (existing self-service UX)
