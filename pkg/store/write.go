@@ -210,7 +210,12 @@ func (s *Store) PutUsers(users []User) error {
 // closed or read-only fails before any SQL runs, and a failure inside fn
 // rolls the transaction back and returns the cause — and, if the rollback
 // itself fails, both errors joined, because a silently un-rolled-back
-// transaction would resurface far from its cause.
+// transaction would resurface far from its cause. After a successful
+// commit the WAL sidecars are re-tightened (store-schema FR-008): a
+// database restored as only the .db file opens without them, so a batch
+// write may be where SQLite first creates them, at the filesystem's
+// default mode — and that enforcement failure reports the mode gap, never
+// a failed batch.
 func (s *Store) runWriteTx(op string, fn func(tx *sql.Tx) error) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("%s: store is closed", op)
@@ -233,6 +238,13 @@ func (s *Store) runWriteTx(op string, fn func(tx *sql.Tx) error) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("%s: commit: %w", op, err)
+	}
+	// The batch is durable; the sidecars this commit may have created are
+	// not yet owner-only. tightenSidecars wraps any failure with op, so
+	// returning it directly reports the enforcement gap without implying
+	// the batch rolled back.
+	if err := tightenSidecars(op, s.path); err != nil {
+		return err
 	}
 	return nil
 }

@@ -159,14 +159,16 @@ type SearchOptions struct {
 	// Since is the inclusive lower time bound: a message matches when its
 	// ts is at or after it. Empty means unbounded. The value is canonical
 	// Slack seconds.microseconds text, compared lexicographically — which
-	// is chronological order on the canonical form (design decision 5).
+	// is chronological order on the canonical form (design decision 5). A
+	// non-empty value MUST match that canonical shape and is validated
+	// before any SQL runs (store-access FR-004).
 	Since string `json:"since"`
 
 	// Until is the exclusive upper time bound: a message matches when its
 	// ts is strictly before it, so a message whose ts equals the bound is
 	// excluded while one a microsecond earlier is not. Empty means
 	// unbounded. The value is canonical Slack seconds.microseconds text,
-	// like Since.
+	// like Since, with the same MUST and the same validation.
 	Until string `json:"until"`
 
 	// Limit is the maximum number of results. Zero or negative resolves to

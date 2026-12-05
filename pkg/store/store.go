@@ -105,7 +105,7 @@ func Open(path string) (*Store, error) {
 	// an unclean shutdown left behind — is present and can be tightened.
 	// Sidecars that first appear during later batch writes are the write
 	// path's responsibility; Open only enforces the state it produced.
-	if err := tightenSidecars(clean); err != nil {
+	if err := tightenSidecars("open store", clean); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -280,17 +280,19 @@ func tightenFileMode(op, path string) error {
 // path to dbPerm whenever they exist and are more permissive: SQLite creates
 // them from filesystem defaults, so without this pass they would be 0644
 // under a typical umask. Sidecars that do not exist yet are skipped — the
-// write path re-tightens after batch commits once it exists.
-func tightenSidecars(path string) error {
+// write path re-tightens after every successful batch commit, so sidecars
+// SQLite first creates during a later write are caught there (store-schema
+// FR-008).
+func tightenSidecars(op, path string) error {
 	for _, suffix := range []string{"-wal", "-shm"} {
 		sidecar := sidecarPath(path, suffix)
 		if _, err := os.Stat(sidecar); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			return fmt.Errorf("open store: stat %s: %w", sidecar, err)
+			return fmt.Errorf("%s: stat %s: %w", op, sidecar, err)
 		}
-		if err := tightenFileMode("open store", sidecar); err != nil {
+		if err := tightenFileMode(op, sidecar); err != nil {
 			return err
 		}
 	}
@@ -305,11 +307,20 @@ func tightenSidecars(path string) error {
 // cleanly or recovered deliberately, so the unclean state is made loud
 // instead. A non-empty -shm file counts as an index and is left to
 // SQLite's own validation: the concurrent build-while-read case it enables
-// is exactly what WAL journaling is for.
+// is exactly what WAL journaling is for. Only an absent write-ahead log is
+// clean state: any other stat failure — a permission or IO error — is
+// returned rather than swallowed as "no WAL".
 func refuseUncleanWAL(path string) error {
-	walInfo, err := os.Stat(sidecarPath(path, "-wal"))
-	if err != nil || walInfo.Size() == 0 {
-		return nil // no write-ahead log, or one already checkpointed
+	walPath := sidecarPath(path, "-wal")
+	walInfo, err := os.Stat(walPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // no write-ahead log: the database is self-contained
+	}
+	if err != nil {
+		return fmt.Errorf("open store read-only: stat %s: %w", walPath, err)
+	}
+	if walInfo.Size() == 0 {
+		return nil // a zero-byte write-ahead log is already checkpointed
 	}
 	shmInfo, err := os.Stat(sidecarPath(path, "-shm"))
 	if err != nil || shmInfo.Size() == 0 {
