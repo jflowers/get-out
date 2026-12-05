@@ -2489,6 +2489,169 @@ func TestBuildCollectorConfig_DoesNotMutateExisting(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// T016 (specs/007-v2-cli-roles): US1 server flag-to-config builder —
+// fallback chain and validator reuse in isolation
+// ---------------------------------------------------------------------------
+
+// TestBuildServerConfig_FallbackChainAndValidation covers the T016
+// builder's decision table in isolation (AP-003: flag values and existing
+// settings are injected, so the builder is testable without the command
+// path that wires it in T021 — the T009-T012 command-path cases stay the
+// end-to-end contract and turn green as T017-T022 land). The table pins the
+// per-field fallback chain contracts/cli.md §1.4 pins — flag value, then
+// existing settings.json value, then the §1.2 contract default — including
+// the two properties that keep an idempotent re-run honest (FR-005): an
+// omitted flag keeps the existing value rather than resetting it to the
+// fresh-run default, and an empty mcpAccessConfig is valid because
+// ServerConfig.Validate checks the traversal rule only when non-empty
+// (FR-003). Validation cases assert the §1.6 field prefixes plus the rule
+// keywords on the pkg/config errors the builder MUST reuse rather than
+// re-implement (research.md Decision 2) — a duplicated, drift-prone
+// re-validation fails these cases too.
+func TestBuildServerConfig_FallbackChainAndValidation(t *testing.T) {
+	t.Parallel()
+
+	// Seed values shared by the fallback cases. Every existing value is
+	// non-default so a fallback that silently applied the contracts/cli.md
+	// §1.2 fresh-run defaults (or clobbered the field to empty) fails the
+	// value assertion instead of passing by coincidence.
+	const (
+		mcpA     = "/srv/get-out/mcp-access.json"
+		mcpB     = "/srv/mcp-b.json"
+		bindKeep = "localhost:9443"
+		dataKeep = "/srv/get-out/data"
+	)
+
+	tests := []struct {
+		// name identifies the case in test output.
+		name string
+		// flags carries the init flag values exactly as cobra's StringVar
+		// parsing would assign them; an explicitly empty flag is
+		// indistinguishable from an omitted one (initFlags zero values,
+		// contracts/cli.md §1.4).
+		flags initFlags
+		// existing is the pre-write settings the builder falls back to;
+		// nil models a fresh host with no settings.json at all.
+		existing *config.Settings
+		// want is the expected built section (success cases only).
+		want config.ServerConfig
+		// wantErrParts are the substrings the returned error must carry:
+		// the §1.6 field prefix plus the violated rule keyword; empty
+		// expects success.
+		wantErrParts []string
+	}{
+		{
+			name:     "flag values win over existing values and defaults",
+			flags:    initFlags{DataDir: "/srv/data-b", IngestBind: "localhost:9444", MCPAccessConfig: mcpB},
+			existing: &config.Settings{Server: &config.ServerConfig{DataDir: dataKeep, IngestBind: bindKeep, MCPAccessConfig: mcpA}},
+			want:     config.ServerConfig{DataDir: "/srv/data-b", IngestBind: "localhost:9444", MCPAccessConfig: mcpB},
+		},
+		{
+			name:     "omitted flags keep the existing values, not the fresh-run defaults",
+			flags:    initFlags{},
+			existing: &config.Settings{Server: &config.ServerConfig{DataDir: dataKeep, IngestBind: bindKeep, MCPAccessConfig: mcpA}},
+			want:     config.ServerConfig{DataDir: dataKeep, IngestBind: bindKeep, MCPAccessConfig: mcpA},
+		},
+		{
+			name:     "empty existing fields fall through to the contract defaults",
+			flags:    initFlags{MCPAccessConfig: mcpA},
+			existing: &config.Settings{Server: &config.ServerConfig{}},
+			want:     config.ServerConfig{DataDir: config.DefaultServerDataDir, IngestBind: config.DefaultServerIngestBind, MCPAccessConfig: mcpA},
+		},
+		{
+			name:     "fresh host with no flags gets contract defaults and a valid empty mcpAccessConfig",
+			flags:    initFlags{},
+			existing: nil,
+			want:     config.ServerConfig{DataDir: config.DefaultServerDataDir, IngestBind: config.DefaultServerIngestBind, MCPAccessConfig: ""},
+		},
+		{
+			name:     "existing settings without a server section default like a fresh host",
+			flags:    initFlags{},
+			existing: config.DefaultSettings(),
+			want:     config.ServerConfig{DataDir: config.DefaultServerDataDir, IngestBind: config.DefaultServerIngestBind, MCPAccessConfig: ""},
+		},
+		{
+			name:         "non-loopback bind over a valid existing value is rejected with the field prefix",
+			flags:        initFlags{IngestBind: "0.0.0.0:8080"},
+			existing:     &config.Settings{Server: &config.ServerConfig{DataDir: dataKeep, IngestBind: bindKeep, MCPAccessConfig: mcpA}},
+			wantErrParts: []string{"server.ingestBind", "loopback"},
+		},
+		{
+			name:         "traversing data dir names the path segment",
+			flags:        initFlags{DataDir: "../escape"},
+			wantErrParts: []string{"server.dataDir", `contains a ".." path segment`},
+		},
+		{
+			name:         "traversing mcp config names the path segment",
+			flags:        initFlags{MCPAccessConfig: "../mcp.json"},
+			wantErrParts: []string{"server.mcpAccessConfig", `contains a ".." path segment`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := buildServerConfig(tt.flags, tt.existing)
+			if len(tt.wantErrParts) > 0 {
+				if err == nil {
+					t.Fatalf("buildServerConfig(%+v) succeeded; the built section must fail Settings.Validate before any merge (FR-006)", tt.flags)
+				}
+				for _, part := range tt.wantErrParts {
+					if !strings.Contains(err.Error(), part) {
+						t.Errorf("buildServerConfig error = %q, want it to name %q (contracts/cli.md §1.6 error contract)", err.Error(), part)
+					}
+				}
+				if got != nil {
+					t.Errorf("buildServerConfig returned a section alongside the error; a rejected build must return nil (%+v)", *got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("buildServerConfig(%+v) error = %v, want nil", tt.flags, err)
+			}
+			if got == nil {
+				t.Fatal("buildServerConfig returned a nil section with a nil error")
+			}
+			if *got != tt.want {
+				t.Errorf("built server section = %+v, want %+v", *got, tt.want)
+			}
+		})
+	}
+}
+
+// TestBuildServerConfig_DoesNotMutateExisting pins the FR-004 merge
+// precondition the T017 merge builds on: the builder snapshots the existing
+// server section by value and returns a freshly allocated one, so the
+// caller's Settings — whose role pointers the merge preserves or replaces
+// wholesale — is never edited in place. A builder that wrote through
+// existing.Server would let a failed or superseded build leak partial
+// values into the settings the merge is about to persist.
+func TestBuildServerConfig_DoesNotMutateExisting(t *testing.T) {
+	t.Parallel()
+
+	existing := &config.Settings{
+		SlackWorkspaceURL: "https://myteam.slack.com",
+		Collector:         &config.CollectorConfig{IngestEndpoint: "https://a.example.invalid", SSHTarget: "lap1", StateDir: "/srv/state-a"},
+		Server:            &config.ServerConfig{DataDir: "/srv/data", IngestBind: "127.0.0.1:8080", MCPAccessConfig: "/srv/mcp-a.json"},
+	}
+	serverBefore := *existing.Server
+	collectorBefore := *existing.Collector
+
+	got, err := buildServerConfig(initFlags{IngestBind: "localhost:9443"}, existing)
+	if err != nil {
+		t.Fatalf("buildServerConfig error = %v, want nil", err)
+	}
+	if got.IngestBind != "localhost:9443" {
+		t.Errorf("built server.ingestBind = %q, want the flag value %q", got.IngestBind, "localhost:9443")
+	}
+	if *existing.Server != serverBefore {
+		t.Errorf("builder mutated the existing server section: got %+v, want %+v (the merge must receive the caller's pointers intact, FR-004)", *existing.Server, serverBefore)
+	}
+	if *existing.Collector != collectorBefore {
+		t.Errorf("builder disturbed the inactive collector section: got %+v, want %+v", *existing.Collector, collectorBefore)
+	}
+}
+
 // TestCheckChrome_Reachable covers checkChrome's passing path: a live HTTP
 // server on 127.0.0.1 counts as a reachable Chrome debug port.
 func TestCheckChrome_Reachable(t *testing.T) {
