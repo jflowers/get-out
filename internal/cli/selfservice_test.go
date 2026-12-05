@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/secrets"
+	"github.com/jflowers/get-out/pkg/slackapi"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -598,10 +600,10 @@ func TestCheckOllama_AllOK(t *testing.T) {
 	srv := ollamaMockServer(t, []string{"granite-guardian:8b", "llama3:latest"})
 	defer srv.Close()
 
-	// checkOllama creates its own client internally, but we need to test
-	// with our mock server. Since checkOllama uses ollama.NewClient which
-	// uses the default HTTP client, we test by calling checkOllama with
-	// the mock server's URL as the endpoint.
+	// checkOllama builds its client through the newOllamaClient seam, whose
+	// production default is ollama.NewClient with the default HTTP client —
+	// so the mock server's URL as the endpoint is probed exactly as
+	// production would probe a configured endpoint (T025 rewiring).
 	d := newDoctor(io.Discard)
 	d.checkOllama(srv.URL, "granite-guardian:8b")
 	if d.passCount != 2 {
@@ -641,6 +643,231 @@ func TestCheckOllama_ModelMissing(t *testing.T) {
 	}
 	if d.failCount != 1 {
 		t.Errorf("got fail=%d, want 1 (model missing)", d.failCount)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// T026: checkTokenValid tests — hermetic through the chromeConnect and
+// slackValidateAuth seams (no live Chrome, no Slack session)
+// ---------------------------------------------------------------------------
+
+// fakeChromeSession is the hermetic chromeSession stand-in for doctor's
+// browser checks: canned targets, credentials, and errors instead of a live
+// Chrome. It satisfies the chromeSession seam exactly, so checkSlackTab and
+// checkTokenValid run against it unmodified.
+type fakeChromeSession struct {
+	targets  []chrome.TargetInfo
+	listErr  error
+	creds    *chrome.SlackCredentials
+	credsErr error
+}
+
+// ListTargets returns the canned target list (or error).
+func (s *fakeChromeSession) ListTargets(ctx context.Context) ([]chrome.TargetInfo, error) {
+	return s.targets, s.listErr
+}
+
+// ExtractCredentials returns the canned credentials (or error).
+func (s *fakeChromeSession) ExtractCredentials(ctx context.Context) (*chrome.SlackCredentials, error) {
+	return s.creds, s.credsErr
+}
+
+// Close is a no-op: the fake owns no browser to close.
+func (s *fakeChromeSession) Close() {}
+
+// fakeChromeConnector hands the browser checks a canned session (or a
+// connection error) through the chromeConnect seam.
+type fakeChromeConnector struct {
+	session chromeSession
+	err     error
+}
+
+// Connect returns the canned session or error.
+func (c fakeChromeConnector) Connect(ctx context.Context, cfg *chrome.Config) (chromeSession, error) {
+	return c.session, c.err
+}
+
+// withChromeConnect installs c as the chromeConnect seam for the test's
+// duration and restores the production connector via t.Cleanup. Tests that
+// override seams MUST NOT call t.Parallel: the seams are package-level vars
+// shared by the whole package (the T005 seam-doc isolation discipline).
+func withChromeConnect(t *testing.T, c chromeConnector) {
+	t.Helper()
+	orig := chromeConnect
+	chromeConnect = c
+	t.Cleanup(func() { chromeConnect = orig })
+}
+
+// withSlackValidateAuth installs f as the slackValidateAuth seam for the
+// test's duration and restores the production closure via t.Cleanup. Same
+// no-t.Parallel discipline as withChromeConnect.
+func withSlackValidateAuth(t *testing.T, f func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error)) {
+	t.Helper()
+	orig := slackValidateAuth
+	slackValidateAuth = f
+	t.Cleanup(func() { slackValidateAuth = orig })
+}
+
+// slackTabTarget is the canned target list entry every token-check test
+// uses: a page-type tab on a slack.com URL, which IsSlackURL counts.
+func slackTabTarget() chrome.TargetInfo {
+	return chrome.TargetInfo{TargetID: "T1", Type: "page", URL: "https://app.slack.com/client/T000/C000"}
+}
+
+func TestCheckTokenValid_AuthOK(t *testing.T) {
+	var gotToken, gotCookie string
+	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
+		targets: []chrome.TargetInfo{slackTabTarget()},
+		creds:   &chrome.SlackCredentials{Token: "xoxc-token-secret", Cookie: "d-cookie-secret", TeamID: "T000", TeamDomain: "get-out"},
+	}})
+	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
+		gotToken, gotCookie = token, cookie
+		return &slackapi.AuthTestResponse{OK: true, Team: "get-out", User: "op"}, nil
+	})
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkTokenValid(9222)
+
+	if d.passCount != 1 || d.warnCount != 0 || d.failCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 1/0/0\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	// The extracted credentials must cross into the validate seam unmodified
+	// — doctor tests the exact credentials collect would use.
+	if gotToken != "xoxc-token-secret" || gotCookie != "d-cookie-secret" {
+		t.Errorf("seam received token=%q cookie=%q; want the extracted credentials handed through unmodified", gotToken, gotCookie)
+	}
+	out := buf.String()
+	for _, sub := range []string{"Slack token: valid", "team get-out", "user op"} {
+		if !strings.Contains(out, sub) {
+			t.Errorf("output missing %q\noutput: %s", sub, out)
+		}
+	}
+	// FR-011: the token and cookie values never print.
+	for _, secret := range []string{"xoxc-token-secret", "d-cookie-secret"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("output leaked %q\noutput: %s", secret, out)
+		}
+	}
+}
+
+func TestCheckTokenValid_NoSlackTabSkippedNotFailed(t *testing.T) {
+	// Spec Edge Case 4: Chrome is up but no Slack tab is open — the token
+	// check MUST be skipped (warn), never reported as pass or fail, and the
+	// auth seam is never reached.
+	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
+		targets: []chrome.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://example.com/"}},
+	}})
+	authCalled := false
+	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
+		authCalled = true
+		return &slackapi.AuthTestResponse{OK: true}, nil
+	})
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkTokenValid(9222)
+
+	if d.warnCount != 1 || d.passCount != 0 || d.failCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 0/1/0 (skipped, not passed, not failed)\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	if authCalled {
+		t.Error("auth seam reached without a Slack tab — the skip must happen before extraction")
+	}
+	if !strings.Contains(buf.String(), "Slack token check skipped (no Slack tab in Chrome)") {
+		t.Errorf("output missing skip diagnostic\noutput: %s", buf.String())
+	}
+}
+
+func TestCheckTokenValid_AuthErrorFailsWithHint(t *testing.T) {
+	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
+		targets: []chrome.TargetInfo{slackTabTarget()},
+		creds:   &chrome.SlackCredentials{Token: "xoxc-token-secret", Cookie: "d-cookie-secret"},
+	}})
+	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
+		return nil, errors.New("authentication error: invalid_auth")
+	})
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkTokenValid(9222)
+
+	if d.failCount != 1 || d.passCount != 0 || d.warnCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 0/0/1\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	out := buf.String()
+	for _, sub := range []string{"Slack token: not valid", "Run: get-out setup-browser", "invalid_auth"} {
+		if !strings.Contains(out, sub) {
+			t.Errorf("output missing %q\noutput: %s", sub, out)
+		}
+	}
+	for _, secret := range []string{"xoxc-token-secret", "d-cookie-secret"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("output leaked %q\noutput: %s", secret, out)
+		}
+	}
+}
+
+func TestCheckTokenValid_ExtractErrorFailsWithHint(t *testing.T) {
+	// A Slack tab exists but localStorage has no usable xoxc token — the
+	// credential path is broken, which is a fail (the operator must re-run
+	// setup-browser), never a silent skip.
+	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
+		targets:  []chrome.TargetInfo{slackTabTarget()},
+		credsErr: errors.New("no valid xoxc token found in localStorage"),
+	}})
+	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
+		t.Error("auth seam reached despite extraction failure")
+		return nil, errors.New("unreachable")
+	})
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkTokenValid(9222)
+
+	if d.failCount != 1 || d.passCount != 0 || d.warnCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 0/0/1\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	out := buf.String()
+	for _, sub := range []string{"Slack token: browser credentials unavailable", "Run: get-out setup-browser"} {
+		if !strings.Contains(out, sub) {
+			t.Errorf("output missing %q\noutput: %s", sub, out)
+		}
+	}
+}
+
+func TestCheckTokenValid_ConnectErrorSkips(t *testing.T) {
+	withChromeConnect(t, fakeChromeConnector{err: errors.New("could not dial")})
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkTokenValid(9222)
+
+	if d.warnCount != 1 || d.passCount != 0 || d.failCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 0/1/0 (connection failure skips)\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	if !strings.Contains(buf.String(), "Slack token check skipped (could not connect to Chrome)") {
+		t.Errorf("output missing skip diagnostic\noutput: %s", buf.String())
+	}
+}
+
+// TestCheckSlackTab_FakeSession covers the T025 rewiring end-to-end: the
+// check connects through the chromeConnect seam and evaluates the session's
+// target list, so a fake session with a Slack tab passes.
+func TestCheckSlackTab_FakeSession(t *testing.T) {
+	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
+		targets: []chrome.TargetInfo{slackTabTarget()},
+	}})
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkSlackTab(9222, "https://app.slack.com")
+
+	if d.passCount != 1 || d.warnCount != 0 || d.failCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 1/0/0\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	if !strings.Contains(buf.String(), "Slack tab found (1 tab(s))") {
+		t.Errorf("output missing Slack tab pass line\noutput: %s", buf.String())
 	}
 }
 
@@ -1024,6 +1251,15 @@ func TestCheckLegacyService(t *testing.T) {
 // v1 service, no old config dir), making the expected pass/warn/fail counts
 // exact rather than incidental. runDoctor itself stays a thin os.Exit
 // wrapper around runDoctorChecks.
+//
+// T024 (FR-007) moved the Chrome, Slack tab, token, and Ollama checks into
+// the collector suite, gated on pointer presence of the collector section:
+// the no-collector scenarios below therefore count baseline rows only and
+// assert the no-role hint, while the collector-role scenario (ollama
+// unreachable) counts the suite's Chrome-down skips and Ollama failure
+// (research.md Decision 3: on no-role or server-only hosts the three former
+// unconditional checks no longer run, so baseline counts differ by role
+// configuration).
 func TestRunDoctor(t *testing.T) {
 	// Sentinel value proving the no-leak rule at the orchestration level:
 	// the full doctor flow never prints the token value (CC-FR-004).
@@ -1043,20 +1279,22 @@ func TestRunDoctor(t *testing.T) {
 		{
 			// settings.json is optional: LoadSettings returns defaults with
 			// no error, so doctor starts from DefaultSettings (Ollama nil →
-			// sensitivity check skipped) without a degradation warning.
+			// sensitivity check skipped) without a degradation warning. No
+			// collector section → baseline only, plus the FR-007 no-role
+			// hint (uncounted) pointing at init.
 			name:     "missing settings degrades to defaults without warning",
 			dirMode:  0700,
 			files:    nil,
 			wantPass: 2, // config directory, collector-state first run
-			wantWarn: 2, // people.json missing, Slack tab check skipped
-			wantFail: 2, // conversations.json missing, Chrome unreachable
+			wantWarn: 1, // people.json missing
+			wantFail: 1, // conversations.json missing
 			wantOutput: []string{
 				"Config directory exists",
 				"conversations.json: failed to read conversations config",
 				"people.json not found",
-				"Chrome not reachable on port 1",
-				"Slack tab check skipped (Chrome not reachable)",
+				"No role configured — run: get-out init --role collector|server",
 			},
+			notOutput: []string{"Chrome not reachable", "── Collector ──"},
 		},
 		{
 			// CS-005: a hard settings load error is reported as a warning and
@@ -1067,8 +1305,8 @@ func TestRunDoctor(t *testing.T) {
 			},
 			dirMode:  0700,
 			wantPass: 2,
-			wantWarn: 3, // settings load failure, people.json missing, Slack tab skipped
-			wantFail: 2,
+			wantWarn: 2, // settings load failure, people.json missing
+			wantFail: 1, // conversations.json missing
 			wantOutput: []string{
 				"settings.json failed to load: failed to parse settings",
 			},
@@ -1083,8 +1321,8 @@ func TestRunDoctor(t *testing.T) {
 			},
 			dirMode:  0700,
 			wantPass: 2,
-			wantWarn: 3, // hygiene warning, people.json missing, Slack tab skipped
-			wantFail: 2,
+			wantWarn: 2, // hygiene warning, people.json missing
+			wantFail: 1, // conversations.json missing
 			wantOutput: []string{
 				"plaintext slackBotToken in settings.json — SHOULD be removed (code never reads it)",
 				"jq 'del(.slackBotToken)'",
@@ -1101,8 +1339,8 @@ func TestRunDoctor(t *testing.T) {
 			},
 			dirMode:  0700,
 			wantPass: 2,
-			wantWarn: 4, // two orphan files, people.json missing, Slack tab skipped
-			wantFail: 2,
+			wantWarn: 3, // two orphan files, people.json missing
+			wantFail: 1, // conversations.json missing
 			wantOutput: []string{
 				"Orphaned Drive file present: credentials.json (SHOULD be deleted manually)",
 				"Orphaned Drive file present: token.json (SHOULD be deleted manually)",
@@ -1114,30 +1352,36 @@ func TestRunDoctor(t *testing.T) {
 			name:     "config dir permissions broader than 0700 warn without failing",
 			dirMode:  0755,
 			wantPass: 2,
-			wantWarn: 3, // permissions, people.json missing, Slack tab skipped
-			wantFail: 2,
+			wantWarn: 2, // permissions, people.json missing
+			wantFail: 1, // conversations.json missing
 			wantOutput: []string{
 				"Config directory exists",
 				"Config directory permissions are broader than 0700",
 			},
 		},
 		{
-			// The Ollama sensitivity check is conditional (T022): it only
-			// runs when settings configure it. An enabled but unreachable
-			// endpoint fails the check without failing the doctor run's
-			// other results.
+			// The Ollama sensitivity check is conditional (T022/T029): it
+			// only runs when settings configure it — and since T024 it runs
+			// inside the collector suite, so the section must be present.
+			// An enabled but unreachable endpoint fails the check without
+			// failing the doctor run's other results; Chrome down (port 1)
+			// skips C2/C3 as warns, never fails. Single role → no section
+			// label (contracts/cli.md §2.4 dual-role labeling).
 			name: "ollama enabled but unreachable fails the sensitivity check",
 			files: map[string]string{
-				"settings.json": `{"ollama": {"enabled": true, "endpoint": "http://127.0.0.1:1", "model": "granite-guardian:8b"}}`,
+				"settings.json": `{"collector": {}, "ollama": {"enabled": true, "endpoint": "http://127.0.0.1:1", "model": "granite-guardian:8b"}}`,
 			},
 			dirMode:  0700,
-			wantPass: 2,
-			wantWarn: 2, // people.json missing, Slack tab check skipped
+			wantPass: 2, // config directory, collector-state first run
+			wantWarn: 3, // people.json missing, Slack tab skipped, Slack token skipped
 			wantFail: 3, // conversations.json missing, Chrome unreachable, Ollama unreachable
 			wantOutput: []string{
 				"Ollama: not reachable at http://127.0.0.1:1",
 				"Start Ollama: ollama serve",
+				"Slack tab check skipped (Chrome not reachable)",
+				"Slack token check skipped (Chrome not reachable)",
 			},
+			notOutput: []string{"── Collector ──", "No role configured"},
 		},
 		{
 			// T019: a stranded v1 ~/.config/get-out alongside the new
@@ -1146,8 +1390,8 @@ func TestRunDoctor(t *testing.T) {
 			dirMode:    0700,
 			legacyHome: true,
 			wantPass:   2,
-			wantWarn:   3, // old dir, people.json missing, Slack tab check skipped
-			wantFail:   2,
+			wantWarn:   2, // old dir, people.json missing
+			wantFail:   1, // conversations.json missing
 			wantOutput: []string{
 				"Old config dir ~/.config/get-out/ still exists alongside ~/.get-out/",
 				"Run: rm -rf ~/.config/get-out/",
