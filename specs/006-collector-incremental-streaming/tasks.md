@@ -161,12 +161,12 @@ All paths are repo-relative. New package is `pkg/collector/`; CLI wiring is `int
 
 ### Implementation for User Story 5
 
-- [ ] T035 [US5] Enforce scope-as-boundary end-to-end: assert no `conversations.list` discovery path is called, ignore/de-drop any message from an unlisted conversation even if observed via a future API surface, and propagate the Foundational loader's fail-fast error with path context for missing/empty scope in `pkg/collector/collector.go`
-- [ ] T036 [US5] Harden scope edge handling: idempotent dedup of duplicate conversation IDs in `conversations.json` to one entry per ID, stable ordering for deterministic `RunSummary`, and error messages that name the missing scope per US-5 acceptance scenarios in `pkg/collector/scope.go`
+- [x] T035 [US5] Enforce scope-as-boundary end-to-end: assert no `conversations.list` discovery path is called, ignore/de-drop any message from an unlisted conversation even if observed via a future API surface, and propagate the Foundational loader's fail-fast error with path context for missing/empty scope in `pkg/collector/collector.go`
+- [x] T036 [US5] Harden scope edge handling: idempotent dedup of duplicate conversation IDs in `conversations.json` to one entry per ID, stable ordering for deterministic `RunSummary`, and error messages that name the missing scope per US-5 acceptance scenarios in `pkg/collector/scope.go`
 
 ### Tests for User Story 5
 
-- [ ] T037 [US5] Add scope enforcement tests: two-ID scope collects only those two IDs (third seeded conversation ignored), unlisted conversation ID is not emitted even if observed, duplicate IDs in scope collapse to one collection pass, and missing/empty scope fails fast with an error naming the missing scope in `pkg/collector/scope_test.go`
+- [x] T037 [US5] Add scope enforcement tests: two-ID scope collects only those two IDs (third seeded conversation ignored), unlisted conversation ID is not emitted even if observed, duplicate IDs in scope collapse to one collection pass, and missing/empty scope fails fast with an error naming the missing scope in `pkg/collector/scope_test.go`
 
 **Checkpoint**: Scope boundary is proven — no over-collection and clear fail-fast on misconfiguration.
 

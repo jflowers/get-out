@@ -28,7 +28,13 @@ import (
 //
 // The zero value is not a valid scope — it authorizes nothing — so scopes
 // are constructed through NewCollectionScope, which enforces every property
-// above.
+// above and self-validates its output. The properties are load-bearing
+// collector invariants rather than constructor conveniences, so they are
+// collected in the scope's validate method, which New also applies to a
+// hand-built Options.Scope: a scope assembled outside the constructor —
+// duplicate or unsorted IDs, a malformed ID, IDs and ByID disagreeing —
+// fails construction there with the same error the constructor would have
+// produced.
 type CollectionScope struct {
 	// IDs is the lexicographically sorted, deduplicated list of
 	// conversation IDs in scope. Run iterates it directly.
@@ -42,6 +48,13 @@ type CollectionScope struct {
 	ByID map[string]config.ConversationConfig
 }
 
+// errEmptyScope is the sentinel NewCollectionScope returns when no
+// exportable entry remains (FR-003, US-5). LoadCollectionScope matches it
+// with errors.Is and replaces it with an error naming the file by its
+// path — the same shape as its missing-file error — so both US-5
+// scenario-3 failures name the missing scope by its path.
+var errEmptyScope = errors.New("collection scope is empty: conversations.json contains no conversations with export enabled")
+
 // NewCollectionScope builds a CollectionScope from conversations.json
 // entries as loaded by config.LoadConversations. It keeps only entries
 // with Export set — the filter runs before deduplication, so an unexported
@@ -50,16 +63,19 @@ type CollectionScope struct {
 // lexicographically so runs and RunSummary output are deterministic.
 //
 // It fails fast with an error naming the missing scope when no exportable
-// entry remains (FR-003, US-5), and with an error naming the offending
-// value when a kept ID fails the Slack conversation-ID charset
-// ^[CDGW][A-Z0-9]+$ — the same pattern pkg/config validates at its own
-// boundary and this package's state validation enforces on state-file
-// keys. The constructor re-checks because it accepts any entries, not only
-// ones LoadConversations already validated, and an in-scope ID flows into
-// Slack requests and RecordPath's conversation path segment, so a
-// malformed ID must be rejected here rather than deep in record emission.
-// ID validation walks the sorted IDs so a given input always fails
-// identically.
+// entry remains (FR-003, US-5) — the errEmptyScope sentinel, which
+// LoadCollectionScope replaces with an error naming the file by its path,
+// mirroring its missing-file case. A kept ID failing the Slack
+// conversation-ID charset ^[CDGW][A-Z0-9]+$ fails through validate with an
+// error naming the offending value — the same pattern pkg/config validates
+// at its own boundary and this package's state validation enforces on
+// state-file keys. The constructor re-checks because it accepts any
+// entries, not only ones LoadConversations already validated, and an
+// in-scope ID flows into Slack requests and RecordPath's conversation path
+// segment, so a malformed ID must be rejected here rather than deep in
+// record emission. The constructor self-validates its assembled output, so
+// every scope it returns has passed the same invariant check New applies
+// to a hand-built one.
 func NewCollectionScope(convs []config.ConversationConfig) (*CollectionScope, error) {
 	byID := make(map[string]config.ConversationConfig, len(convs))
 	for _, conv := range convs {
@@ -72,16 +88,59 @@ func NewCollectionScope(convs []config.ConversationConfig) (*CollectionScope, er
 		byID[conv.ID] = conv
 	}
 	if len(byID) == 0 {
-		return nil, errors.New("collection scope is empty: conversations.json contains no conversations with export enabled")
+		return nil, errEmptyScope
 	}
-	ids := make([]string, 0, len(byID))
-	for _, id := range sortedKeys(byID) {
+	scope := &CollectionScope{IDs: sortedKeys(byID), ByID: byID}
+	if err := scope.validate(); err != nil {
+		return nil, err
+	}
+	return scope, nil
+}
+
+// validate reports the first scope invariant s violates, or nil when s
+// carries every property the collector depends on (FR-003, US-5):
+//
+//   - every ID matches the Slack conversation-ID charset ^[CDGW][A-Z0-9]+$
+//     — the same pattern pkg/config validates at its own boundary and
+//     state validation enforces on state-file keys — because an in-scope
+//     ID flows into Slack requests and RecordPath's conversation path
+//     segment;
+//   - IDs is sorted lexicographically with one entry per ID, so Run
+//     visits conversations in one canonical order and
+//     RunSummary.Conversations is deterministic regardless of how
+//     conversations.json was edited (research.md Decision 8), and a
+//     duplicate ID cannot fetch or emit the same conversation twice
+//     (spec duplicate-ID edge case);
+//   - ByID's keys are exactly the elements of IDs, so membership checks
+//     and metadata lookups over the scope can never disagree.
+//
+// NewCollectionScope produces scopes that satisfy every rule by
+// construction and self-validates its output; New applies validate to a
+// hand-built Options.Scope so both construction paths are held to one
+// invariant set. It walks IDs in order and reports the first violation,
+// so a given scope always fails identically.
+func (s CollectionScope) validate() error {
+	for i, id := range s.IDs {
 		if !conversationIDPattern.MatchString(id) {
-			return nil, fmt.Errorf("conversation id %q must match ^[CDGW][A-Z0-9]+$", id)
+			return fmt.Errorf("conversation id %q must match ^[CDGW][A-Z0-9]+$", id)
 		}
-		ids = append(ids, id)
+		if i > 0 {
+			prev := s.IDs[i-1]
+			if id == prev {
+				return fmt.Errorf("conversation id %q appears at IDs[%d] and IDs[%d]; a scope holds one entry per conversation ID", id, i-1, i)
+			}
+			if id < prev {
+				return fmt.Errorf("conversation id %q at IDs[%d] sorts before %q at IDs[%d]; IDs must be sorted for deterministic runs", id, i, prev, i-1)
+			}
+		}
+		if _, ok := s.ByID[id]; !ok {
+			return fmt.Errorf("conversation id %q has no ByID entry; ByID's keys must be exactly the elements of IDs", id)
+		}
 	}
-	return &CollectionScope{IDs: ids, ByID: byID}, nil
+	if len(s.ByID) != len(s.IDs) {
+		return fmt.Errorf("ByID holds %d entries but IDs lists %d; ByID's keys must be exactly the elements of IDs", len(s.ByID), len(s.IDs))
+	}
+	return nil
 }
 
 // ConversationsFileName is the base name of the collection-scope file under
@@ -111,11 +170,11 @@ const ConversationsFileName = "conversations.json"
 // safety the state store applies).
 //
 // Fail-fast behavior (US-5 acceptance scenario 3): a missing
-// conversations.json fails with an error naming the missing scope by its
-// path — distinct from a generic read error so the operator knows which
-// file to create — and an empty or all-unexported file fails with
-// NewCollectionScope's error naming conversations.json. A file that cannot
-// be read, parsed, or validated fails with the path in the error context.
+// conversations.json and an empty or all-unexported one both fail with an
+// error naming the missing scope by its path — distinct from a generic
+// read error so the operator knows which file to create or fix. A file
+// that cannot be read, parsed, or validated fails with the path in the
+// error context.
 //
 // The loader performs no Slack I/O of any kind: scope comes only from the
 // config file. conversations.list is never called to discover
@@ -148,7 +207,21 @@ func LoadCollectionScope(configDir string) (*CollectionScope, error) {
 		}
 		return nil, fmt.Errorf("loading collection scope %s: %w", path, err)
 	}
-	return NewCollectionScope(cfg.Conversations)
+	scope, err := NewCollectionScope(cfg.Conversations)
+	if err != nil {
+		// An empty or all-unexported file is the other US-5 scenario-3
+		// fail-fast case: name the missing scope by its path, mirroring
+		// the missing-file error above, so the operator knows which file
+		// to fix. The sentinel distinguishes it from the invariant
+		// failures below, which are defense in depth — LoadConversations
+		// validates entry IDs, so a charset failure cannot reach here —
+		// and surface with the path in the error context instead.
+		if errors.Is(err, errEmptyScope) {
+			return nil, fmt.Errorf("no conversations in scope: %s contains no conversations with export enabled", path)
+		}
+		return nil, fmt.Errorf("building collection scope from %s: %w", path, err)
+	}
+	return scope, nil
 }
 
 // ConversationResult is the outcome for one in-scope conversation in a

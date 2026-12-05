@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -62,8 +63,14 @@ func TestNew_RejectsEmptyScope(t *testing.T) {
 	// authorized conversation fail construction with an error naming the
 	// missing scope. Scope is checked first (data-model.md's New
 	// contract), so a caller passing several invalid options learns about
-	// the scope before anything else.
-	const wantErr = "Options.Scope is empty: no conversations are authorized for collection"
+	// the scope before anything else. The error also propagates the
+	// Foundational loader's fail-fast story (US-5 acceptance scenario 3):
+	// it names conversations.json as the scope source and
+	// LoadCollectionScope as the loader whose missing/empty error carries
+	// the file's path, so an empty scope surfaces the same actionable
+	// failure whichever boundary catches it — the loader for a
+	// config-dir-driven run, the constructor for a hand-built scope.
+	const wantErr = "Options.Scope is empty: no conversations are authorized for collection (the scope is conversations.json's export:true entries; LoadCollectionScope fails fast naming that file's path when it is missing or has no exportable entries)"
 	tests := []struct {
 		name   string
 		modify func(o *Options)
@@ -102,6 +109,103 @@ func TestNew_RejectsEmptyScope(t *testing.T) {
 			}
 			if err.Error() != wantErr {
 				t.Errorf("New() error = %q, want %q", err.Error(), wantErr)
+			}
+		})
+	}
+}
+
+func TestNew_RejectsScopeViolatingConstructionInvariants(t *testing.T) {
+	// US-5: the scope properties NewCollectionScope enforces — one entry
+	// per ID, sorted IDs, ByID keyed exactly by IDs, safe-ID charset — are
+	// load-bearing collector invariants, not constructor conveniences. Run
+	// iterates IDs in order, so RunSummary.Conversations is deterministic
+	// only when the order is canonical; a duplicate ID would fetch and
+	// emit the same conversation twice (spec duplicate-ID edge case); and
+	// a malformed ID flows into Slack requests and RecordPath's
+	// conversation path segment. New re-applies the scope's validate to a
+	// hand-built Options.Scope so the hand-built path cannot bypass them.
+	// The empty case is TestNew_RejectsEmptyScope's; every case here keeps
+	// the scope non-empty and violates exactly one invariant.
+	tests := []struct {
+		name    string
+		modify  func(o *Options)
+		wantErr string
+	}{
+		{
+			name: "UnsortedIDs",
+			modify: func(o *Options) {
+				o.Scope = CollectionScope{
+					IDs: []string{"C045DEF67E", "C012ABC34D"},
+					ByID: map[string]config.ConversationConfig{
+						"C012ABC34D": convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+						"C045DEF67E": convEntry("C045DEF67E", "platform", models.ConversationTypeChannel, true),
+					},
+				}
+			},
+			wantErr: `Options.Scope is invalid: conversation id "C012ABC34D" at IDs[1] sorts before "C045DEF67E" at IDs[0]; IDs must be sorted for deterministic runs`,
+		},
+		{
+			name: "DuplicateIDs",
+			modify: func(o *Options) {
+				o.Scope = CollectionScope{
+					IDs: []string{"C012ABC34D", "C012ABC34D"},
+					ByID: map[string]config.ConversationConfig{
+						"C012ABC34D": convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+					},
+				}
+			},
+			wantErr: `Options.Scope is invalid: conversation id "C012ABC34D" appears at IDs[0] and IDs[1]; a scope holds one entry per conversation ID`,
+		},
+		{
+			name: "MalformedID",
+			modify: func(o *Options) {
+				o.Scope = CollectionScope{
+					IDs: []string{"../raw"},
+					ByID: map[string]config.ConversationConfig{
+						"../raw": convEntry("../raw", "escape", models.ConversationTypeChannel, true),
+					},
+				}
+			},
+			wantErr: `Options.Scope is invalid: conversation id "../raw" must match ^[CDGW][A-Z0-9]+$`,
+		},
+		{
+			name: "MissingByIDEntry",
+			modify: func(o *Options) {
+				o.Scope = CollectionScope{
+					IDs:  []string{"C012ABC34D"},
+					ByID: map[string]config.ConversationConfig{},
+				}
+			},
+			wantErr: `Options.Scope is invalid: conversation id "C012ABC34D" has no ByID entry; ByID's keys must be exactly the elements of IDs`,
+		},
+		{
+			name: "ExtraByIDEntry",
+			modify: func(o *Options) {
+				o.Scope = CollectionScope{
+					IDs: []string{"C012ABC34D"},
+					ByID: map[string]config.ConversationConfig{
+						"C012ABC34D": convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+						"C045DEF67E": convEntry("C045DEF67E", "platform", models.ConversationTypeChannel, true),
+					},
+				}
+			},
+			wantErr: `Options.Scope is invalid: ByID holds 2 entries but IDs lists 1; ByID's keys must be exactly the elements of IDs`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := validOptions(t)
+			tt.modify(&opts)
+
+			c, err := New(opts)
+			if err == nil {
+				t.Fatalf("New() = %+v, want error %q", c, tt.wantErr)
+			}
+			if c != nil {
+				t.Errorf("New() = %+v alongside error, want nil collector", c)
+			}
+			if err.Error() != tt.wantErr {
+				t.Errorf("New() error = %q, want %q", err.Error(), tt.wantErr)
 			}
 		})
 	}
@@ -238,6 +342,209 @@ func TestNew_AcceptsNilRedactor(t *testing.T) {
 	}
 	if c.redactor != nil {
 		t.Errorf("c.redactor = %v, want nil (unconfigured redaction)", c.redactor)
+	}
+}
+
+func TestSlackClient_MethodSetExcludesDiscoveryPaths(t *testing.T) {
+	// FR-003, US-5 acceptance scenario 1 — the structural half of the
+	// no-discovery assertion (TestRun_ScopeBoundary_OnlyInScopeConversa-
+	// tionsAreFetched is the runtime half): the collector must never call
+	// conversations.list to discover conversations. Go cannot observe a
+	// method that is never called, so the assertion pins the seam the
+	// collector is typed against: SlackClient carries exactly the three
+	// fetch surfaces the walks need and nothing else. *slackapi.Client
+	// does implement conversations.list (ListConversations), but the
+	// narrow interface makes it unreachable — the collector can call only
+	// what the seam exposes, and the compile-time assertion in
+	// collector.go pins that the real client is wired through exactly
+	// this seam. If this test fails, someone grew the seam with a
+	// discovery method; that is a scope-boundary change that must clear
+	// FR-003, not an additive refactor.
+	iface := reflect.TypeOf((*SlackClient)(nil)).Elem()
+	got := make([]string, 0, iface.NumMethod())
+	for i := 0; i < iface.NumMethod(); i++ {
+		got = append(got, iface.Method(i).Name)
+	}
+	slices.Sort(got)
+	want := []string{"GetConversationHistory", "GetConversationReplies", "GetUserInfo"}
+	if !slices.Equal(got, want) {
+		t.Errorf("SlackClient method set = %v, want exactly %v — the seam must stay narrow so no conversations.list discovery path is reachable through the collector (FR-003)", got, want)
+	}
+	for _, name := range got {
+		if strings.Contains(name, "List") {
+			t.Errorf("SlackClient method %q looks like a discovery surface; conversations.list must not be reachable through the collector's seam (FR-003)", name)
+		}
+	}
+}
+
+func TestRun_ScopeBoundary_OnlyInScopeConversationsAreFetched(t *testing.T) {
+	// FR-003, US-5 acceptance scenario 1, runtime half: a run over a
+	// two-ID scope with a third conversation seeded in the fake issues
+	// no fetch for the unlisted ID. The fake serves any seeded
+	// conversation, so a discovery path or an unguarded walk would leave
+	// a recorded call naming it — the seeded-but-never-requested page is
+	// what makes zero calls a meaningful assertion rather than a vacuous
+	// one.
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+		convEntry("C098ZYX76E", "random", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+	}
+	client := NewFakeSlackClient()
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712345678.000100", "engineering message")}, false, ""),
+	}
+	client.History["C098ZYX76E"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712345679.000200", "random message")}, false, ""),
+	}
+	// The unlisted conversation's page is seeded so a boundary violation
+	// would surface as a recorded call or an emission, not as the fake's
+	// loud unseeded-page error masking where the call came from.
+	client.History["C034PQRT56X"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712345680.000300", "never collected")}, false, ""),
+	}
+	client.Users[cannedUser().ID] = cannedUser()
+	emitter := &FakeRecordEmitter{}
+	opts := Options{
+		Client:  client,
+		Scope:   *scope,
+		Emitter: emitter,
+		TeamID:  "T012ABCD9",
+	}
+
+	summary := runCollectorWithStore(t, opts, &MemoryStateStore{})
+
+	// No fetch of any kind named the unlisted conversation.
+	for _, call := range client.HistoryCalls {
+		if call.ChannelID == "C034PQRT56X" {
+			t.Errorf("GetConversationHistory was called for unlisted conversation %q; the scope is the only source of conversation IDs (FR-003)", call.ChannelID)
+		}
+	}
+	for _, call := range client.RepliesCalls {
+		if call.ChannelID == "C034PQRT56X" {
+			t.Errorf("GetConversationReplies was called for unlisted conversation %q; the scope is the only source of conversation IDs (FR-003)", call.ChannelID)
+		}
+	}
+	// No record was emitted for it either.
+	for _, r := range emitter.Records {
+		if r.ConversationID == "C034PQRT56X" {
+			t.Errorf("a record was emitted for unlisted conversation %q (ts %s); messages from unlisted conversations are de-dropped (FR-003, US-5)", r.ConversationID, r.TS)
+		}
+	}
+	// Positive control: the two in-scope conversations were fetched and
+	// collected — zero calls anywhere would otherwise pass the
+	// assertions above vacuously.
+	if summary.Err != nil {
+		t.Fatalf("Run() summary.Err = %v, want nil (a clean two-conversation run)", summary.Err)
+	}
+	wantIDs := []string{"C012ABC34D", "C098ZYX76E"}
+	if len(summary.Conversations) != len(wantIDs) {
+		t.Fatalf("len(summary.Conversations) = %d, want %d — the run covers exactly the scope", len(summary.Conversations), len(wantIDs))
+	}
+	for i, want := range wantIDs {
+		if summary.Conversations[i].ConversationID != want {
+			t.Errorf("summary.Conversations[%d].ConversationID = %q, want %q", i, summary.Conversations[i].ConversationID, want)
+		}
+		if summary.Conversations[i].MessagesEmitted == 0 {
+			t.Errorf("conversation %q emitted no records; the in-scope conversations are the positive control", want)
+		}
+	}
+	if got, want := len(emitter.Records), 2; got != want {
+		t.Errorf("len(emitter.Records) = %d, want %d (one per in-scope conversation)", got, want)
+	}
+}
+
+func TestCollect_ScopeBoundary_UnlistedConversationWalkIsDeDropped(t *testing.T) {
+	// FR-003, US-5 acceptance scenario 2: a message from an unlisted
+	// conversation — observed via some future API surface — must not be
+	// emitted. Run only iterates the scope, so the scenario is exercised
+	// the way a future surface would create it: the history walk itself
+	// is handed a conversation the scope never lists. The fake has a
+	// page seeded for that conversation, so a missing guard would fetch
+	// and emit visibly rather than pass vacuously.
+	opts := validOptions(t)
+	client := opts.Client.(*FakeSlackClient)
+	const unlisted = "C034PQRT56X"
+	client.History[unlisted] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712345678.000100", "observed via a future surface")}, false, ""),
+	}
+	emitter := &FakeRecordEmitter{}
+	opts.Emitter = emitter
+
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	encountered := make(map[string]struct{})
+	result := c.collectConversation(context.Background(), unlisted, &CollectorState{}, time.Now().UTC(), "scope-boundary-test", encountered)
+
+	if result.Err != nil {
+		t.Errorf("collectConversation(unlisted) Err = %v, want nil — an unlisted conversation is de-dropped, not failed", result.Err)
+	}
+	if result.MessagesEmitted != 0 || result.PagesStreamed != 0 || result.ThreadsFetched != 0 {
+		t.Errorf("collectConversation(unlisted) counters = emitted %d, pages %d, threads %d; want all zero — nothing was fetched or emitted", result.MessagesEmitted, result.PagesStreamed, result.ThreadsFetched)
+	}
+	if result.NewLastSeenTS != "" {
+		t.Errorf("collectConversation(unlisted) NewLastSeenTS = %q, want empty — a de-dropped walk reports no advancement", result.NewLastSeenTS)
+	}
+	if len(client.HistoryCalls) != 0 {
+		t.Errorf("len(client.HistoryCalls) = %d (%+v), want 0 — the walk never fetches an unlisted conversation", len(client.HistoryCalls), client.HistoryCalls)
+	}
+	if len(emitter.Records) != 0 {
+		t.Errorf("len(emitter.Records) = %d, want 0 — no record is emitted for an unlisted conversation", len(emitter.Records))
+	}
+	if len(encountered) != 0 {
+		t.Errorf("len(encountered) = %d (%v), want 0 — a de-dropped walk observes no authors", len(encountered), encountered)
+	}
+}
+
+func TestCollect_ScopeBoundary_UnlistedThreadConversationIsDeDropped(t *testing.T) {
+	// The thread walk's half of the US-5 scenario-2 defense: the history
+	// walk is the only current caller and is itself guarded, but the
+	// thread walk holds the boundary independently so a future surface
+	// calling it directly with an unlisted conversation gets a silent
+	// no-op. A reply page is seeded behind the boundary so a missing
+	// guard would fetch and emit visibly.
+	opts := validOptions(t)
+	client := opts.Client.(*FakeSlackClient)
+	const unlisted = "C034PQRT56X"
+	const parentTS = "1712345670.000000"
+	client.Replies[unlisted] = map[string][]*slackapi.RepliesResponse{
+		parentTS: {repliesPage([]slackapi.Message{pageMessage("1712345671.000100", "reply behind the boundary")}, false, "")},
+	}
+	emitter := &FakeRecordEmitter{}
+	opts.Emitter = emitter
+
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	result := ConversationResult{ConversationID: unlisted}
+	encountered := make(map[string]struct{})
+	greatest, err := c.fetchAndEmitThread(context.Background(), unlisted, parentTS, time.Now().UTC(), "scope-boundary-test", &result, "", encountered)
+
+	if err != nil {
+		t.Errorf("fetchAndEmitThread(unlisted) error = %v, want nil — an unlisted conversation is de-dropped, not failed", err)
+	}
+	if greatest != "" {
+		t.Errorf("fetchAndEmitThread(unlisted) greatest = %q, want \"\" — no reply ts is reported for a de-dropped thread", greatest)
+	}
+	if result.ThreadsFetched != 0 {
+		t.Errorf("result.ThreadsFetched = %d, want 0 — the de-drop happens before the fetch is counted", result.ThreadsFetched)
+	}
+	if result.MessagesEmitted != 0 {
+		t.Errorf("result.MessagesEmitted = %d, want 0 — no reply record is emitted for an unlisted conversation", result.MessagesEmitted)
+	}
+	if len(client.RepliesCalls) != 0 {
+		t.Errorf("len(client.RepliesCalls) = %d (%+v), want 0 — the thread walk never fetches an unlisted conversation", len(client.RepliesCalls), client.RepliesCalls)
+	}
+	if len(emitter.Records) != 0 {
+		t.Errorf("len(emitter.Records) = %d, want 0 — no reply record is emitted for an unlisted conversation", len(emitter.Records))
+	}
+	if len(encountered) != 0 {
+		t.Errorf("len(encountered) = %d (%v), want 0 — a de-dropped thread observes no authors", len(encountered), encountered)
 	}
 }
 

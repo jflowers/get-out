@@ -21,7 +21,11 @@
 // Scope is the access-control boundary. The collector reads
 // conversations.json and collects only the conversation IDs listed
 // there; it never calls conversations.list to discover more
-// (FR-003).
+// (FR-003). The boundary is enforced in depth, not only at Run's
+// iteration of the scope: each walk checks scope membership before
+// fetching, so a message from an unlisted conversation — however a
+// future API surface surfaces it — is de-dropped rather than emitted
+// (US-5).
 //
 // History streams page by page with cursor pagination: one page is
 // emitted and released before the next is fetched, so peak memory is
@@ -128,6 +132,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/jflowers/get-out/pkg/rawrecord"
@@ -161,6 +166,18 @@ var teamIDPattern = regexp.MustCompile(`^[A-Z0-9]+$`)
 // recorded on that conversation's result and collection continues with
 // the remaining scope (FR-013 edge case). This package never parses Slack
 // error strings itself.
+//
+// The method set is itself the FR-003 enforcement. It is exactly the three
+// fetch surfaces the walks need — conversations.history,
+// conversations.replies, and users.info — and deliberately carries no
+// discovery surface: *slackapi.Client does implement conversations.list
+// (ListConversations), but the narrow interface makes it and every other
+// unlisted method unreachable, so the collector can only ask for
+// conversations conversations.json already named and no
+// workspace-enumeration path exists to call. Growing this interface with a
+// discovery method is a scope-boundary change that must clear FR-003, not
+// an additive refactor; the method-set test in collector_test.go asserts
+// the seam stays exactly this narrow.
 type SlackClient interface {
 	// GetConversationHistory returns one page of conversations.history for
 	// channelID. opts.Oldest is empty on a first run — it MUST NOT be set
@@ -185,6 +202,14 @@ type SlackClient interface {
 	// Updated field that drives change-gated profile emission (FR-015).
 	GetUserInfo(ctx context.Context, userID string) (*slackapi.User, error)
 }
+
+// The compile-time assertion pins the seam's doc claim: the real browser
+// client satisfies SlackClient by structural typing, so the collector is
+// wired against the concrete *slackapi.Client in production while its
+// conversations.list and every other method the interface does not name
+// stay unreachable through it (FR-003). fake_client.go pins the test
+// double the same way.
+var _ SlackClient = (*slackapi.Client)(nil)
 
 // RecordEmitter receives one validated MessageRecord. The record's
 // content_sha256 is already computed over the pre-redaction raw object and
@@ -359,7 +384,9 @@ type Options struct {
 	Client SlackClient
 
 	// Scope is the authorized set of conversations to collect, built by
-	// NewCollectionScope; the zero value is not a valid scope.
+	// NewCollectionScope; the zero value is not a valid scope, and New
+	// validates a hand-built scope against the same invariants the
+	// constructor enforces.
 	Scope CollectionScope
 
 	// Emitter receives every emitted MessageRecord. It MUST be non-nil.
@@ -391,18 +418,34 @@ type Options struct {
 
 // New creates a Collector from opts. It validates the options a run cannot
 // recover from and returns an error naming the offending option otherwise:
-// an empty Scope (FR-003 — nothing is authorized for collection), a TeamID
-// outside the rawrecord safe-ID charset (RecordPath's team segment must
-// never carry traversal bytes), or a nil required collaborator (Client,
-// Emitter). Scope is checked first, then TeamID, then the collaborators,
-// so a given set of invalid options always fails identically.
+// an empty Scope (FR-003 — nothing is authorized for collection; the error
+// carries the Foundational loader's fail-fast story, naming
+// conversations.json as the scope source and LoadCollectionScope — whose
+// missing/empty scope error is the one that holds the file's path — so an
+// empty scope surfaces the same actionable failure whichever boundary
+// catches it, the loader for a config-dir-driven run or the constructor
+// for a hand-built scope), a Scope violating the invariants
+// NewCollectionScope enforces (unsorted IDs would make
+// RunSummary.Conversations nondeterministic, a duplicate ID would collect
+// the same conversation twice, and a malformed ID flows into Slack
+// requests and RecordPath's conversation path segment, so New re-applies
+// the scope's validate to a hand-built Options.Scope and holds the
+// hand-built path to the constructor's invariant set), a TeamID outside
+// the rawrecord safe-ID charset (RecordPath's team segment must never
+// carry traversal bytes), or a nil required collaborator (Client,
+// Emitter). Scope is checked first — empty, then invariant violations —
+// then TeamID, then the collaborators, so a given set of invalid options
+// always fails identically.
 //
 // New is a pure constructor: it validates and wires but performs no I/O.
 // State is loaded and persisted only by Run, so a constructed Collector
 // holds no checkpoint.
 func New(opts Options) (*Collector, error) {
 	if len(opts.Scope.IDs) == 0 {
-		return nil, errors.New("Options.Scope is empty: no conversations are authorized for collection")
+		return nil, errors.New("Options.Scope is empty: no conversations are authorized for collection (the scope is conversations.json's export:true entries; LoadCollectionScope fails fast naming that file's path when it is missing or has no exportable entries)")
+	}
+	if err := opts.Scope.validate(); err != nil {
+		return nil, fmt.Errorf("Options.Scope is invalid: %w", err)
 	}
 	if !teamIDPattern.MatchString(opts.TeamID) {
 		return nil, fmt.Errorf("Options.TeamID %q must match the rawrecord safe-ID charset ^[A-Z0-9]+$", opts.TeamID)
@@ -864,12 +907,32 @@ func recordEncounteredUser(encountered map[string]struct{}, userID string) {
 	encountered[userID] = struct{}{}
 }
 
+// conversationInScope reports whether conversationID is authorized by the
+// collector's scope (FR-003): an entry in the IDs list Run iterates. The
+// walks check it before fetching or emitting so the boundary holds at the
+// walk, not only at Run's loop — a future API surface or a refactor that
+// hands a walk a conversation conversations.json never listed gets its
+// messages de-dropped rather than collected (US-5 acceptance scenario 2).
+// Membership is decided by the same list Run iterates, deliberately not by
+// ByID, so the two sources cannot disagree about what is authorized even
+// for a hand-built scope; NewCollectionScope keeps them identical anyway
+// (its tested invariant: ByID's keys are exactly the elements of IDs).
+func (c *Collector) conversationInScope(conversationID string) bool {
+	return slices.Contains(c.scope.IDs, conversationID)
+}
+
 // collectConversation streams one conversation's history pages through
 // the emitter and returns the conversation's result. It is the
 // conversations.history pagination walk (FR-004): pages are fetched one
 // at a time with cursor pagination, and each page's records are emitted
 // and the page released before the next page is requested, so peak
 // memory is O(page), never O(conversation) (FR-020).
+//
+// The walk is scope-guarded (FR-003, US-5): a conversation the scope
+// does not list returns an empty result — no fetch, no emission, no
+// checkpoint read, no encountered authors — so the access-control
+// boundary holds at the walk and not only at Run's iteration of the
+// scope. See conversationInScope for why the de-drop is silent.
 //
 // oldest derives from the conversation's stored checkpoint (FR-005): the
 // stored LastSeenTS on incremental runs, empty — omitted by the Slack
@@ -922,6 +985,19 @@ func recordEncounteredUser(encountered map[string]struct{}, userID string) {
 // recordEncounteredUser for what the set admits.
 func (c *Collector) collectConversation(ctx context.Context, id string, state *CollectorState, observedAt time.Time, host string, encountered map[string]struct{}) ConversationResult {
 	result := ConversationResult{ConversationID: id}
+
+	// Scope-as-boundary defense in depth (FR-003, US-5 acceptance
+	// scenario 2): Run iterates only the scope's IDs, so this cannot fire
+	// on any current call path — it exists so the boundary holds even if
+	// a future API surface or refactor hands the walk a conversation
+	// conversations.json never listed. An unlisted conversation is not a
+	// failure; its messages are de-dropped before anything else happens:
+	// no fetch, no emission, no checkpoint read, no encountered users, no
+	// error — the same result shape as a conversation that yielded
+	// nothing.
+	if !c.conversationInScope(id) {
+		return result
+	}
 
 	// FR-005: oldest is the stored last-seen ts on incremental runs and
 	// empty on a first run — a conversation absent from the checkpoint
@@ -1116,6 +1192,11 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 // floor — for the walk's checkpoint candidate, which advances from the
 // greatest ts seen across pages and threads (spec edge case).
 //
+// Like the history walk, this one is scope-guarded (FR-003, US-5): a
+// conversation the scope does not list returns ("", nil) with no fetch
+// and no ThreadsFetched count, so a future caller cannot widen what
+// conversations.json authorizes.
+//
 // sinceTS is the fetch floor. FR-006's first-observation inline fetch
 // passes "": every reply of a first-observed thread is new, so the fetch
 // emits each reply unfiltered. FR-007's late-reply re-check passes the
@@ -1181,6 +1262,19 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 // the walk's counters: ThreadsFetched once per thread and
 // MessagesEmitted per reply emitted.
 func (c *Collector) fetchAndEmitThread(ctx context.Context, conversationID, parentTS string, observedAt time.Time, host string, result *ConversationResult, sinceTS string, encountered map[string]struct{}) (string, error) {
+	// Scope-as-boundary defense in depth (FR-003, US-5 acceptance
+	// scenario 2), mirroring collectConversation's guard: the history
+	// walk is the only current caller and is itself guarded, but the
+	// thread walk holds the boundary independently — a future API
+	// surface that calls it with an unlisted conversation gets a silent
+	// no-op (no fetch, no counter, no error), the same de-drop the
+	// history walk applies. The scope check precedes the parentTS guard
+	// deliberately: an unlisted conversation's contents — malformed ts
+	// included — are none of the collector's business.
+	if !c.conversationInScope(conversationID) {
+		return "", nil
+	}
+
 	// The walk calls this only after the parent's own record passed
 	// RecordPath and Validate — which enforce the same pattern on ts —
 	// but the helper holds the invariant at its own boundary so any
