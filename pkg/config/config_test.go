@@ -943,8 +943,10 @@ func TestServerConfig_Validate_IngestBind(t *testing.T) {
 }
 
 // TestCollectorConfig_Validate covers the CC-FR-001 rules enumerated for
-// the exported Validate: HTTPS-only ingest endpoint with no userinfo, the
-// sshTarget positive allow-list, and the ".." traversal guard on stateDir.
+// the exported Validate: HTTPS-only ingest endpoint with no userinfo (with
+// the http-scheme carve-out for loopback hosts — the shapes FR-017 names:
+// 127.0.0.1, [::1], and case-insensitive localhost), the sshTarget
+// positive allow-list, and the ".." traversal guard on stateDir.
 func TestCollectorConfig_Validate(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -969,6 +971,30 @@ func TestCollectorConfig_Validate(t *testing.T) {
 			},
 			wantErr:     true,
 			wantErrPart: "collector.ingestEndpoint",
+		},
+		{
+			name: "http endpoint to IPv4 loopback accepted",
+			collector: &CollectorConfig{
+				IngestEndpoint: "http://127.0.0.1:8765/ingest",
+				SSHTarget:      "lap1",
+			},
+			wantErr: false,
+		},
+		{
+			name: "http endpoint to IPv6 loopback accepted",
+			collector: &CollectorConfig{
+				IngestEndpoint: "http://[::1]:8765/ingest",
+				SSHTarget:      "lap1",
+			},
+			wantErr: false,
+		},
+		{
+			name: "http endpoint to case-insensitive localhost accepted",
+			collector: &CollectorConfig{
+				IngestEndpoint: "http://LOCALHOST:8765/ingest",
+				SSHTarget:      "lap1",
+			},
+			wantErr: false,
 		},
 		{
 			name: "endpoint userinfo rejected",

@@ -237,7 +237,12 @@ func (s *ServerConfig) Validate() error {
 // validateIngestEndpoint enforces the CC-FR-001 endpoint rule: the value
 // MUST be an HTTPS URL with a non-empty host and no userinfo, and MUST
 // NOT contain whitespace or control characters — values are rejected
-// without silent trimming.
+// without silent trimming. One carve-out: an http scheme is accepted for
+// loopback hosts only, so tests and local single-host setups behind an SSH
+// forward can target 127.0.0.1 without TLS; every non-loopback host must
+// use https. Production deployments should use https even on loopback:
+// cleartext http is observable by other local users or processes on a
+// shared host.
 func validateIngestEndpoint(endpoint string) error {
 	if hasWhitespaceOrControl(endpoint) {
 		return fmt.Errorf("ingest endpoint %q contains whitespace or control characters", endpoint)
@@ -246,8 +251,11 @@ func validateIngestEndpoint(endpoint string) error {
 	if err != nil {
 		return fmt.Errorf("invalid ingest endpoint %q: %w", endpoint, err)
 	}
-	if u.Scheme != "https" {
-		return fmt.Errorf("ingest endpoint must use the https scheme, got %q", u.Scheme)
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return fmt.Errorf("ingest endpoint must use the https or http scheme, got %q", u.Scheme)
+	}
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("ingest endpoint http scheme is only allowed for loopback hosts (for tests), got non-loopback host %q: use https", u.Hostname())
 	}
 	if u.User != nil {
 		return fmt.Errorf("ingest endpoint must not contain userinfo (user:pass@)")

@@ -470,7 +470,14 @@ collector backs off and then resumes and completes.
   reserved `users` key. The state file is
   checkpoint-class state, not raw data — raw
   records stay in the `raw/` tree per the #21
-  layout. The state MAY additionally record a
+  layout. *(Amended by 007 — FR-019: for `get-out
+  collect` runs with a configured
+  `collector.ingestEndpoint`, the M1 path writes no
+  local `raw/` tree at all; `collector-state.json`
+  is the only durable artifact and records live on
+  the archive host after the ingest ack. The
+  `rawTreeEmitter` remains solely as a test/pre-v2
+  seam for endpoint-less runs.)* The state MAY additionally record a
   per-conversation `last_seen_at` diagnostic
   timestamp (RFC3339), advanced only when that
   conversation's checkpoint advances; it is

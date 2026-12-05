@@ -1,9 +1,9 @@
 package parser
 
 import (
-	"sync"
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/jflowers/get-out/pkg/slackapi"
