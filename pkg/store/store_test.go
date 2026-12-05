@@ -15,8 +15,7 @@ import (
 )
 
 // seedMessage inserts one message row through raw SQL so lifecycle tests
-// have content to query back. The typed write path lands in a later phase
-// of this change; the row mirrors the seed migrate_test.go uses.
+// have content to query back without depending on the typed write path.
 func seedMessage(t *testing.T, db *sql.DB) {
 	t.Helper()
 	const insert = `INSERT INTO messages (
