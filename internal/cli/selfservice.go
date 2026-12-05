@@ -983,8 +983,46 @@ func initPromptError(stage string, err error) error {
 	return fmt.Errorf("init canceled at %s: %w", stage, err)
 }
 
+// runInit is init's orchestration (T021, FR-001 through FR-006): it wires
+// the T014 invocation guard, the settings load, the T015/T016 builders,
+// the T017 merge, and the T018 atomic write into the role-provisioning
+// flow the T009-T012 command-path tests pin.
+//
+// Ordering contract — validation before any write I/O. The write path
+// follows the task's declared sequence (scaffold → migrate → atomic
+// write), but every validation error MUST return "before I/O beyond
+// read": T012's atomicity cases assert a failed run's config dir holds no
+// scaffolded starter either, so the load, the interactive-or-flags
+// branch, the builder validation, and the merge all run read-only first.
+// scaffoldConfigDir, migrateFiles, and atomicWriteSettings only execute
+// once the merged Settings has passed Settings.Validate — a rejected
+// invocation leaves the config dir exactly as it was (FR-006,
+// contracts/cli.md §1.4/§1.6/§1.8).
+//
+// Load gate (FR-004): a settings.json that exists but cannot be loaded —
+// unreadable, malformed JSON, or failing load-time validation — aborts
+// init rather than merging from silently-degraded defaults over a file it
+// could not read. A missing file loads as defaults (pkg/config's
+// documented behavior), which is the fresh-host path.
+//
+// The load also looks ahead through the legacy ~/.config/get-out
+// directory, read-only: when the new config dir has no settings.json but
+// the legacy one does, migrateFiles (below) carries that file over ahead
+// of the write, so the merge builds on the legacy file's typed values —
+// non-role fields and the inactive role's section preserved — instead of
+// clobbering them with fresh defaults.
+//
+// Branch (contracts/cli.md §1.2/§1.3): a --role on the command line —
+// required off-TTY by the T014 guard — drives the flag path through
+// buildCollectorConfig/buildServerConfig directly; a TTY with no --role
+// runs initInteractive (T019) first, whose submitted initFlags flow
+// through the identical builder → merge → write chain.
+//
+// After the write: secrets.Migrate (unchanged Phase 0 wiring, non-fatal)
+// and the role-aware next-steps box.
 func runInit(cmd *cobra.Command, args []string) error {
 	newDir := configDir
+	settingsPath := filepath.Join(newDir, "settings.json")
 
 	// T014: role-aware invocation guard. MUST run before scaffoldConfigDir
 	// and any other write (contracts/cli.md §1.8, spec Edge Case 1) so a
@@ -993,7 +1031,86 @@ func runInit(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Step 1 + 3 + 4: Create config directory and starter files.
+	// Resolve the settings the merge builds on — read-only, before any
+	// write. The new config dir's settings.json wins; when it is absent
+	// but the legacy ~/.config/get-out copy exists, migrateFiles (below)
+	// would carry that file over ahead of the write, so the merge loads
+	// it now instead of clobbering its values with fresh defaults.
+	home, _ := os.UserHomeDir()
+	oldDir := filepath.Join(home, ".config", "get-out")
+	loadPath := settingsPath
+	if oldDir != newDir {
+		if _, err := os.Stat(settingsPath); os.IsNotExist(err) {
+			legacyPath := filepath.Join(oldDir, "settings.json")
+			if _, statErr := os.Stat(legacyPath); statErr == nil {
+				loadPath = legacyPath
+			}
+		}
+	}
+
+	// FR-004: a load error aborts — init never merges from
+	// silently-degraded defaults over a file it could not read.
+	loadResult, err := config.LoadSettings(loadPath)
+	if err != nil {
+		return fmt.Errorf("cannot provision role: load %s: %w", loadPath, err)
+	}
+	existing := loadResult.Settings
+
+	// Branch (§1.2/§1.3): flags present drive the builders directly; a
+	// TTY with no --role runs the huh prompt flow first. Off-TTY the T014
+	// guard has already rejected a missing --role, so flags.Role is a
+	// validated role on the flag path.
+	flags := initFlagValues
+	if isTerminal() && initFlagValues.Role == "" {
+		flags, err = initInteractive(existing, &initFlagValues.Role)
+		if err != nil {
+			// initPromptError (T020) already classified an abort; nothing
+			// has been written at this point, so returning keeps the
+			// canceled-prompt "no settings were written" promise true.
+			return err
+		}
+	}
+
+	// Build and merge the chosen role's section — still read-only, so
+	// every §1.6 field-prefixed validation error returns before
+	// scaffoldConfigDir creates anything (T012's no-scaffolded-starter
+	// atomicity contract).
+	var section any
+	switch flags.Role {
+	case initRoleCollector:
+		section, err = buildCollectorConfig(flags, existing)
+	case initRoleServer:
+		section, err = buildServerConfig(flags, existing)
+	default:
+		return fmt.Errorf("internal error: unresolved role %q after the invocation guard", flags.Role)
+	}
+	if err != nil {
+		return err
+	}
+	merged, err := mergeSettings(existing, flags.Role, section)
+	if err != nil {
+		return err
+	}
+
+	// Common slackWorkspaceUrl: the wiring owns it (the T015/T016 builders
+	// are role-scoped). An empty flag or prompt submission keeps the
+	// loaded value — which LoadSettings never leaves empty, it re-defaults
+	// "" to the default workspace URL — and a non-empty one is validated
+	// by the same exported pkg/config validator the loader and the T019
+	// prompt apply (research.md Decision 2 — consumed, never duplicated).
+	if flags.SlackWorkspaceURL != "" {
+		if err := config.ValidateSlackURL(flags.SlackWorkspaceURL); err != nil {
+			return fmt.Errorf("slackWorkspaceUrl: %w", err)
+		}
+		merged.SlackWorkspaceURL = flags.SlackWorkspaceURL
+	}
+
+	// Write path, in the task's declared sequence: scaffold starter
+	// files, migrate the legacy directory, then persist the validated
+	// merge atomically (T018). scaffoldConfigDir's starter settings.json
+	// ("{}") is immediately replaced by the atomic write — the starter
+	// exists only for the no-role Phase 0 shape TestRunInit_Phase0
+	// scaffolds; here the merged file is the real product.
 	created, err := scaffoldConfigDir(newDir)
 	if err != nil {
 		return err
@@ -1003,9 +1120,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Created %s template.\n", name)
 	}
 
-	// Step 2: Migration from old directory.
-	home, _ := os.UserHomeDir()
-	oldDir := filepath.Join(home, ".config", "get-out")
+	// Migration from old directory (Step 2).
 	if oldDir != newDir {
 		if _, err := os.Stat(oldDir); err == nil {
 			fmt.Println("Found existing config at ~/.config/get-out — migrating files...")
@@ -1015,6 +1130,12 @@ func runInit(cmd *cobra.Command, args []string) error {
 			fmt.Println("Migration complete. You may delete ~/.config/get-out/ when ready.")
 		}
 	}
+
+	if err := atomicWriteSettings(settingsPath, merged); err != nil {
+		return err
+	}
+	printProvisionedSettings(flags.Role, merged)
+	fmt.Printf("✓ settings.json written to %s\n", settingsPath)
 
 	// Step 5 removed: Drive folder ID prompt deleted in #19 (Drive removal Phase 0)
 	// Orphaned Drive files are user-managed; no path handling added here.
@@ -1045,20 +1166,74 @@ func runInit(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Warning: secret migration incomplete: %v\n", err)
 	}
 
-	// Step 7: Print next steps.
+	// Step 7: Print role-aware next steps.
 	fmt.Println()
-	nextSteps := `Next Steps:
-  1. Run: get-out setup-browser (verify Chrome + Slack)
-  2. Run: get-out status (checkpoint: unavailable in Phase 0)
-
-Breaking change in #19 (epic #18 Phase 0): Drive export removed.
-Replacement collect/status/MCP lands in #20-#27. Orphaned v1
-credentials at ~/.get-out/credentials.json, token.json and keychain
-entries SHOULD be deleted manually: rm ~/.get-out/credentials.json
-~/.get-out/token.json and remove keychain entries.`
-	fmt.Println(boxStyle.Render(nextSteps))
+	fmt.Println(boxStyle.Render(initNextSteps(flags.Role)))
 
 	return nil
+}
+
+// printProvisionedSettings echoes the accepted fields for the provisioned
+// role (contracts/cli.md §1.3's output shape): one "✓ <field> = <value>"
+// per resolved field, with the settings.json path printed by the caller
+// after it. None of these fields are secrets — slackBotToken lives in the
+// SecretStore, never in settings.json (§1.7/§4.4) — so every value is safe
+// to echo. It runs only after atomicWriteSettings succeeded, so a failed
+// run prints nothing partial.
+func printProvisionedSettings(role string, s *config.Settings) {
+	fmt.Printf("✓ slackWorkspaceUrl = %s\n", s.SlackWorkspaceURL)
+	switch role {
+	case initRoleCollector:
+		if s.Collector == nil {
+			return
+		}
+		endpoint := s.Collector.IngestEndpoint
+		if endpoint == "" {
+			endpoint = "(not yet configured)"
+		}
+		fmt.Printf("✓ collector.ingestEndpoint = %s\n", endpoint)
+		fmt.Printf("✓ collector.sshTarget = %s\n", s.Collector.SSHTarget)
+		fmt.Printf("✓ collector.stateDir = %s\n", s.Collector.StateDir)
+	case initRoleServer:
+		if s.Server == nil {
+			return
+		}
+		fmt.Printf("✓ server.dataDir = %s\n", s.Server.DataDir)
+		fmt.Printf("✓ server.ingestBind = %s\n", s.Server.IngestBind)
+		mcp := s.Server.MCPAccessConfig
+		if mcp == "" {
+			mcp = "(not configured)"
+		}
+		fmt.Printf("✓ server.mcpAccessConfig = %s\n", mcp)
+	}
+}
+
+// initNextSteps renders the role-aware next-steps box (T021): the
+// recommended command sequence follows the role the host just
+// provisioned, so a collector operator is pointed at the Chrome/collect
+// pipeline and a server operator at the ingest receiver. The v1 Drive
+// cleanup note stays in both variants — DR-FR-004 keeps orphaned
+// credentials user-managed, and init is the one command a v1 upgrader is
+// guaranteed to run.
+func initNextSteps(role string) string {
+	var b strings.Builder
+	b.WriteString("Next Steps:\n")
+	switch role {
+	case initRoleCollector:
+		b.WriteString("  1. Run: get-out setup-browser (launch Chrome + verify Slack)\n")
+		b.WriteString("  2. Run: get-out doctor (collector health battery)\n")
+		b.WriteString("  3. Run: get-out collect (first incremental pass)\n")
+		b.WriteString("  4. Run: get-out status (checkpoint freshness)\n")
+	case initRoleServer:
+		b.WriteString("  1. Run: get-out doctor (server health battery)\n")
+		b.WriteString("  2. Run: get-out ingest (append-only ingest receiver)\n")
+		b.WriteString("  3. Run: get-out status (archive freshness lens)\n")
+	}
+	b.WriteString("\nOrphaned v1 Drive credentials at ~/.get-out/credentials.json,\n")
+	b.WriteString("token.json and keychain entries SHOULD be deleted manually (this\n")
+	b.WriteString("command never auto-deletes user files):\n")
+	b.WriteString("  rm ~/.get-out/credentials.json ~/.get-out/token.json\n")
+	return b.String()
 }
 
 // migrateFiles copies files from oldDir to newDir that don't already exist in newDir.
