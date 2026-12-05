@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/huh"
 	"github.com/jflowers/get-out/pkg/chrome"
@@ -871,6 +872,364 @@ func TestCheckSlackTab_FakeSession(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// T027/T028/T030: checkSSHReach, sshAddr, checkIngestHealth, and the
+// collector.stateDir traversal guard
+// ---------------------------------------------------------------------------
+
+// withDialFunc installs f as the dialFunc seam for the test's duration and
+// restores the production dialer via t.Cleanup. Same no-t.Parallel
+// discipline as the other seam helpers: the seams are package-level vars.
+func withDialFunc(t *testing.T, f func(network, addr string, timeout time.Duration) (net.Conn, error)) {
+	t.Helper()
+	orig := dialFunc
+	dialFunc = f
+	t.Cleanup(func() { dialFunc = orig })
+}
+
+// fakeHTTPGetter is the canned httpGetter stand-in for the ingest health
+// probe: it records the requested URL and call count, then returns a fixed
+// status or error. checkIngestHealth only reads StatusCode and closes the
+// body, so an empty NopCloser body is sufficient.
+type fakeHTTPGetter struct {
+	status int
+	err    error
+	gotURL string
+	calls  int
+}
+
+// Get records the request and returns the canned response.
+func (g *fakeHTTPGetter) Get(u string) (*http.Response, error) {
+	g.calls++
+	g.gotURL = u
+	if g.err != nil {
+		return nil, g.err
+	}
+	return &http.Response{StatusCode: g.status, Body: io.NopCloser(strings.NewReader(""))}, nil
+}
+
+// withHTTPClient installs g as the httpClient seam for the test's duration
+// and restores the production client via t.Cleanup.
+func withHTTPClient(t *testing.T, g httpGetter) {
+	t.Helper()
+	orig := httpClient
+	httpClient = g
+	t.Cleanup(func() { httpClient = orig })
+}
+
+func TestSSHAddr(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		target string
+		want   string
+	}{
+		{"bare host defaults to 22", "lap1", "lap1:22"},
+		{"user segment stripped", "deploy@lap1", "lap1:22"},
+		{"explicit port kept", "lap1:2222", "lap1:2222"},
+		{"user and port", "deploy@lap1:2222", "lap1:2222"},
+		{"userinfo strip is defensive (§2.6)", "user:pass@lap1", "lap1:22"},
+		{"empty port counts as absent", "lap1:", "lap1:22"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := sshAddr(tt.target); got != tt.want {
+				t.Errorf("sshAddr(%q) = %q, want %q", tt.target, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSSHEchoTarget(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		target string
+		want   string
+	}{
+		{"bare host unchanged", "lap1", "lap1"},
+		{"user segment stripped", "deploy@lap1", "lap1"},
+		{"user and port", "deploy@lap1:2222", "lap1:2222"},
+		{"userinfo, query, and fragment stripped", "user:pass@lap1?x=1#f", "lap1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := sshEchoTarget(tt.target); got != tt.want {
+				t.Errorf("sshEchoTarget(%q) = %q, want %q", tt.target, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestCheckSSHReach_Reachable(t *testing.T) {
+	var dialed string
+	withDialFunc(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		dialed = network + " " + addr
+		// net.Pipe's error is documented as always nil; the peer end is
+		// dropped because checkSSHReach only Close()s the conn.
+		conn, _ := net.Pipe()
+		return conn, nil
+	})
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkSSHReach("deploy@lap1:2222")
+
+	if d.passCount != 1 || d.warnCount != 0 || d.failCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 1/0/0\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	if dialed != "tcp lap1:2222" {
+		t.Errorf("dialed %q; want \"tcp lap1:2222\" (user stripped, port kept)", dialed)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "SSH: lap1:2222 reachable") {
+		t.Errorf("output missing pass line\noutput: %s", out)
+	}
+	// §2.6: the echoed target renders host[:port] only.
+	if strings.Contains(out, "deploy") {
+		t.Errorf("output leaked the user segment\noutput: %s", out)
+	}
+}
+
+func TestCheckSSHReach_UnreachableFailsWithHint(t *testing.T) {
+	withDialFunc(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		return nil, errors.New("dial tcp: connection refused")
+	})
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkSSHReach("lap1")
+
+	if d.failCount != 1 || d.passCount != 0 || d.warnCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 0/0/1\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	out := buf.String()
+	for _, sub := range []string{"SSH: cannot reach lap1", "connection refused", "Check SSH config and keys", "ssh -T lap1"} {
+		if !strings.Contains(out, sub) {
+			t.Errorf("output missing %q\noutput: %s", sub, out)
+		}
+	}
+}
+
+func TestCheckSSHReach_EmptyTargetDefaultsToLap1(t *testing.T) {
+	// Spec Edge Case 6: an unset sshTarget falls back to the default
+	// allow-listed lap1 and the check RUNS — it never skips.
+	var dialed string
+	withDialFunc(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		dialed = addr
+		conn, _ := net.Pipe()
+		return conn, nil
+	})
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkSSHReach("")
+
+	if d.passCount != 1 || d.failCount != 0 {
+		t.Errorf("counts = pass %d, fail %d; want 1/0 (default target is probed, not skipped)\noutput: %s", d.passCount, d.failCount, buf.String())
+	}
+	if dialed != "lap1:22" {
+		t.Errorf("dialed %q; want \"lap1:22\" (config.DefaultCollectorSSHTarget with the :22 default)", dialed)
+	}
+	if !strings.Contains(buf.String(), "SSH: lap1 reachable") {
+		t.Errorf("output missing pass line naming the default target\noutput: %s", buf.String())
+	}
+}
+
+func TestCheckIngestHealth_NotConfiguredWarns(t *testing.T) {
+	fake := &fakeHTTPGetter{status: http.StatusOK}
+	withHTTPClient(t, fake)
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkIngestHealth("")
+
+	if d.warnCount != 1 || d.passCount != 0 || d.failCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 0/1/0 (unconfigured is a setup state, not a fault)\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	if fake.calls != 0 {
+		t.Errorf("probe reached the seam %d time(s); an empty endpoint must not probe", fake.calls)
+	}
+	if !strings.Contains(buf.String(), "Ingest: no ingestEndpoint configured") {
+		t.Errorf("output missing skip diagnostic\noutput: %s", buf.String())
+	}
+}
+
+func TestCheckIngestHealth_HealthyDerivesSanitizedURL(t *testing.T) {
+	fake := &fakeHTTPGetter{status: http.StatusOK}
+	withHTTPClient(t, fake)
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	// The configured value carries a path, query, fragment, and userinfo;
+	// the probe URL must carry none of them (§2.6 sanitization by
+	// construction: only scheme, host, and port survive the rebuild).
+	d.checkIngestHealth("https://user:secret@lap1.example:8765/ingest?token=x#frag")
+
+	if d.passCount != 1 || d.warnCount != 0 || d.failCount != 0 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 1/0/0\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	if want := "https://lap1.example:8765/healthz"; fake.gotURL != want {
+		t.Errorf("probed %q; want %q (path replaced, query/fragment/userinfo dropped, scheme kept)", fake.gotURL, want)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "Ingest: healthy at https://lap1.example:8765/healthz") {
+		t.Errorf("output missing pass line\noutput: %s", out)
+	}
+	for _, leaked := range []string{"user:secret", "token=x", "#frag"} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("output leaked %q\noutput: %s", leaked, out)
+		}
+	}
+}
+
+func TestCheckIngestHealth_Non200Fails(t *testing.T) {
+	withHTTPClient(t, &fakeHTTPGetter{status: http.StatusServiceUnavailable})
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkIngestHealth("https://lap1.example:8765")
+
+	if d.failCount != 1 || d.passCount != 0 {
+		t.Errorf("counts = pass %d, fail %d; want 0/1\noutput: %s", d.passCount, d.failCount, buf.String())
+	}
+	out := buf.String()
+	for _, sub := range []string{"Ingest: health check failed at https://lap1.example:8765/healthz (HTTP 503)", "check the SSH tunnel"} {
+		if !strings.Contains(out, sub) {
+			t.Errorf("output missing %q\noutput: %s", sub, out)
+		}
+	}
+}
+
+func TestCheckIngestHealth_DialErrorFails(t *testing.T) {
+	withHTTPClient(t, &fakeHTTPGetter{err: errors.New("dial tcp: connection refused")})
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkIngestHealth("https://lap1.example:8765")
+
+	if d.failCount != 1 || d.passCount != 0 {
+		t.Errorf("counts = pass %d, fail %d; want 0/1\noutput: %s", d.passCount, d.failCount, buf.String())
+	}
+	out := buf.String()
+	for _, sub := range []string{"Ingest: health check failed at https://lap1.example:8765/healthz", "connection refused", "check the SSH tunnel"} {
+		if !strings.Contains(out, sub) {
+			t.Errorf("output missing %q\noutput: %s", sub, out)
+		}
+	}
+}
+
+func TestCheckIngestHealth_UnparseableFailsWithoutEcho(t *testing.T) {
+	// §2.6: the diagnostic path never assumes a prior validation pass, so
+	// an unparseable endpoint fails WITHOUT echoing the raw value — an
+	// unvalidated string could carry userinfo (FR-011: no leak path).
+	fake := &fakeHTTPGetter{status: http.StatusOK}
+	withHTTPClient(t, fake)
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkIngestHealth("https://user:secret@/[::bad")
+
+	if d.failCount != 1 || d.passCount != 0 {
+		t.Errorf("counts = pass %d, fail %d; want 0/1\noutput: %s", d.passCount, d.failCount, buf.String())
+	}
+	if fake.calls != 0 {
+		t.Errorf("probe reached the seam %d time(s); an unparseable endpoint must not probe", fake.calls)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "no health probe performed") {
+		t.Errorf("output missing no-probe diagnostic\noutput: %s", out)
+	}
+	for _, leaked := range []string{"user:secret", "[::bad"} {
+		if strings.Contains(out, leaked) {
+			t.Errorf("output leaked the raw endpoint %q\noutput: %s", leaked, out)
+		}
+	}
+}
+
+func TestCheckIngestHealth_RedirectCountsAsFailure(t *testing.T) {
+	// The production httpClient default must not follow redirects
+	// (contracts/cli.md §2.4 C6: a 3xx counts as non-200 and fails).
+	// Exercised against a real httptest redirect with the seam at its
+	// production wiring — no override — so the default client's
+	// CheckRedirect policy itself is under test.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.checkIngestHealth(srv.URL)
+
+	if d.failCount != 1 || d.passCount != 0 {
+		t.Errorf("counts = pass %d, fail %d; want 0/1 (a 302 is a failure, not followed)\noutput: %s", d.passCount, d.failCount, buf.String())
+	}
+	if !strings.Contains(buf.String(), "(HTTP 302)") {
+		t.Errorf("output missing the 3xx status\noutput: %s", buf.String())
+	}
+}
+
+func TestRunCollectorSuite_StateDirTraversalGuard(t *testing.T) {
+	// T030 (spec Edge Case 7): a traversing collector.stateDir is reported
+	// as a validation error using the pkg/config rule's own text, and no
+	// state probe runs. The guard is unreachable through LoadSettings (the
+	// load itself rejects the value and degrades doctor to defaults), so
+	// it is exercised by calling the suite directly — the point-of-use
+	// defense the baseline orphan checks follow for the same reason.
+	withChromePort(t, 1) // Chrome down: C2/C3 skip as warns, no browser
+	withDialFunc(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		conn, _ := net.Pipe()
+		return conn, nil
+	})
+
+	settings := &config.Settings{
+		SlackWorkspaceURL: "https://app.slack.com",
+		Collector:         &config.CollectorConfig{SSHTarget: "lap1", StateDir: "../escape"},
+	}
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.runCollectorSuite(settings)
+
+	// Guard fail + Chrome fail; C2/C3 skip warns and the unset ingest
+	// endpoint warns; SSH passes through the fake dial; Ollama nil → no
+	// rows. The remaining checks run — only state-derived probing is
+	// suppressed, and none of them read stateDir.
+	if d.failCount != 2 || d.warnCount != 3 || d.passCount != 1 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 1/3/2\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	if !strings.Contains(buf.String(), `collector.stateDir "../escape" contains a ".." path segment`) {
+		t.Errorf("output missing the pkg/config validation-error text\noutput: %s", buf.String())
+	}
+}
+
+func TestRunCollectorSuite_ValidStateDirNoGuardRow(t *testing.T) {
+	// The T030 guard is silent for a valid stateDir: no diagnostic row, no
+	// counted result — the all-pass matrix in TestRunDoctorCollectorMatrix
+	// covers the same silence at the orchestration level.
+	withChromePort(t, 1)
+	withDialFunc(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+		conn, _ := net.Pipe()
+		return conn, nil
+	})
+
+	settings := &config.Settings{
+		SlackWorkspaceURL: "https://app.slack.com",
+		Collector:         &config.CollectorConfig{SSHTarget: "lap1", StateDir: "~/.get-out/collector-state"},
+	}
+
+	var buf bytes.Buffer
+	d := newDoctor(&buf)
+	d.runCollectorSuite(settings)
+
+	if strings.Contains(buf.String(), "collector.stateDir") {
+		t.Errorf("valid stateDir produced a guard diagnostic\noutput: %s", buf.String())
+	}
+}
+
 func TestLaunchChrome_NoBinary(t *testing.T) {
 	t.Parallel()
 
@@ -1372,14 +1731,15 @@ func TestRunDoctor(t *testing.T) {
 				"settings.json": `{"collector": {}, "ollama": {"enabled": true, "endpoint": "http://127.0.0.1:1", "model": "granite-guardian:8b"}}`,
 			},
 			dirMode:  0700,
-			wantPass: 2, // config directory, collector-state first run
-			wantWarn: 3, // people.json missing, Slack tab skipped, Slack token skipped
+			wantPass: 3, // config directory, collector-state first run, SSH reach (fake dial)
+			wantWarn: 4, // people.json missing, Slack tab skipped, Slack token skipped, no ingestEndpoint
 			wantFail: 3, // conversations.json missing, Chrome unreachable, Ollama unreachable
 			wantOutput: []string{
 				"Ollama: not reachable at http://127.0.0.1:1",
 				"Start Ollama: ollama serve",
 				"Slack tab check skipped (Chrome not reachable)",
 				"Slack token check skipped (Chrome not reachable)",
+				"Ingest: no ingestEndpoint configured",
 			},
 			notOutput: []string{"── Collector ──", "No role configured"},
 		},
@@ -1420,6 +1780,20 @@ func TestRunDoctor(t *testing.T) {
 			secretStore = newFakeSecretStore()
 			secretBackend = secrets.BackendFile
 			t.Cleanup(func() { secretStore, secretBackend = origStore, origBackend })
+
+			// Collector-suite C5 seam: the SSH reachability dial must never
+			// leave the machine (the collector-role scenario's default
+			// lap1 target would otherwise hit real DNS). The fake answers
+			// with an in-memory pipe; an accidental C5 run outside a
+			// collector-role scenario shifts the counts and fails the case.
+			// net.Pipe's error is documented as always nil; the peer end is
+			// dropped because checkSSHReach only Close()s the conn.
+			origDial := dialFunc
+			dialFunc = func(network, addr string, timeout time.Duration) (net.Conn, error) {
+				conn, _ := net.Pipe()
+				return conn, nil
+			}
+			t.Cleanup(func() { dialFunc = origDial })
 
 			var buf bytes.Buffer
 			home := t.TempDir()

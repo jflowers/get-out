@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1562,19 +1563,34 @@ func formatDoctorSummary(w io.Writer, pass, warn, fail int) {
 	fmt.Fprintln(w, "─────────────────────────────────────────")
 }
 
-// runCollectorSuite runs the collector role's checks (FR-008, contracts
-// cli.md §2.4): Chrome debug port (C1), Slack tab (C2), token validity
-// (C3), and Ollama plus model (C4, gated on ollama.enabled per FR-010);
-// the SSH reachability and ingest health checks (C5/C6) land with
-// T027/T028. settings is the loaded settings whose Collector section is
+// runCollectorSuite runs the collector role's six checks (FR-008,
+// contracts cli.md §2.4): Chrome debug port (C1), Slack tab (C2), token
+// validity (C3), Ollama plus model (C4, gated on ollama.enabled per
+// FR-010), SSH reachability to the tunnel target (C5), and ingest health
+// (C6). settings is the loaded settings whose Collector section is
 // non-nil — the caller gates on pointer presence, matching §2.3's
 // `collector: {}` rule. Every probe is bounded per FR-008 (Chrome 2s,
-// Slack tab and token 5s, Ollama 5s); a timed-out probe reports its
-// outcome rather than hanging the battery. Check failures count
-// additively and never suppress the remaining checks, the baseline
-// results, or (once both suites exist) the other suite's results.
+// Slack tab and token 5s, Ollama 5s, SSH 2s, ingest 2s); a timed-out
+// probe reports its outcome rather than hanging the battery. Check
+// failures count additively and never suppress the remaining checks, the
+// baseline results, or (once both suites exist) the other suite's results.
 func (d *doctor) runCollectorSuite(settings *config.Settings) {
 	d.section("Collector")
+
+	// T030 (spec Edge Case 7): traversal guard on collector.stateDir
+	// before any state-path probe. LoadSettings already rejects a
+	// traversing stateDir — the load failure above degrades to defaults,
+	// so the suite never sees one through the normal path — and this
+	// re-check consumes the same pkg/config rule at the point of use so a
+	// direct suite caller can never probe a path collect would refuse,
+	// the same point-of-use pattern the baseline orphan checks follow. A
+	// traversing value is a validation-error diagnostic carrying the
+	// pkg/config error text; no probe derived from it runs, and the
+	// remaining checks do not read stateDir so they still run.
+	if err := (&config.CollectorConfig{StateDir: settings.Collector.StateDir}).Validate(); err != nil {
+		d.fail(err.Error())
+		d.hint(`Use a collector.stateDir without ".." segments`)
+	}
 
 	// C1: Chrome debug port. The remaining browser checks depend on it.
 	chromeOK := d.checkChrome(chromePort)
@@ -1620,6 +1636,15 @@ func (d *doctor) runCollectorSuite(settings *config.Settings) {
 		}
 		d.checkOllama(endpoint, model)
 	}
+
+	// C5: SSH reachability to the tunnel target. An unset target falls
+	// back to the default allow-listed lap1 (spec Edge Case 6) — the
+	// check runs on the default, it never skips on an unset value.
+	d.checkSSHReach(settings.Collector.SSHTarget)
+
+	// C6: ingest health against the archive host. An unset endpoint is a
+	// warn skip — an unconfigured collector is a setup state, not a fault.
+	d.checkIngestHealth(settings.Collector.IngestEndpoint)
 }
 
 // checkConfigDir checks check 1 — config directory existence, permissions, and secret backend.
@@ -2064,6 +2089,117 @@ func (d *doctor) checkOllama(endpoint, model string) {
 	d.pass(fmt.Sprintf("Sensitivity model: OK (%s)", model))
 }
 
+// sshEchoTarget renders an SSH target for doctor's diagnostics per
+// contracts/cli.md §2.6: any userinfo segment (user@ or user:pass@ —
+// everything up to the last @) and any query or fragment are stripped,
+// leaving host[:port]. The diagnostic path never assumes validateSSHTarget
+// already ran — a value from a hand-edited settings.json is echoed only
+// after this strip — so the strip is defensive even though a loaded
+// section passed validation.
+func sshEchoTarget(target string) string {
+	if i := strings.LastIndex(target, "@"); i >= 0 {
+		target = target[i+1:]
+	}
+	if i := strings.IndexAny(target, "?#"); i >= 0 {
+		target = target[:i]
+	}
+	return target
+}
+
+// sshAddr maps a [user@]host[:port] SSH target to the host:port pair the
+// reachability check dials: the user segment is stripped (a TCP dial has
+// no use for it) and a missing port defaults to 22. A trailing colon with
+// an empty port counts as absent — net.SplitHostPort accepts it, but the
+// SSHTarget allow-list would not have. The mapping exists because the
+// allow-list shape is not necessarily net.SplitHostPort-parseable as-is;
+// sshAddr must add the :22 default and handle the user@ strip before any
+// dial (research.md Open Risks).
+func sshAddr(target string) string {
+	host := sshEchoTarget(target)
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		if p != "" {
+			return net.JoinHostPort(h, p)
+		}
+		// A trailing colon with an empty port counts as absent — re-split
+		// so the host is handed to JoinHostPort without its stray colon
+		// (which would otherwise be mistaken for an IPv6 literal).
+		host = h
+	}
+	return net.JoinHostPort(host, "22")
+}
+
+// checkSSHReach checks C5 — TCP reachability of the collector's SSH tunnel
+// target (FR-008): the archive host the ingest posts travel through.
+// target is the [user@]host[:port] SSHTarget allow-list value; an empty
+// target falls back to the default allow-listed lap1 (spec Edge Case 6 —
+// the check runs on the default, it does not skip). The 2s dial goes
+// through the dialFunc seam (Decision 4) so tests need no SSH host; only
+// a hard dial failure is a fail. Diagnostics echo host[:port] only, via
+// sshEchoTarget's §2.6 strip — never a user segment, userinfo, query, or
+// fragment.
+func (d *doctor) checkSSHReach(target string) {
+	if target == "" {
+		target = config.DefaultCollectorSSHTarget
+	}
+	echo := sshEchoTarget(target)
+	conn, err := dialFunc("tcp", sshAddr(target), 2*time.Second)
+	if err != nil {
+		d.fail(fmt.Sprintf("SSH: cannot reach %s — %v", echo, err))
+		d.hint(fmt.Sprintf("Check SSH config and keys, then verify manually: ssh -T %s", echo))
+		return
+	}
+	conn.Close()
+	d.pass(fmt.Sprintf("SSH: %s reachable", echo))
+}
+
+// checkIngestHealth checks C6 — the archive host's ingest receiver health
+// (FR-008). The health URL is derived from the configured ingestEndpoint
+// by parsing it and rebuilding scheme://host/healthz: the configured path,
+// query, and fragment are dropped, any userinfo is stripped (§2.6 — the
+// echoed URL never carries credentials), and the scheme is kept exactly as
+// configured with no downgrade (an https endpoint is probed over https).
+// The probe is a plain GET carrying the 2s budget FR-008 pins, through the
+// httpClient seam; the production client does not follow redirects (a 3xx
+// counts as non-200 and fails). An empty endpoint is a warn skip — the
+// collector stays disabled until configured, a setup state, not a fault.
+// doctor never POSTs a batch: the archive is never written from a health
+// probe (research.md Decision 4 rejected the POST alternative because a
+// health check must not pollute raw/).
+func (d *doctor) checkIngestHealth(endpoint string) {
+	if endpoint == "" {
+		d.warn("Ingest: no ingestEndpoint configured")
+		d.hint("Set collector.ingestEndpoint to the archive host's ingest URL")
+		return
+	}
+
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		// Unparseable or shapeless endpoint: fail without echoing the raw
+		// value — §2.6 forbids assuming a prior validation pass, and an
+		// unvalidated string could carry userinfo (FR-011: no leak path).
+		d.fail("Ingest: collector.ingestEndpoint is not a usable URL — no health probe performed")
+		d.hint("Fix collector.ingestEndpoint (an HTTPS URL, e.g. https://lap1:8765)")
+		return
+	}
+
+	// Rebuilt from parsed parts: path/query/fragment/userinfo dropped by
+	// construction, scheme/host/port kept.
+	healthURL := u.Scheme + "://" + u.Host + "/healthz"
+	resp, err := httpClient.Get(healthURL)
+	if err != nil {
+		d.fail(fmt.Sprintf("Ingest: health check failed at %s — %v", healthURL, err))
+		d.hint("Start get-out ingest on the archive host and check the SSH tunnel")
+		return
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		d.fail(fmt.Sprintf("Ingest: health check failed at %s (HTTP %d)", healthURL, resp.StatusCode))
+		d.hint("Start get-out ingest on the archive host and check the SSH tunnel")
+		return
+	}
+	d.pass(fmt.Sprintf("Ingest: healthy at %s", healthURL))
+}
+
 // ---------------------------------------------------------------------------
 // T005: injectable seams for hermetic doctor/status tests
 // ---------------------------------------------------------------------------
@@ -2106,10 +2242,17 @@ type httpGetter interface {
 // httpClient is the injectable HTTP client behind doctor's health probes
 // (Decision 4's checkIngestHealth). The production default is the stdlib
 // client carrying the 2s probe budget Decision 4 pins for ingest health —
-// the same client shape checkChrome constructs inline. Tests swap in a
-// fake serving canned responses, so no ingest receiver or SSH tunnel is
-// required.
-var httpClient httpGetter = &http.Client{Timeout: 2 * time.Second}
+// the same client shape checkChrome constructs inline — with redirects
+// disabled: contracts/cli.md §2.4 C6 counts a 3xx as non-200 and fails, and
+// following a redirect would let a misconfigured endpoint report healthy
+// from wherever it bounced the probe to. Tests swap in a fake serving
+// canned responses, so no ingest receiver or SSH tunnel is required.
+var httpClient httpGetter = &http.Client{
+	Timeout: 2 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 // chromeSession is the subset of *chrome.Session the doctor checks rely
 // on: Decision 4's checkSlackTab (ListTargets, existing) and
