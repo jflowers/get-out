@@ -46,7 +46,11 @@ type migration struct {
 // every embedded script whose version is newer than the stored one — in
 // filename order, stamping the new version after each. Migrating an
 // already-current database therefore applies nothing and preserves existing
-// data: the operation is idempotent and replay-safe.
+// data: the operation is idempotent and replay-safe. A database whose
+// stored version is newer than the highest embedded migration — a binary
+// downgraded below the database it faces — is refused with an error naming
+// both versions, mirroring OpenReadOnly's version-skew guard, rather than
+// opened writable against a schema it does not understand.
 //
 // The initial schema's FTS5 virtual table doubles as the driver's FTS5
 // availability check (store-schema FR-001): a driver compiled without FTS5
@@ -57,7 +61,9 @@ func migrate(db *sql.DB) error {
 }
 
 // migrateFS is migrate over an explicit filesystem, so the ordering and
-// version-gating rules are testable against synthetic migration sets.
+// version-gating rules are testable against synthetic migration sets. A
+// stored version newer than the highest migration in fsys is refused with
+// an error naming the stored and embedded versions.
 func migrateFS(db *sql.DB, fsys fs.FS) error {
 	migrations, err := loadMigrations(fsys)
 	if err != nil {
@@ -66,6 +72,15 @@ func migrateFS(db *sql.DB, fsys fs.FS) error {
 	current, err := userVersion(db)
 	if err != nil {
 		return err
+	}
+	// A database stamped with a future version — one a newer binary
+	// migrated — has no migrations to apply, so without this guard the
+	// loop below would fall through and hand the caller a writable handle
+	// to a schema this binary does not understand. Refusing mirrors
+	// OpenReadOnly's newer-version contract on the write path.
+	highest := migrations[len(migrations)-1].version
+	if current > highest {
+		return fmt.Errorf("database schema version %d is newer than the highest embedded migration %d; upgrade get-out to open this database writable", current, highest)
 	}
 	for _, m := range migrations {
 		if m.version <= current {

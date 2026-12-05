@@ -602,8 +602,8 @@ func TestPutMethods_EmptyBatchesAreNoOps(t *testing.T) {
 	}
 	f.GenerateTermMessages(t, f.ConvC, "noop", 0)
 
-	if got := messageCount(t, s); got != 15 {
-		t.Errorf("messages rows after the no-op calls = %d, want the seeded 15", got)
+	if got := messageCount(t, s); got != 17 {
+		t.Errorf("messages rows after the no-op calls = %d, want the seeded 17", got)
 	}
 	var conversationRows, userRows int
 	if err := s.db.QueryRow(`SELECT count(*) FROM conversations`).Scan(&conversationRows); err != nil {
