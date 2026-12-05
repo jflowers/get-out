@@ -84,7 +84,7 @@ get-out/
 │   ├── conversations.json    # Conversations to export (scope source for status display names)
 │   └── people.json           # User ID → name mappings (optional for status display names; not authoritative)
 └── ~/.get-out/               # Runtime config dir (default per DefaultConfigDir, honoring --config override)
-    ├── settings.json         # Role-aware config (0400/0600, collector and/or server present)
+    ├── settings.json         # Role-aware config (0600, collector and/or server present)
     ├── conversations.json    # Scope source (status display names, scope listing on degraded status)
     ├── collector-state.json  # Collector checkpoint (flat JSON object by conversation ID + reserved users key; 0600; lives directly in configDir — the root NewFileStateStore(configDir) defines; collector.stateDir does not relocate it in this slice)
     ├── chrome-data/          # Dedicated Chrome profile (setup-browser, collector)
