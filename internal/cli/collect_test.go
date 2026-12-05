@@ -1056,6 +1056,420 @@ func TestPortFromHostPort(t *testing.T) {
 	}
 }
 
+// TestCollectRun_BatchFlagOutOfRangeExitsTwoBeforeSlackOrTunnel pins the
+// batch-flag validation contract through the run path (specs/008 T014,
+// FR-003, FR-015): an out-of-range --redact-batch-size or
+// --ingest-batch-size — zero, negative, or above the inclusive 500
+// ceiling — fails the run with ExitBadArgs and exactly the error line
+// contracts/collect.md §Validation pins, before any Slack or tunnel work:
+// no client wiring, no history fetch, no tunnel-backed POST (the ingest
+// archive stays empty), and no checkpoint or raw write. The setup mirrors
+// the unknown-conversation fail-fast test, with the push path genuinely
+// reachable — settings route at a live local ingest, whose listener the
+// tunnel probe would reuse — so the before-tunnel claim is exercised, not
+// vacuous: the probe and the POST only sit behind the wire seam this test
+// instruments. TDD note (tasks.md: tests MUST be written and FAIL before
+// implementation): collectRun does not yet call validateBatchSize — T022
+// owns that call-site wiring — so this test is committed red; today the
+// invalid value flows through and the run exits clean, which is exactly
+// the contract failure its first assertion reports.
+func TestCollectRun_BatchFlagOutOfRangeExitsTwoBeforeSlackOrTunnel(t *testing.T) {
+	cases := []struct {
+		desc    string
+		flag    string
+		value   int
+		wantErr string
+	}{
+		{
+			desc:    "zero redact batch size",
+			flag:    "--redact-batch-size",
+			value:   0,
+			wantErr: "collect: --redact-batch-size must be 1..500: got 0",
+		},
+		{
+			desc:    "negative redact batch size",
+			flag:    "--redact-batch-size",
+			value:   -3,
+			wantErr: "collect: --redact-batch-size must be 1..500: got -3",
+		},
+		{
+			desc:    "redact batch size above the ceiling",
+			flag:    "--redact-batch-size",
+			value:   501,
+			wantErr: "collect: --redact-batch-size must be 1..500: got 501",
+		},
+		{
+			desc:    "zero ingest batch size",
+			flag:    "--ingest-batch-size",
+			value:   0,
+			wantErr: "collect: --ingest-batch-size must be 1..500: got 0",
+		},
+		{
+			desc:    "negative ingest batch size",
+			flag:    "--ingest-batch-size",
+			value:   -1,
+			wantErr: "collect: --ingest-batch-size must be 1..500: got -1",
+		},
+		{
+			desc:    "ingest batch size above the ceiling",
+			flag:    "--ingest-batch-size",
+			value:   750,
+			wantErr: "collect: --ingest-batch-size must be 1..500: got 750",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			resetCollectFlags(t)
+
+			dir := t.TempDir()
+			archiveRoot := t.TempDir()
+			addr := startLocalIngest(t, archiveRoot)
+			writeConversationsFile(t, dir, config.ConversationConfig{
+				ID: "C111AAAAA", Name: "c1", Type: models.ConversationTypeChannel, Export: true,
+			})
+			writePushSettings(t, dir, addr)
+
+			// One collectable message keeps the would-be run healthy, so
+			// the missing validation is the only reason it could proceed:
+			// today the invalid value sails through, the run completes,
+			// and the first assertion below reports the exit-clean
+			// contract failure rather than an unrelated error.
+			fake := collector.NewFakeSlackClient()
+			fake.History["C111AAAAA"] = []*slackapi.HistoryResponse{
+				{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello c1", TS: "1712150400.000100"}}},
+			}
+			fake.Users["U111AAA11"] = &slackapi.User{ID: "U111AAA11", Updated: 100}
+
+			// The wire seam is instrumented inline (the
+			// unknown-conversation pattern) because the assertion is about
+			// the seam itself: the validation must fail before collectRun
+			// ever wires a client.
+			wireCalls := 0
+			wire := func(ctx context.Context) (collectClient, error) {
+				wireCalls++
+				return collectClient{client: fake, teamID: "T0123ABCD"}, nil
+			}
+
+			switch tc.flag {
+			case "--redact-batch-size":
+				collectRedactBatchSize = tc.value
+			case "--ingest-batch-size":
+				collectIngestBatchSize = tc.value
+			default:
+				t.Fatalf("table flag %q matches no collect batch flag", tc.flag)
+			}
+
+			var out, errW bytes.Buffer
+			err := collectRun(context.Background(), &out, &errW, dir, wire, nil)
+			if err == nil {
+				t.Fatalf("collectRun with %s %d exited clean, want the invalid-args failure (FR-003)", tc.flag, tc.value)
+			}
+			if code := ExitCode(err); code != ExitBadArgs {
+				t.Fatalf("exit code = %d, want ExitBadArgs (%d) for %s %d (err: %v)", code, ExitBadArgs, tc.flag, tc.value, err)
+			}
+			// The full contract line, verbatim: validateBatchSize formats
+			// it and collectRun wraps it directly without further
+			// prefixing, so anything else here is wording or wrapping
+			// drift.
+			if err.Error() != tc.wantErr {
+				t.Errorf("error = %q, want exactly %q (contracts/collect.md §Validation pins the format)", err.Error(), tc.wantErr)
+			}
+
+			// The validation fired before any work: no client wiring, no
+			// Slack call, no POST through the tunnel, and no emitter.
+			if wireCalls != 0 {
+				t.Errorf("the client wiring ran %d time(s), want 0 (the validation must fail before any Slack work)", wireCalls)
+			}
+			if len(fake.HistoryCalls) != 0 {
+				t.Errorf("history calls = %d, want 0 (the run never reached Slack)", len(fake.HistoryCalls))
+			}
+			if _, statErr := os.Stat(filepath.Join(archiveRoot, "raw")); !os.IsNotExist(statErr) {
+				t.Error("the ingest archive holds records, want none (the run never reached the tunnel or a POST)")
+			}
+			// And nothing was written: no checkpoint, no raw tree.
+			if _, statErr := os.Stat(filepath.Join(dir, collector.StateFileName)); !os.IsNotExist(statErr) {
+				t.Error("the state file exists, want no state written for a run that failed validation")
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "raw")); !os.IsNotExist(statErr) {
+				t.Error("the raw tree exists, want no records written for a run that failed validation")
+			}
+
+			// The scope line printed before the validation failure; no run
+			// summary followed it, and the failure surfaced as the exit
+			// error, not summary lines.
+			if !strings.Contains(out.String(), "collect: 1 conversation(s) in scope") {
+				t.Errorf("stdout = %q, want the scope line before the validation failure", out.String())
+			}
+			if strings.Contains(out.String(), "run complete") {
+				t.Errorf("stdout = %q, want no run summary for a run that never started", out.String())
+			}
+			if errW.Len() != 0 {
+				t.Errorf("stderr = %q, want empty (the failure surfaced as the exit error, not summary lines)", errW.String())
+			}
+		})
+	}
+}
+
+// TestCollectRun_BatchDefaultsAnnouncedInStartupBanner pins FR-005's
+// run-start announcement through the wired path (specs/008 T014/T006): a
+// push-configured run without explicit batch flags logs the interim
+// defaults — redact 100/call, ingest 50/POST, the values of
+// batch.DefaultRedactBatchSize/DefaultIngestBatchSize per the data-model
+// §3 defaults table — with the `interim (uncalibrated)` label that stays
+// on until the first M1 calibration replaces the constants. "Logged at
+// run start" is asserted as ordering, not just presence: the banner
+// precedes the first per-conversation summary line, so an operator
+// estimating duration from the top of the log sees the pacing the run
+// actually uses (quickstart.md). The values and label are pinned as one
+// literal line — the quickstart documents this exact operator-visible
+// output — and both change together when calibration lands. The
+// no-banner side of the hasPush gate (raw-tree fallback) is already
+// pinned by TestCollectRun_FirstRunThenIdempotentReRun's exact-stdout
+// assertion, which tolerates no banner line on an unconfigured run.
+func TestCollectRun_BatchDefaultsAnnouncedInStartupBanner(t *testing.T) {
+	resetCollectFlags(t)
+
+	dir := t.TempDir()
+	archiveRoot := t.TempDir()
+	addr := startLocalIngest(t, archiveRoot)
+	writeConversationsFile(t, dir, config.ConversationConfig{
+		ID: "C111AAAAA", Name: "c1", Type: models.ConversationTypeChannel, Export: true,
+	})
+	writePushSettings(t, dir, addr)
+
+	fake := collector.NewFakeSlackClient()
+	fake.History["C111AAAAA"] = []*slackapi.HistoryResponse{
+		{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello c1", TS: "1712150400.000100"}}},
+	}
+	fake.Users["U111AAA11"] = &slackapi.User{ID: "U111AAA11", Updated: 100}
+
+	var out, errW bytes.Buffer
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+		t.Fatalf("collectRun failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
+	}
+
+	const banner = "collect: batch sizes — redact 100/call, ingest 50/POST (interim (uncalibrated))"
+	stdout := out.String()
+	if !strings.Contains(stdout, banner) {
+		t.Errorf("stdout = %q, want the FR-005 defaults announcement %q", stdout, banner)
+	}
+	// The banner leads the run: it precedes the first per-conversation
+	// summary line, not the tail. (A missing banner already failed the
+	// Contains assertion above, so Index's -1 cannot mask it here.)
+	if bannerIdx, convIdx := strings.Index(stdout, banner), strings.Index(stdout, "collect: C111AAAAA"); bannerIdx > convIdx {
+		t.Errorf("the batch-sizes banner (offset %d) follows the conversation line (offset %d), want it leading the run", bannerIdx, convIdx)
+	}
+	// The banner is asserted on a completed run, so a healthy totals line
+	// must accompany it — otherwise the test would pin a banner printed
+	// by a broken run.
+	if !strings.Contains(stdout, "collect: run complete — 1 records, state advanced") {
+		t.Errorf("stdout = %q, want the healthy-run totals line", stdout)
+	}
+}
+
+// TestCollectRun_FullWithExplicitBatchFlagsAccepted pins the accepted side
+// of the batch-flag contract (specs/008 T014, FR-003, FR-005): valid
+// --redact-batch-size/--ingest-batch-size values compose with --full —
+// the backfill's entry shape — and the startup banner reflects the
+// explicit values rather than the defaults, proving the flag vars (not
+// the pkg/batch constants) drive the announcement. Two rows pin the
+// inclusive bound's both ends at the run level — 1 and 500 pass through
+// exactly as the mid-range 200/100 combo does — complementing the
+// out-of-range rejection test above and TestValidateBatchSize's
+// helper-level bound. The run itself must complete: the record POSTs,
+// the checkpoint advances, exit 0. Batching's POST shape (chunked
+// Classify calls, bare-array posts) is pkg/batch's own matrix (T010–T013)
+// and the E2E SC-001 test (T024); this test pins only that the flags are
+// accepted and visible.
+func TestCollectRun_FullWithExplicitBatchFlagsAccepted(t *testing.T) {
+	cases := []struct {
+		desc   string
+		redact int
+		ingest int
+		banner string
+	}{
+		{
+			desc:   "mid-range values",
+			redact: 200,
+			ingest: 100,
+			banner: "collect: batch sizes — redact 200/call, ingest 100/POST (interim (uncalibrated))",
+		},
+		{
+			desc:   "inclusive bound values",
+			redact: 1,
+			ingest: 500,
+			banner: "collect: batch sizes — redact 1/call, ingest 500/POST (interim (uncalibrated))",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.desc, func(t *testing.T) {
+			resetCollectFlags(t)
+			collectFull = true
+			collectRedactBatchSize = tc.redact
+			collectIngestBatchSize = tc.ingest
+
+			dir := t.TempDir()
+			archiveRoot := t.TempDir()
+			addr := startLocalIngest(t, archiveRoot)
+			writeConversationsFile(t, dir, config.ConversationConfig{
+				ID: "C111AAAAA", Name: "c1", Type: models.ConversationTypeChannel, Export: true,
+			})
+			writePushSettings(t, dir, addr)
+
+			fake := collector.NewFakeSlackClient()
+			fake.History["C111AAAAA"] = []*slackapi.HistoryResponse{
+				{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello c1", TS: "1712150400.000100"}}},
+			}
+			fake.Users["U111AAA11"] = &slackapi.User{ID: "U111AAA11", Updated: 100}
+
+			var out, errW bytes.Buffer
+			if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+				t.Fatalf("collect --full --redact-batch-size %d --ingest-batch-size %d failed: %v\nout: %s\nerrW: %s",
+					tc.redact, tc.ingest, err, out.String(), errW.String())
+			}
+
+			stdout := out.String()
+			if !strings.Contains(stdout, "collect: --full: re-streaming from oldest (ignoring stored checkpoint)") {
+				t.Errorf("stdout = %q, want the --full re-stream notice", stdout)
+			}
+			if !strings.Contains(stdout, tc.banner) {
+				t.Errorf("stdout = %q, want the explicit batch sizes announced as %q", stdout, tc.banner)
+			}
+			// The run did real work at the accepted sizes: the record
+			// POSTed and the checkpoint advanced.
+			if lines := readDayLines(t, archiveRoot, "T0123ABCD", "C111AAAAA"); len(lines) != 1 {
+				t.Errorf("day file holds %d lines, want 1 (the collected message POSTed once)", len(lines))
+			}
+			state := loadCollectorState(t, dir)
+			if cp := state.Conversations["C111AAAAA"]; cp == nil || cp.LastSeenTS != "1712150400.000100" {
+				t.Errorf("C111AAAAA checkpoint = %+v, want last_seen_ts 1712150400.000100", cp)
+			}
+		})
+	}
+}
+
+// TestCollectRun_FullAndConversationComposeWithBatchFlags pins that the
+// new batch flags do not disturb FR-014's composition (specs/008 T014;
+// contracts/collect.md: "New batch flags compose with all combinations"):
+// --full --conversation <id> with explicit batch sizes still re-streams
+// exactly the one selected conversation from oldest — run two's history
+// fetch carries an empty oldest bound, ignoring the stored checkpoint —
+// while the other conversation is neither fetched nor re-streamed, the
+// archive stays duplicate-free through server-side dedup, neither
+// checkpoint moves, and the banner names the explicit sizes.
+// TestCollectFlags_FullAndConversationComposeRestreamOneFromOldest pins
+// the 007 composition semantics without the batch flags; this test layers
+// them on to prove the composition is unaffected.
+func TestCollectRun_FullAndConversationComposeWithBatchFlags(t *testing.T) {
+	resetCollectFlags(t)
+
+	const (
+		c1TS = "1712150400.000100"
+		c2TS = "1712150400.000200"
+	)
+
+	dir := t.TempDir()
+	archiveRoot := t.TempDir()
+	addr := startLocalIngest(t, archiveRoot)
+	writeConversationsFile(t, dir,
+		config.ConversationConfig{ID: "C111AAAAA", Name: "c1", Type: models.ConversationTypeChannel, Export: true},
+		config.ConversationConfig{ID: "C222BBBBB", Name: "c2", Type: models.ConversationTypeChannel, Export: true},
+	)
+	writePushSettings(t, dir, addr)
+
+	fake := collector.NewFakeSlackClient()
+	fake.History["C111AAAAA"] = []*slackapi.HistoryResponse{
+		{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello c1", TS: c1TS}}},
+	}
+	fake.History["C222BBBBB"] = []*slackapi.HistoryResponse{
+		{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U222BBB22", Text: "hello c2", TS: c2TS}}},
+	}
+	fake.Users["U111AAA11"] = &slackapi.User{ID: "U111AAA11", Updated: 100}
+	fake.Users["U222BBB22"] = &slackapi.User{ID: "U222BBB22", Updated: 100}
+
+	// Run one — plain run over the whole scope: both conversations
+	// collect, ack, and checkpoint.
+	var out, errW bytes.Buffer
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+		t.Fatalf("first run failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
+	}
+	state := loadCollectorState(t, dir)
+	if cp := state.Conversations["C111AAAAA"]; cp == nil || cp.LastSeenTS != c1TS {
+		t.Fatalf("C111AAAAA checkpoint after the first run = %+v, want last_seen_ts %s", cp, c1TS)
+	}
+	if cp := state.Conversations["C222BBBBB"]; cp == nil || cp.LastSeenTS != c2TS {
+		t.Fatalf("C222BBBBB checkpoint after the first run = %+v, want last_seen_ts %s", cp, c2TS)
+	}
+
+	// Run two — all four flags composed: --full --conversation C111AAAAA
+	// with explicit batch sizes. History repeats C1's already-checkpointed
+	// message; C222BBBBB gets no new page on purpose, and the fake fails
+	// loudly if the composed run fetches it.
+	fake.History["C111AAAAA"] = append(fake.History["C111AAAAA"], &slackapi.HistoryResponse{
+		OK:       true,
+		Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello c1", TS: c1TS}},
+	})
+	collectFull = true
+	collectConversation = "C111AAAAA"
+	collectRedactBatchSize = 25
+	collectIngestBatchSize = 10
+	out.Reset()
+	errW.Reset()
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+		t.Fatalf("--full --conversation run with batch flags failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
+	}
+
+	stdout := out.String()
+	for _, want := range []string{
+		"collect: filtered to conversation C111AAAAA (--conversation)",
+		"collect: --full: re-streaming from oldest (ignoring stored checkpoint)",
+		"collect: batch sizes — redact 25/call, ingest 10/POST (interim (uncalibrated))",
+		"collect: run complete — 1 records, state advanced",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout = %q, want the line %q", stdout, want)
+		}
+	}
+	if strings.Contains(stdout, "C222BBBBB") {
+		t.Errorf("stdout = %q, want no line for the filtered-out C222BBBBB", stdout)
+	}
+
+	// The composition held on the fetch trail: run two fetched only
+	// C111AAAAA, from an empty oldest bound (--full ignoring its stored
+	// checkpoint), and never fetched C222BBBBB at all.
+	fetched := map[string][]collector.FakeHistoryCall{}
+	for _, call := range fake.HistoryCalls {
+		fetched[call.ChannelID] = append(fetched[call.ChannelID], call)
+	}
+	if calls := fetched["C111AAAAA"]; len(calls) != 2 {
+		t.Errorf("history calls for C111AAAAA = %d, want 2 (one per run)", len(calls))
+	} else if got := calls[1].Oldest; got != "" {
+		t.Errorf("run two's C111AAAAA history call oldest = %q, want empty (--full ignores the stored checkpoint)", got)
+	}
+	if calls := fetched["C222BBBBB"]; len(calls) != 1 {
+		t.Errorf("history calls for C222BBBBB = %d, want 1 (run two must not fetch the filtered-out conversation)", len(calls))
+	}
+
+	// The archive holds each distinct record exactly once: C111AAAAA's
+	// re-POSTed message deduped server-side, C222BBBBB untouched.
+	if lines := readDayLines(t, archiveRoot, "T0123ABCD", "C111AAAAA"); len(lines) != 1 {
+		t.Errorf("C111AAAAA day file holds %d lines after the composed re-stream, want 1 (server-side dedup keeps it duplicate-free)", len(lines))
+	}
+	if lines := readDayLines(t, archiveRoot, "T0123ABCD", "C222BBBBB"); len(lines) != 1 {
+		t.Errorf("C222BBBBB day file holds %d lines, want 1 (untouched by the composed re-stream)", len(lines))
+	}
+
+	// Neither checkpoint moved: the re-stream's equal candidate is not an
+	// advancement, and the filtered-out conversation is untouched.
+	state = loadCollectorState(t, dir)
+	if cp := state.Conversations["C111AAAAA"]; cp == nil || cp.LastSeenTS != c1TS {
+		t.Errorf("C111AAAAA checkpoint after the composed re-stream = %+v, want last_seen_ts still %s (never moves backward)", cp, c1TS)
+	}
+	if cp := state.Conversations["C222BBBBB"]; cp == nil || cp.LastSeenTS != c2TS {
+		t.Errorf("C222BBBBB checkpoint after the composed re-stream = %+v, want last_seen_ts still %s (the filtered-out conversation is untouched)", cp, c2TS)
+	}
+}
+
 // readFileBytes reads path in full, failing the test on any error.
 func readFileBytes(t *testing.T, path string) []byte {
 	t.Helper()
