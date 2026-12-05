@@ -180,12 +180,12 @@ All paths are repo-relative. New package is `pkg/collector/`; CLI wiring is `int
 
 ### Implementation for User Story 6
 
-- [ ] T038 [US6] Wire the shared `RateLimiter` — construct the real `*slackapi.Client` via `pkg/chrome` credential extraction (`localStorage.getItem('localConfig_v2')` + `d` cookie, FR-001/FR-002) with `DefaultTierIntervals` (Tier 3 1200ms for `conversations.history`/`conversations.replies`, Tier 4 600ms for `users.info`), route all Slack calls through `client.request` (`Wait` + `RecordSuccess`/`RecordRateLimit`, up to 3 retries), and ensure no concurrent calls bypass the limiter (sequential: one history page → its threads → next page) in `pkg/collector/collector.go`
-- [ ] T039 [US6] Handle exhausted retry correctly: when 429 retries are exhausted, fail the run (or per-conversation entry under failure isolation) with an error identifying the endpoint and retry count in `pkg/collector/collector.go`
+- [x] T038 [US6] Wire the shared `RateLimiter` — construct the real `*slackapi.Client` via `pkg/chrome` credential extraction (`localStorage.getItem('localConfig_v2')` + `d` cookie, FR-001/FR-002) with `DefaultTierIntervals` (Tier 3 1200ms for `conversations.history`/`conversations.replies`, Tier 4 600ms for `users.info`), route all Slack calls through `client.request` (`Wait` + `RecordSuccess`/`RecordRateLimit`, up to 3 retries), and ensure no concurrent calls bypass the limiter (sequential: one history page → its threads → next page) in `pkg/collector/collector.go`
+- [x] T039 [US6] Handle exhausted retry correctly: when 429 retries are exhausted, fail the run (or per-conversation entry under failure isolation) with an error identifying the endpoint and retry count in `pkg/collector/collector.go`
 
 ### Tests for User Story 6
 
-- [ ] T040 [US6] Add rate-limit tests using a fake `SlackClient` that returns `*RateLimitError{RetryAfter:2s}` / typed 429: collector backs off for `Retry-After`, retries the same page, paces `conversations.replies` through the shared limiter (verify `NoOpRateLimiter` vs real limiter behavior), and fails with endpoint + retry count when retries are exhausted in `pkg/collector/collector_test.go`
+- [x] T040 [US6] Add rate-limit tests using a fake `SlackClient` that returns `*RateLimitError{RetryAfter:2s}` / typed 429: collector backs off for `Retry-After`, retries the same page, paces `conversations.replies` through the shared limiter (verify `NoOpRateLimiter` vs real limiter behavior), and fails with endpoint + retry count when retries are exhausted in `pkg/collector/collector_test.go`
 
 **Checkpoint**: `conversations.history` + `conversations.replies` + `users.info` all pace through the shared limiter; burst thread fetches do not exceed Tier 3 interval.
 

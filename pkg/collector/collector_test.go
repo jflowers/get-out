@@ -7,15 +7,21 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/models"
 	"github.com/jflowers/get-out/pkg/rawrecord"
@@ -373,6 +379,39 @@ func TestSlackClient_MethodSetExcludesDiscoveryPaths(t *testing.T) {
 	for _, name := range got {
 		if strings.Contains(name, "List") {
 			t.Errorf("SlackClient method %q looks like a discovery surface; conversations.list must not be reachable through the collector's seam (FR-003)", name)
+		}
+	}
+}
+
+func TestWireSlackClient_UnreachableBrowser_FailsFastBeforeARun(t *testing.T) {
+	// T038, FR-001: credentials are extracted before the collector is
+	// constructed, so a browser that cannot be reached fails the wiring
+	// — an error naming the connect step, no client built — and a run
+	// never starts. DebugPort 0 cannot have a listener, so the attempt
+	// fails deterministically on every machine, including one with a
+	// real debug browser on the default 9222; the short Timeout bounds
+	// the attempt in case the dial does not fail immediately.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	wire, err := WireSlackClient(ctx, &chrome.Config{DebugPort: 0, Timeout: 2 * time.Second})
+	if err == nil {
+		t.Fatal("WireSlackClient() = nil error, want a connection error for an unreachable browser")
+	}
+	if wire != nil {
+		t.Errorf("WireSlackClient() returned a non-nil wire (%T) alongside error, want nil", wire)
+	}
+	if !strings.Contains(err.Error(), "connecting to the browser session") {
+		t.Errorf("WireSlackClient() error = %q, want it to name the connect step", err.Error())
+	}
+	// Credential hygiene (research.md NFR): the failure path carries no
+	// credential material — only the static step description and
+	// pkg/chrome's connection diagnostics, never token or cookie values
+	// (none exist at this step; the assertion pins that the wrap stays
+	// that way).
+	for _, marker := range []string{"xoxc", "xoxd"} {
+		if strings.Contains(err.Error(), marker) {
+			t.Errorf("WireSlackClient() error = %q, want no credential material (%q) on the failure path", err.Error(), marker)
 		}
 	}
 }
@@ -1831,6 +1870,679 @@ func TestCollect_StagingIsolation_MidConversationFailureDiscardsStagingAndPromot
 	}
 	if got := emittedTSs(emitter); !slices.Equal(got, wantTSs) {
 		t.Errorf("emitted ts = %v, want %v (scope order, and the failed conversation's page two never fetched)", got, wantTSs)
+	}
+}
+
+// TestCollect_ExhaustedRateLimitRetries_SurfaceEndpointAndRetryCount pins
+// T039 — FR-016's identification half. When the client's 429 retries run
+// out, the failure that surfaces must name both the endpoint and the retry
+// count: the typed error's Op is the Slack method (the Op constants'
+// contract), and wrapExhaustedRateLimit wraps the terminal
+// *slackapi.RateLimitError with the mirrored retry budget. Each of the
+// three fetch surfaces routes through a walk with its own isolation lane —
+// conversations.history and conversations.replies fail the conversation
+// (FR-013) while users.info fails only the user (FR-015, spec users edge
+// case: profile refresh MUST NOT abort message collection) — so each
+// subtest pins the rendered identification together with its lane's
+// isolation posture. The %w wrap keeps the RateLimitError recoverable
+// through errors.As, so classification (IsRateLimitError, the credential
+// scrubbing the state tests pin) keeps working past the wrap.
+func TestCollect_ExhaustedRateLimitRetries_SurfaceEndpointAndRetryCount(t *testing.T) {
+	t.Run("HistoryFetch", func(t *testing.T) {
+		// The exhausted 429 lands on the second conversation's first
+		// fetch: no page is ever served, the conversation fails under
+		// FR-013 isolation, and the conversation before it still
+		// collects and promotes.
+		scope, err := NewCollectionScope([]config.ConversationConfig{
+			convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+			convEntry("C056QRS78E", "design", models.ConversationTypeChannel, true),
+		})
+		if err != nil {
+			t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+		}
+		client := NewFakeSlackClient()
+		emitter := &FakeRecordEmitter{}
+		client.Users[cannedUser().ID] = cannedUser()
+		client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+			historyPage([]slackapi.Message{
+				pageMessage("1712150400.000100", "collected to completion"),
+			}, false, ""),
+		}
+		// A single persistent entry: the terminal *slackapi.RateLimitError
+		// the client surfaces once its retries run out (the limiter's
+		// retries happen below the seam, so the walk sees the error once).
+		client.HistoryErrors["C056QRS78E"] = []error{
+			&slackapi.RateLimitError{RetryAfter: 2 * time.Second},
+		}
+
+		summary := runCollectorWithStore(t, Options{
+			Client:  client,
+			Scope:   *scope,
+			Emitter: emitter,
+			TeamID:  "T012ABCD9",
+		}, &MemoryStateStore{})
+
+		failed := summary.Conversations[1]
+		if failed.Err == nil {
+			t.Fatal("failed conversation err = nil, want the exhausted rate-limit failure")
+		}
+		// The identification contract: the rendered failure names the
+		// endpoint (the Op) and the retry count (the mirrored budget) —
+		// the full FR-016 sentence.
+		wantErr := "conversations.history C056QRS78E: exhausted 3 rate-limit retries: rate limited, retry after 2s"
+		if got := failed.Err.Error(); got != wantErr {
+			t.Errorf("failed conversation err = %q, want %q", got, wantErr)
+		}
+		var rateLimitErr *slackapi.RateLimitError
+		if !errors.As(failed.Err, &rateLimitErr) || rateLimitErr.RetryAfter != 2*time.Second {
+			t.Errorf("failed conversation err = %v, want the *slackapi.RateLimitError recoverable through the wrap with RetryAfter %v", failed.Err, 2*time.Second)
+		}
+		if got, want := failed.NewLastSeenTS, ""; got != want {
+			t.Errorf("failed conversation NewLastSeenTS = %q, want %q (a failed walk promotes nothing)", got, want)
+		}
+		healthy := summary.Conversations[0]
+		if healthy.Err != nil {
+			t.Errorf("healthy conversation err = %v, want nil (failure isolation continues the run)", healthy.Err)
+		}
+		if got, want := healthy.MessagesEmitted, 1; got != want {
+			t.Errorf("healthy conversation MessagesEmitted = %d, want %d", got, want)
+		}
+		if got, want := emittedTSs(emitter), []string{"1712150400.000100"}; !slices.Equal(got, want) {
+			t.Errorf("emitted ts = %v, want %v (the healthy conversation's message only)", got, want)
+		}
+	})
+
+	t.Run("ThreadFetch", func(t *testing.T) {
+		// The exhausted 429 lands on a first-observed parent's inline
+		// conversations.replies fetch: the parent's own record emitted
+		// first (at-least-once partial work, FR-013), then the thread
+		// fetch fails the conversation.
+		const parentTS = "1712150400.000200"
+		opts := validOptions(t)
+		client := opts.Client.(*FakeSlackClient)
+		emitter := opts.Emitter.(*FakeRecordEmitter)
+
+		parent := pageMessage(parentTS, "the parent whose thread fetch exhausts its 429 retries")
+		parent.ReplyCount = 2
+		client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+			historyPage([]slackapi.Message{
+				pageMessage("1712150400.000100", "a plain message before the parent"),
+				parent,
+			}, false, ""),
+		}
+		// The thread's first fetch is the terminal rate limit; the error
+		// path never consults the page queue, so no replies page is
+		// seeded.
+		client.RepliesErrors["C012ABC34D"] = map[string][]error{
+			parentTS: {&slackapi.RateLimitError{RetryAfter: 2 * time.Second}},
+		}
+
+		summary := runCollectorWithStore(t, opts, &MemoryStateStore{})
+		result := summary.Conversations[0]
+
+		if result.Err == nil {
+			t.Fatal("conversation err = nil, want the thread fetch's exhausted rate-limit failure")
+		}
+		wantErr := "conversations.replies C012ABC34D: fetching thread " + parentTS + ": exhausted 3 rate-limit retries: rate limited, retry after 2s"
+		if got := result.Err.Error(); got != wantErr {
+			t.Errorf("conversation err = %q, want %q", got, wantErr)
+		}
+		var rateLimitErr *slackapi.RateLimitError
+		if !errors.As(result.Err, &rateLimitErr) || rateLimitErr.RetryAfter != 2*time.Second {
+			t.Errorf("conversation err = %v, want the *slackapi.RateLimitError recoverable through the wrap with RetryAfter %v", result.Err, 2*time.Second)
+		}
+		if got, want := len(client.RepliesCalls), 1; got != want {
+			t.Errorf("replies calls = %d, want %d (the failed fetch was issued)", got, want)
+		}
+		if got, want := result.ThreadsFetched, 1; got != want {
+			t.Errorf("ThreadsFetched = %d, want %d (an issued fetch that failed is still counted)", got, want)
+		}
+		// Partial work stays emitted at-least-once; the walk's staging is
+		// discarded.
+		if got, want := emittedTSs(emitter), []string{"1712150400.000100", parentTS}; !slices.Equal(got, want) {
+			t.Errorf("emitted ts = %v, want %v (the plain message and the parent, emitted before the thread fetch failed)", got, want)
+		}
+		if got, want := result.NewLastSeenTS, ""; got != want {
+			t.Errorf("NewLastSeenTS = %q, want %q (the mid-walk failure discards its staging)", got, want)
+		}
+	})
+
+	t.Run("UserFetch", func(t *testing.T) {
+		// The exhausted 429 lands on the standard fixture author's
+		// users.info fetch: the conversation's message collection
+		// completed and promoted first, because a profile-refresh
+		// failure is per-user, never a conversation or run failure.
+		opts := validOptions(t)
+		client := opts.Client.(*FakeSlackClient)
+		records := opts.Emitter.(*FakeRecordEmitter)
+		client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+			historyPage([]slackapi.Message{
+				pageMessage("1712150400.000100", "a message whose author's profile fetch exhausts its 429 retries"),
+			}, false, ""),
+		}
+		// The author's users.info fetch is the terminal rate limit; the
+		// injected error takes precedence over the seeded profile.
+		client.UserErrors[cannedUser().ID] = []error{
+			&slackapi.RateLimitError{RetryAfter: time.Second},
+		}
+
+		summary := runCollectorWithStore(t, opts, &MemoryStateStore{})
+		result := summary.Conversations[0]
+
+		if result.Err != nil {
+			t.Fatalf("conversation err = %v, want nil (a user-refresh failure is not a conversation failure)", result.Err)
+		}
+		if got, want := result.MessagesEmitted, 1; got != want {
+			t.Errorf("MessagesEmitted = %d, want %d (message collection completed)", got, want)
+		}
+		if got, want := emittedTSs(records), []string{"1712150400.000100"}; !slices.Equal(got, want) {
+			t.Errorf("emitted ts = %v, want %v (message collection completed)", got, want)
+		}
+		// The failure is recorded as a per-user *UserError whose render
+		// carries both halves of the identification.
+		var userErr *UserError
+		if !errors.As(summary.Err, &userErr) {
+			t.Fatalf("summary.Err = %v, want a *UserError wrapping the failed users.info fetch", summary.Err)
+		}
+		wantErr := "users.info " + cannedUser().ID + ": exhausted 3 rate-limit retries: rate limited, retry after 1s"
+		if got := userErr.Error(); got != wantErr {
+			t.Errorf("user err = %q, want %q", got, wantErr)
+		}
+		var rateLimitErr *slackapi.RateLimitError
+		if !errors.As(userErr.Err, &rateLimitErr) || rateLimitErr.RetryAfter != time.Second {
+			t.Errorf("user err = %v, want the *slackapi.RateLimitError recoverable through the wrap with RetryAfter %v", userErr.Err, time.Second)
+		}
+		if got, want := summary.UsersChecked, 1; got != want {
+			t.Errorf("UsersChecked = %d, want %d (the failed fetch was issued and counted)", got, want)
+		}
+	})
+}
+
+// The scripted-server fixtures below drive the real *slackapi.Client —
+// the production request loop with its shared limiter, 429 backoff, and
+// retries — against an httptest server, because US6's pacing and backoff
+// behaviors live below the FakeSlackClient seam: the fake returns errors
+// but never backs off, and the collector adds no second limiter, retry
+// loop, or sleep of its own (FR-016). Observing backoff and pacing
+// requires watching real requests arrive at a real server.
+
+// recordedSlackRequest is one scripted-server observation: the endpoint
+// hit, the form the client posted, and the server-side arrival time. The
+// form carries the same-page-retry proof (US6 scenario 1) and the arrival
+// time the backoff and pacing proofs (scenarios 1 and 2).
+type recordedSlackRequest struct {
+	endpoint string
+	form     url.Values
+	at       time.Time
+}
+
+// slackRequestLog is the mutex-guarded record the scripted server appends
+// to from its handler goroutines and the test body reads between and
+// after runs. Handlers never touch *testing.T — the log is the only
+// surface shared across that goroutine boundary, and its mutex is what
+// keeps the handlers race-detector clean.
+type slackRequestLog struct {
+	mu       sync.Mutex
+	requests []recordedSlackRequest
+}
+
+// record appends one observation. endpoint is the Slack method name — the
+// limiter's key — so an unexpected path stays visible in the log rather
+// than silently matching a known endpoint's counts.
+func (l *slackRequestLog) record(endpoint string, form url.Values) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.requests = append(l.requests, recordedSlackRequest{endpoint: endpoint, form: form, at: time.Now()})
+}
+
+// reset drops every observation, so a server shared by successive runs
+// reads per-run counts and timings.
+func (l *slackRequestLog) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.requests = nil
+}
+
+// countFor returns how many recorded requests hit endpoint.
+func (l *slackRequestLog) countFor(endpoint string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, req := range l.requests {
+		if req.endpoint == endpoint {
+			n++
+		}
+	}
+	return n
+}
+
+// formsFor returns the posted forms for endpoint in request order, so a
+// test can assert a retried request was the identical page — same channel,
+// cursor, and limit — rather than a fresh walk restarting from page one.
+func (l *slackRequestLog) formsFor(endpoint string) []url.Values {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	forms := make([]url.Values, 0, len(l.requests))
+	for _, req := range l.requests {
+		if req.endpoint == endpoint {
+			forms = append(forms, req.form)
+		}
+	}
+	return forms
+}
+
+// timesFor returns the server-side arrival times for endpoint in request
+// order.
+func (l *slackRequestLog) timesFor(endpoint string) []time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	times := make([]time.Time, 0, len(l.requests))
+	for _, req := range l.requests {
+		if req.endpoint == endpoint {
+			times = append(times, req.at)
+		}
+	}
+	return times
+}
+
+// gapsFor returns the durations between consecutive arrivals for endpoint
+// — the observable signature of limiter pacing and 429 backoff, both of
+// which delay the client's next request.
+func (l *slackRequestLog) gapsFor(endpoint string) []time.Duration {
+	times := l.timesFor(endpoint)
+	gaps := make([]time.Duration, 0, max(len(times)-1, 0))
+	for i := 1; i < len(times); i++ {
+		gaps = append(gaps, times[i].Sub(times[i-1]))
+	}
+	return gaps
+}
+
+// writeSlackJSON writes v as a Slack API JSON response. An encoding
+// failure surfaces as a 500 rather than silently truncating the response
+// body the client would then fail to parse.
+func writeSlackJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		http.Error(w, "encode response: "+err.Error(), http.StatusInternalServerError)
+	}
+}
+
+// writeSlack429 writes the HTTP 429 the client's request loop keys on,
+// with Retry-After carried as whole seconds the way Slack sends it.
+func writeSlack429(w http.ResponseWriter, retryAfterSecs int) {
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSecs))
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = w.Write([]byte(`{"ok":false,"error":"ratelimited"}`))
+}
+
+// newTinyIntervalLimiter paces every collector-visible endpoint at 5ms so
+// the backoff tests observe the served Retry-After floor and the retry
+// count rather than the production Tier-3 spacing — whose magnitude the
+// pacing test below measures separately.
+func newTinyIntervalLimiter() *slackapi.RateLimiter {
+	return slackapi.NewRateLimiter(map[string]time.Duration{
+		"conversations.history": 5 * time.Millisecond,
+		"conversations.replies": 5 * time.Millisecond,
+		"users.info":            5 * time.Millisecond,
+	})
+}
+
+// newScriptedSlackServer serves the three endpoints the SlackClient seam
+// names, recording every request into log before delegating to the
+// per-endpoint scripted handlers. users.info always serves the standard
+// fixture author (FR-015's refresh fetches the profile for any author the
+// walk encounters), and any other endpoint fails loudly as ok:false so a
+// seam change cannot pass silently.
+func newScriptedSlackServer(t *testing.T, log *slackRequestLog, history, replies func(w http.ResponseWriter, form url.Values)) *httptest.Server {
+	t.Helper()
+	handle := func(endpoint string, next func(w http.ResponseWriter, form url.Values)) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "parse form: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			log.record(endpoint, r.PostForm)
+			next(w, r.PostForm)
+		}
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/conversations.history", handle("conversations.history", history))
+	mux.HandleFunc("/conversations.replies", handle("conversations.replies", replies))
+	mux.HandleFunc("/users.info", handle("users.info", func(w http.ResponseWriter, _ url.Values) {
+		writeSlackJSON(w, slackapi.UserInfoResponse{OK: true, User: *cannedUser()})
+	}))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "parse form: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		log.record(r.URL.Path, r.PostForm)
+		writeSlackJSON(w, struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}{Error: "unexpected_endpoint"})
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
+// newScriptedBrowserClient returns the real browser-mode client aimed at
+// the scripted server — the production request loop (shared limiter, 429
+// backoff, retries) exercised against test-scripted responses. The
+// credentials are dummies: the server never validates them, and they never
+// surface on any error path the collector observes.
+func newScriptedBrowserClient(server *httptest.Server, opts ...slackapi.ClientOption) *slackapi.Client {
+	opts = append([]slackapi.ClientOption{slackapi.WithBaseURL(server.URL)}, opts...)
+	return slackapi.NewBrowserClient("xoxc-scripted", "d-scripted", opts...)
+}
+
+// TestCollect_RateLimit_Transient429OnHistoryPage_BacksOffRetriesSamePageAndCompletes
+// pins US6 acceptance scenario 1 — SC-008's completion half — through the
+// real client's request loop: a transient 429 with Retry-After: 2 on a
+// history page makes the collector back off for the indicated duration,
+// retry the identical page, and still complete the run. The
+// FakeSlackClient cannot stage this (it returns errors but never backs
+// off), so the scripted server drives the real browser-mode client wired
+// with a tiny-interval limiter: the Retry-After floor, not Tier-3 pacing,
+// is the timing under test.
+func TestCollect_RateLimit_Transient429OnHistoryPage_BacksOffRetriesSamePageAndCompletes(t *testing.T) {
+	log := &slackRequestLog{}
+	server := newScriptedSlackServer(t, log,
+		func(w http.ResponseWriter, form url.Values) {
+			switch {
+			case form.Get("cursor") == "":
+				writeSlackJSON(w, historyPage([]slackapi.Message{
+					pageMessage("1712150400.000100", "page one, served clean"),
+				}, true, "cursor-page-two"))
+			case log.countFor("conversations.history") == 2:
+				// The page-two fetch's first attempt is the transient
+				// 429; its retry (recorded count 3) takes the default
+				// branch below.
+				writeSlack429(w, 2)
+			default:
+				writeSlackJSON(w, historyPage([]slackapi.Message{
+					pageMessage("1712150400.000200", "page two, served after the backoff"),
+				}, false, ""))
+			}
+		},
+		func(w http.ResponseWriter, _ url.Values) {
+			// The fixture's history carries no thread parents; an ok:false
+			// replies page fails the conversation loudly if that ever
+			// changes.
+			writeSlackJSON(w, slackapi.RepliesResponse{})
+		},
+	)
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+	}
+	emitter := &FakeRecordEmitter{}
+
+	summary := runCollectorWithStore(t, Options{
+		Client:  newScriptedBrowserClient(server, slackapi.WithRateLimiter(newTinyIntervalLimiter())),
+		Scope:   *scope,
+		Emitter: emitter,
+		TeamID:  "T012ABCD9",
+	}, &MemoryStateStore{})
+
+	result := summary.Conversations[0]
+	if result.Err != nil {
+		t.Fatalf("conversation err = %v, want nil (the transient 429 recovered and the run completed)", result.Err)
+	}
+	if got, want := emittedTSs(emitter), []string{"1712150400.000100", "1712150400.000200"}; !slices.Equal(got, want) {
+		t.Errorf("emitted ts = %v, want %v (both pages' messages, in walk order)", got, want)
+	}
+	if got, want := result.PagesStreamed, 2; got != want {
+		t.Errorf("PagesStreamed = %d, want %d (the 429'd page was retried, not double-streamed)", got, want)
+	}
+	if got, want := result.NewLastSeenTS, "1712150400.000200"; got != want {
+		t.Errorf("NewLastSeenTS = %q, want %q (the completed walk promotes the newest message)", got, want)
+	}
+
+	// The retry mechanics: three history requests — page one, the 429'd
+	// page-two attempt, and the retried page two — with the retry
+	// re-requesting the identical page after at least the served
+	// Retry-After. Only the floor is asserted; how far past it the
+	// limiter's doubling lands is pkg/slackapi's unit territory.
+	times := log.timesFor("conversations.history")
+	if got, want := len(times), 3; got != want {
+		t.Fatalf("conversations.history requests = %d, want %d (page one, the 429'd page-two attempt, and its retry)", got, want)
+	}
+	if gap := times[2].Sub(times[1]); gap < 2*time.Second-100*time.Millisecond {
+		t.Errorf("backoff before the page-two retry = %v, want at least %v (the served Retry-After, minus scheduling tolerance)", gap, 2*time.Second-100*time.Millisecond)
+	}
+	forms := log.formsFor("conversations.history")
+	if got, want := forms[1].Encode(), forms[2].Encode(); got != want {
+		t.Errorf("retried page-two form = %q, want %q (the identical request, cursor and all)", got, want)
+	}
+	if got := log.countFor("conversations.replies"); got != 0 {
+		t.Errorf("conversations.replies requests = %d, want 0 (the fixture carries no thread parents)", got)
+	}
+}
+
+// TestCollect_RateLimit_RepliesBurst_PacesThroughSharedLimiter_NoOpVsRealPacing
+// pins US6 acceptance scenario 2: a burst of conversations.replies fetches
+// is paced through the client's shared limiter. The differential is the
+// proof — the same fixture and the same stateless scripted server, one run
+// on the production wiring's DefaultTierIntervals limiter and one on a
+// NoOpRateLimiter: the paced run's consecutive replies gaps observe the
+// Tier-3 baseline, the NoOp run's do not, and the slowest unpaced gap is
+// still faster than the quickest paced one. Pacing, not fixture noise,
+// separates the runs.
+func TestCollect_RateLimit_RepliesBurst_PacesThroughSharedLimiter_NoOpVsRealPacing(t *testing.T) {
+	const (
+		parentOneTS   = "1712150400.000100"
+		parentTwoTS   = "1712150400.000200"
+		parentThreeTS = "1712150400.000300"
+	)
+	parents := []slackapi.Message{
+		pageMessage(parentOneTS, "thread parent one"),
+		pageMessage(parentTwoTS, "thread parent two"),
+		pageMessage(parentThreeTS, "thread parent three"),
+	}
+	// reply_count is the parent-side thread signal the walk keys on
+	// (FR-006); each parent drives one inline replies fetch.
+	for i := range parents {
+		parents[i].ReplyCount = 1
+	}
+	repliesByThread := map[string]slackapi.Message{
+		parentOneTS:   pageMessage("1712150400.000110", "reply to parent one"),
+		parentTwoTS:   pageMessage("1712150400.000210", "reply to parent two"),
+		parentThreeTS: pageMessage("1712150400.000310", "reply to parent three"),
+	}
+	log := &slackRequestLog{}
+	server := newScriptedSlackServer(t, log,
+		func(w http.ResponseWriter, _ url.Values) {
+			writeSlackJSON(w, historyPage(parents, false, ""))
+		},
+		func(w http.ResponseWriter, form url.Values) {
+			// conversations.replies leads with the parent echo, which the
+			// walk skips by ts, followed by the thread's one reply.
+			threadTS := form.Get("ts")
+			writeSlackJSON(w, repliesPage([]slackapi.Message{
+				pageMessage(threadTS, "the parent echo conversations.replies leads with"),
+				repliesByThread[threadTS],
+			}, false, ""))
+		},
+	)
+
+	runOnce := func(t *testing.T, opts ...slackapi.ClientOption) (*RunSummary, *FakeRecordEmitter) {
+		t.Helper()
+		log.reset()
+		scope, err := NewCollectionScope([]config.ConversationConfig{
+			convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+		})
+		if err != nil {
+			t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+		}
+		emitter := &FakeRecordEmitter{}
+		summary := runCollectorWithStore(t, Options{
+			Client:  newScriptedBrowserClient(server, opts...),
+			Scope:   *scope,
+			Emitter: emitter,
+			TeamID:  "T012ABCD9",
+		}, &MemoryStateStore{})
+		return summary, emitter
+	}
+
+	// The paced run uses the limiter NewBrowserClient builds by default —
+	// the production wiring's DefaultTierIntervals.
+	pacedSummary, pacedEmitter := runOnce(t)
+	pacedGaps := log.gapsFor("conversations.replies")
+
+	// The unpaced run swaps in the NoOp limiter through the same wiring
+	// option, leaving everything else identical.
+	noOpSummary, noOpEmitter := runOnce(t, slackapi.WithRateLimiter(slackapi.NoOpRateLimiter()))
+	noOpGaps := log.gapsFor("conversations.replies")
+
+	// Both runs behave identically apart from pacing: the same six
+	// records (three parents, three replies, interleaved in walk order)
+	// and the same three thread fetches.
+	wantTSs := []string{
+		"1712150400.000100", "1712150400.000110",
+		"1712150400.000200", "1712150400.000210",
+		"1712150400.000300", "1712150400.000310",
+	}
+	for _, run := range []struct {
+		name    string
+		summary *RunSummary
+		emitter *FakeRecordEmitter
+	}{
+		{"paced", pacedSummary, pacedEmitter},
+		{"no-op", noOpSummary, noOpEmitter},
+	} {
+		if run.summary.Conversations[0].Err != nil {
+			t.Fatalf("%s run conversation err = %v, want nil", run.name, run.summary.Conversations[0].Err)
+		}
+		if got, want := emittedTSs(run.emitter), wantTSs; !slices.Equal(got, want) {
+			t.Errorf("%s run emitted ts = %v, want %v (parents and replies interleaved in walk order)", run.name, got, want)
+		}
+		if got, want := run.summary.Conversations[0].ThreadsFetched, 3; got != want {
+			t.Errorf("%s run ThreadsFetched = %d, want %d (one fetch per thread parent)", run.name, got, want)
+		}
+	}
+
+	// The pacing proof, read against the shared limiter's own
+	// configuration: every paced gap observes the Tier-3 baseline for
+	// conversations.replies (less scheduling tolerance), while the NoOp
+	// gaps stay far under it.
+	tier3 := slackapi.DefaultTierIntervals()["conversations.replies"]
+	if got, want := len(pacedGaps), 2; got != want {
+		t.Fatalf("paced run conversations.replies gaps = %d, want %d (three fetches, two consecutive gaps)", got, want)
+	}
+	for i, gap := range pacedGaps {
+		if gap < tier3-100*time.Millisecond {
+			t.Errorf("paced run replies gap %d = %v, want at least %v (the Tier-3 baseline, minus scheduling tolerance)", i, gap, tier3-100*time.Millisecond)
+		}
+	}
+	if got, want := len(noOpGaps), 2; got != want {
+		t.Fatalf("no-op run conversations.replies gaps = %d, want %d (three fetches, two consecutive gaps)", got, want)
+	}
+	for i, gap := range noOpGaps {
+		if gap >= 500*time.Millisecond {
+			t.Errorf("no-op run replies gap %d = %v, want under 500ms (nothing paces the fetches)", i, gap)
+		}
+	}
+	if slices.Max(noOpGaps) >= slices.Min(pacedGaps) {
+		t.Errorf("no-op run max gap %v >= paced run min gap %v; the shared limiter's pacing must separate the runs", slices.Max(noOpGaps), slices.Min(pacedGaps))
+	}
+
+	// One history page and one users.info refresh per run (the log reset
+	// keeps counts per-run on the shared server).
+	if got, want := log.countFor("conversations.history"), 1; got != want {
+		t.Errorf("conversations.history requests = %d, want %d (one page serves the whole fixture)", got, want)
+	}
+	if got, want := log.countFor("users.info"), 1; got != want {
+		t.Errorf("users.info requests = %d, want %d (the standard fixture author's refresh)", got, want)
+	}
+}
+
+// TestCollect_RateLimit_ExhaustedRetries_RealClientRetryBudget pins US6
+// acceptance scenario 3 against the real client's retry loop: when every
+// attempt on a page 429s, the client issues exactly its budget — one
+// attempt plus the rateLimitRetries the collector's wrap mirrors — all on
+// the identical page request, and the collector surfaces the endpoint and
+// retry count while advancing nothing. Retry-After: 0 keeps the compounded
+// backoffs in milliseconds; the count, not the wait, is under test here.
+// The error sentence itself is pinned by the fake-client tests above
+// (T039); this test pins the budget that sentence reports.
+func TestCollect_RateLimit_ExhaustedRetries_RealClientRetryBudget(t *testing.T) {
+	log := &slackRequestLog{}
+	server := newScriptedSlackServer(t, log,
+		func(w http.ResponseWriter, _ url.Values) {
+			writeSlack429(w, 0)
+		},
+		func(w http.ResponseWriter, _ url.Values) {
+			// Unreachable — the first history fetch never succeeds — but
+			// kept loud for the same reason as every other endpoint.
+			writeSlackJSON(w, slackapi.RepliesResponse{})
+		},
+	)
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+	}
+	emitter := &FakeRecordEmitter{}
+	store := &MemoryStateStore{}
+
+	summary := runCollectorWithStore(t, Options{
+		Client:  newScriptedBrowserClient(server, slackapi.WithRateLimiter(newTinyIntervalLimiter())),
+		Scope:   *scope,
+		Emitter: emitter,
+		TeamID:  "T012ABCD9",
+	}, store)
+
+	result := summary.Conversations[0]
+	if result.Err == nil {
+		t.Fatal("conversation err = nil, want the exhausted rate-limit failure")
+	}
+	wantErr := "conversations.history C012ABC34D: exhausted 3 rate-limit retries: rate limited, retry after 0s"
+	if got := result.Err.Error(); got != wantErr {
+		t.Errorf("conversation err = %q, want %q", got, wantErr)
+	}
+	var rateLimitErr *slackapi.RateLimitError
+	if !errors.As(result.Err, &rateLimitErr) || rateLimitErr.RetryAfter != 0 {
+		t.Errorf("conversation err = %v, want the *slackapi.RateLimitError recoverable through the wrap with RetryAfter %v", result.Err, time.Duration(0))
+	}
+
+	// The budget: one attempt plus rateLimitRetries retries, every one on
+	// the identical first-page request — the count the wrap's sentence
+	// reports and the page the walk never loses its place on.
+	forms := log.formsFor("conversations.history")
+	if got, want := len(forms), 1+rateLimitRetries; got != want {
+		t.Fatalf("conversations.history requests = %d, want %d (one attempt plus the mirrored retry budget)", got, want)
+	}
+	for i, form := range forms {
+		if got, want := form.Encode(), forms[0].Encode(); got != want {
+			t.Errorf("attempt %d form = %q, want %q (every retry re-requests the identical page)", i+1, got, want)
+		}
+	}
+
+	// The failure identification is complete only because nothing else
+	// moved: no emissions, no promotion, no state write, and no user
+	// refresh (no author was ever encountered).
+	if got := len(emitter.Records); got != 0 {
+		t.Errorf("emitted records = %d, want 0 (the first page never arrived)", got)
+	}
+	if got, want := result.PagesStreamed, 0; got != want {
+		t.Errorf("PagesStreamed = %d, want %d (no page was ever served)", got, want)
+	}
+	if got, want := result.NewLastSeenTS, ""; got != want {
+		t.Errorf("NewLastSeenTS = %q, want %q (a failed walk promotes nothing)", got, want)
+	}
+	if got, want := store.Writes, 0; got != want {
+		t.Errorf("state writes = %d, want %d (no checkpoint advanced, so Save was skipped)", got, want)
+	}
+	if got := log.countFor("users.info"); got != 0 {
+		t.Errorf("users.info requests = %d, want 0 (no author was ever encountered)", got)
+	}
+	if summary.StateAdvanced {
+		t.Error("StateAdvanced = true, want false (the run advanced nothing)")
 	}
 }
 
