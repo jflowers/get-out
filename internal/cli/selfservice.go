@@ -184,8 +184,94 @@ func scaffoldConfigDir(dir string) (created []string, err error) {
 	return created, nil
 }
 
+// initRoleCollector and initRoleServer name the two host roles init
+// provisions (FR-001). Shared constants rather than raw string literals so
+// the T014 guard, the T015/T016 flag-to-config builders, and the T019
+// interactive flow all spell the role values identically.
+const (
+	initRoleCollector = "collector"
+	initRoleServer    = "server"
+)
+
+// roleScopedFlag pairs one of init's role-scoped flags with the role that
+// owns it, per the contracts/cli.md §1.2 flag-ownership table. The common
+// --slack-workspace-url flag is deliberately absent: both roles own it, so
+// it can never be role-inactive.
+type roleScopedFlag struct {
+	name  string // flag name without the leading "--"
+	owner string // initRoleCollector or initRoleServer
+	value string // parsed flag value; "" means not supplied (§1.4)
+}
+
+// validateInitInvocation is init's role-aware invocation guard (T014,
+// FR-001/FR-006, contracts/cli.md §1.4 and §1.2, spec Edge Case 1). It runs
+// before scaffoldConfigDir and any other write, so a rejected invocation
+// leaves the filesystem untouched — no starter templates, no migrated
+// files, no settings.json, no secret migration — which the T012 and T014
+// atomicity cases assert.
+//
+// Guard rules, in order:
+//
+//   - Non-interactive stdin with no --role fails with §1.4's exact wording
+//     (cobra's "Error:" prefix completes the contracted message shape) so a
+//     scripted init cannot silently scaffold a role-less config. Interactive
+//     runs defer role selection to the huh prompt flow (T019), which is why
+//     a TTY passes this branch.
+//   - A --role value outside {collector, server} fails naming the allowed
+//     values; the value is never silently coerced — huh.Select constrains
+//     the enum interactively (research.md Decision 1), this guards it
+//     non-interactively.
+//   - A role-scoped flag supplied for the inactive role (e.g. --ingest-bind
+//     with --role collector) fails naming the flag and the mismatch.
+//     contracts/cli.md §1.2 lets the implementer choose error-or-ignore;
+//     this implementation errors rather than ignores: ignoring would
+//     silently discard the operator's value, and refusing the invocation
+//     outright is the cleanest way to honor §1.2's "MUST NOT persist into
+//     wrong section" — a mistargeted script fails fast instead of writing
+//     half its intent. An explicitly empty flag behaves like an omitted one
+//     (§1.4), so only a non-empty value counts as a mismatch.
+//
+// The guard validates invocation shape only. Field-level validation
+// (HTTPS, allow-list, loopback, traversal) is owned by pkg/config's
+// Settings.Validate and is enforced by the T015-T018 builders before any
+// write (research.md Decision 2); this function never re-implements those
+// rules.
+func validateInitInvocation(flags initFlags, interactive bool) error {
+	if flags.Role == "" {
+		if !interactive {
+			return fmt.Errorf("--role collector|server is required in non-interactive mode")
+		}
+		return nil
+	}
+	if flags.Role != initRoleCollector && flags.Role != initRoleServer {
+		return fmt.Errorf("invalid --role value %q: must be collector or server", flags.Role)
+	}
+	scoped := []roleScopedFlag{
+		{name: "ingest-endpoint", owner: initRoleCollector, value: flags.IngestEndpoint},
+		{name: "ssh-target", owner: initRoleCollector, value: flags.SSHTarget},
+		{name: "state-dir", owner: initRoleCollector, value: flags.StateDir},
+		{name: "data-dir", owner: initRoleServer, value: flags.DataDir},
+		{name: "ingest-bind", owner: initRoleServer, value: flags.IngestBind},
+		{name: "mcp-config", owner: initRoleServer, value: flags.MCPAccessConfig},
+	}
+	for _, f := range scoped {
+		if f.value != "" && f.owner != flags.Role {
+			return fmt.Errorf("--%s is a %s-only flag and cannot be combined with --role %s (remove the flag or re-run with --role %s)",
+				f.name, f.owner, flags.Role, f.owner)
+		}
+	}
+	return nil
+}
+
 func runInit(cmd *cobra.Command, args []string) error {
 	newDir := configDir
+
+	// T014: role-aware invocation guard. MUST run before scaffoldConfigDir
+	// and any other write (contracts/cli.md §1.8, spec Edge Case 1) so a
+	// rejected invocation leaves the config dir exactly as it was.
+	if err := validateInitInvocation(initFlagValues, isTerminal()); err != nil {
+		return err
+	}
 
 	// Step 1 + 3 + 4: Create config directory and starter files.
 	created, err := scaffoldConfigDir(newDir)
