@@ -819,6 +819,110 @@ func (d *doctor) checkOllama(endpoint, model string) {
 }
 
 // ---------------------------------------------------------------------------
+// T005: injectable seams for hermetic doctor/status tests
+// ---------------------------------------------------------------------------
+
+// The declarations in this section are the injectable seams research.md
+// Decisions 4-5 call for: dialFunc, httpClient, the chromeConnector
+// family, and the ollamaClient factory. They exist so the doctor/status
+// checks added in later tasks run hermetically under test — no live
+// Chrome, Slack login, SSH host, ingest receiver, or Ollama server —
+// while production keeps the real wiring: stdlib net/http plus pkg/chrome
+// and pkg/ollama.
+//
+// CS-007 discourages mutable package-level state; these vars are the
+// deliberate, documented exception the research decisions pin, chosen
+// over threading an options struct through every (d *doctor) check
+// method. Only tests in this package may reassign them, and every test
+// that does MUST restore the production default via defer/t.Cleanup and
+// skip t.Parallel() — the same -race -count=1 isolation discipline the
+// doctor struct's writer injection follows (TC-005/TC-010; the retired
+// captureStdout helper was a cross-test hazard for exactly this reason).
+
+// dialFunc is the TCP dialer doctor's reachability checks dial through:
+// Decision 4's checkSSHReach (collector, T027) and Decision 5's
+// checkIngestListening (server, T034). It aliases net.DialTimeout, so
+// the production default is the stdlib dialer and tests substitute a
+// fake that records the dialed address and returns a canned net.Conn or
+// error. The bounded-probe budget stays with the caller — checks pass
+// their 2s timeout per call (Decision 4: "All bounded; no unbounded
+// dial"); nothing is defaulted here.
+var dialFunc = net.DialTimeout
+
+// httpGetter is the HTTP surface doctor's health probes use. Kept to the
+// single Get method (CS-013 -er convention) because the checks it serves
+// (Decision 4's checkIngestHealth, T028) issue plain GETs and judge the
+// status code; *http.Client satisfies it as-is.
+type httpGetter interface {
+	Get(url string) (*http.Response, error)
+}
+
+// httpClient is the injectable HTTP client behind doctor's health probes
+// (Decision 4's checkIngestHealth). The production default is the stdlib
+// client carrying the 2s probe budget Decision 4 pins for ingest health —
+// the same client shape checkChrome constructs inline. Tests swap in a
+// fake serving canned responses, so no ingest receiver or SSH tunnel is
+// required.
+var httpClient httpGetter = &http.Client{Timeout: 2 * time.Second}
+
+// chromeSession is the subset of *chrome.Session the doctor checks rely
+// on: Decision 4's checkSlackTab (ListTargets, existing) and
+// checkTokenValid (ExtractCredentials, T026). The method signatures
+// mirror pkg/chrome's Session methods exactly, so *chrome.Session
+// satisfies the interface with no adapter. Close is part of the surface
+// because every check that connects defers session.Close(), matching the
+// existing checkSlackTab shape.
+type chromeSession interface {
+	ListTargets(ctx context.Context) ([]chrome.TargetInfo, error)
+	ExtractCredentials(ctx context.Context) (*chrome.SlackCredentials, error)
+	Close()
+}
+
+// chromeConnector connects to a Chrome debug port and yields a session.
+// Connect's parameters match chrome.Connect's exactly; only the return
+// type widens *chrome.Session to the chromeSession seam, so tests can
+// hand back a fake session and need no live Chrome or signed-in Slack
+// tab.
+type chromeConnector interface {
+	Connect(ctx context.Context, cfg *chrome.Config) (chromeSession, error)
+}
+
+// cdpConnector is chromeConnector's production wiring. chrome.Connect is
+// a package function, not a method, so it cannot satisfy an interface on
+// its own; this stateless adapter lifts it onto the chromeConnector
+// contract with the identical call and signature.
+type cdpConnector struct{}
+
+// Connect establishes a Chrome DevTools Protocol session via pkg/chrome.
+func (cdpConnector) Connect(ctx context.Context, cfg *chrome.Config) (chromeSession, error) {
+	return chrome.Connect(ctx, cfg)
+}
+
+// chromeConnect is the injectable Chrome connection seam doctor's browser
+// checks dial through (Decision 4's checkSlackTab and checkTokenValid).
+var chromeConnect chromeConnector = cdpConnector{}
+
+// ollamaClient is the subset of *ollama.Client doctor's sensitivity-filter
+// check relies on (Decision 4's checkOllama, existing): reachability and
+// model availability. The method signatures mirror pkg/ollama's exactly,
+// so *ollama.Client satisfies the interface with no adapter.
+type ollamaClient interface {
+	Ping(ctx context.Context) error
+	ModelAvailable(ctx context.Context) (bool, error)
+}
+
+// newOllamaClient builds the client doctor's Ollama probes go through.
+// Its signature matches ollama.NewClient's — including the variadic
+// options — with only the return type widened to the ollamaClient seam.
+// A factory var rather than a client var because checkOllama constructs
+// a fresh client per run from the configured endpoint and model; tests
+// override the factory to hand back a fake, so no Ollama server is
+// required.
+var newOllamaClient = func(endpoint, model string, opts ...ollama.Option) ollamaClient {
+	return ollama.NewClient(endpoint, model, opts...)
+}
+
+// ---------------------------------------------------------------------------
 // Auto-launch Chrome helpers
 // ---------------------------------------------------------------------------
 
