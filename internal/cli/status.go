@@ -10,6 +10,25 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// The --source allow-list FR-015 pins (contracts/cli.md §3.2): "collector"
+// restricts the report to the collector checkpoint (collector-state.json),
+// "server" to the server database (slack.db). The empty string — the flag's
+// unset default — means no restriction: on a dual-role host both sources
+// print, each labeled by origin.
+const (
+	statusSourceCollector = "collector"
+	statusSourceServer    = "server"
+)
+
+// statusSource holds the --source flag value ("" when unset). It is
+// package-level for the same reason configDir is: cobra binds flag targets
+// by pointer, and statusCore keeps its (w io.Writer) signature when T043
+// makes it role-aware, so — like configDir — the flag value reaches it as
+// package state rather than a parameter. This wiring only binds, validates,
+// and exposes the value; the dispatch that consumes it (dual-role
+// filtering, single-role ignore, per contracts/cli.md §3.2/§3.3) is T043's.
+var statusSource string
+
 var statusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show collector checkpoint status (read-only, always exits 0)",
@@ -22,25 +41,61 @@ per the 006 collector contract (contracts/collector.md): a missing state
 file is the healthy pre-collect state, and a corrupt state file is
 reported as a warning — get-out collect is the hard gate that fails fast
 on a corrupt state file. status always exits 0, including degraded mode
-(missing or unreadable config directory).`,
+(missing or unreadable config directory); the only non-zero exit is flag
+misuse, per contracts/cli.md §3.6 and §3.8.
+
+--source collector|server limits the report to one source on a dual-role
+host (a settings.json carrying both collector and server sections):
+collector selects the collector checkpoint (collector-state.json), server
+the server database (slack.db). Unset, both sources print, each labeled by
+origin. An invalid --source value fails fast with an error naming the
+allowed values (exit 1). When only one role is present the flag is
+ignored — that host has a single source to print either way, so there is
+nothing to filter (contracts/cli.md §3.2).`,
 	RunE: runStatus,
 }
 
 func init() {
+	statusCmd.Flags().StringVar(&statusSource, "source", "",
+		"Limit the report to one source (collector or server); ignored when only one role is present")
 	rootCmd.AddCommand(statusCmd)
 }
 
-// runStatus implements `get-out status`. It intentionally returns nil (exit 0)
-// in every outcome — missing config directory, missing state file, and corrupt
-// state file alike: status is read-only diagnosis, and the 006 collector
-// contract pins its checkpoint reporting as non-blocking. The hard gate for a
-// corrupt state file lives in collect, which exits non-zero; status only
-// reports. This carries forward DR-FR-009's exit-status contract (Phase 0
-// status must never fail hard) under the 006 checkpoint summary that
-// superseded the Phase 0 "checkpoint unavailable" output.
+// runStatus implements `get-out status`. It returns nil (exit 0) in every
+// backing-store outcome — missing config directory, missing state file, and
+// corrupt state file alike: status is read-only diagnosis, and the 006
+// collector contract pins its checkpoint reporting as non-blocking. The hard
+// gate for a corrupt state file lives in collect, which exits non-zero;
+// status only reports. The one exception is flag misuse: an invalid
+// --source value fails fast here, before any output, so cobra reports it and
+// main exits 1 (FR-015; contracts/cli.md §3.6/§3.8 — the only non-zero exit
+// status defines). This carries forward DR-FR-009's exit-status contract
+// (Phase 0 status must never fail hard) under the 006 checkpoint summary
+// that superseded the Phase 0 "checkpoint unavailable" output.
 func runStatus(cmd *cobra.Command, args []string) error {
+	if err := validateStatusSource(statusSource); err != nil {
+		return err
+	}
 	statusCore(os.Stdout)
 	return nil
+}
+
+// validateStatusSource enforces the --source allow-list FR-015 pins: the
+// empty string (flag unset — no restriction) or exactly "collector" or
+// "server". Any other value fails fast with an error naming the allowed
+// values, which runStatus returns for exit 1. Validation is deliberately
+// role-independent — it runs before statusCore's dispatch (T043) and so
+// before the host's roles are known — because FR-015 states the fail-fast
+// unconditionally: an invalid value is rejected even on a single-role host
+// where a valid value would be ignored.
+func validateStatusSource(value string) error {
+	switch value {
+	case "", statusSourceCollector, statusSourceServer:
+		return nil
+	default:
+		return fmt.Errorf("invalid --source value %q (allowed: %s, %s)",
+			value, statusSourceCollector, statusSourceServer)
+	}
 }
 
 // statusCore writes the collector checkpoint summary to w with zero
