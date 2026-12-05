@@ -232,7 +232,7 @@ test -e "$COLLECTOR_DIR/collector-state.json" && rm "$COLLECTOR_DIR/collector-st
 # Must mtime-check read-only:
 
 COLLECTOR_STATE="$COLLECTOR_DIR/collector-state.json"
-echo '{"conversations":{"C012ABC34":{"last_seen_ts":"1712150400.000100","threads":{"1712140000.000100":"1712141100.000200"}}},"users":{}}' > "$COLLECTOR_STATE"
+echo '{"C012ABC34":{"last_seen_ts":"1712150400.000100","threads":{"1712140000.000100":"1712141100.000200"}},"users":{}}' > "$COLLECTOR_STATE"
 cat > "$SERVER_DIR/data/slack.db" <<'SQLFIXTURE'
 # (Binary not needed for this fixture path — status collector reads JSON, not DB.)
 SQLFIXTURE
@@ -253,11 +253,11 @@ M1="$(stat -f %m "$COLLECTOR_STATE" 2>/dev/null || stat -c %Y "$COLLECTOR_STATE"
 echo "exit $?"  # 0 expected
 M2="$(stat -f %m "$COLLECTOR_STATE" 2>/dev/null || stat -c %Y "$COLLECTOR_STATE")"; test "$M1" = "$M2"  # read-only
 # Restore for next steps:
-echo '{"conversations":{"C012ABC34":{"last_seen_ts":"1712150400.000100","threads":{}}},"users":{}}' > "$COLLECTOR_STATE"
+echo '{"C012ABC34":{"last_seen_ts":"1712150400.000100","threads":{}},"users":{}}' > "$COLLECTOR_STATE"
 
 # 6d. Orphaned conversation (in checkpoint but not in scope):
 python3 -c 'import json,os; p=os.path.join(os.environ["COLLECTOR_DIR"],"collector-state.json");
-s=json.load(open(p)); s["conversations"]["CORPHA"]={"last_seen_ts":"1711990000.000200","threads":{}};
+s=json.load(open(p)); s["CORPHA"]={"last_seen_ts":"1711990000.000200","threads":{}};
 json.dump(s,open(p,"w"),indent=2)'
 ./get-out status --config "$COLLECTOR_DIR" 2>&1 | grep -q "not in current scope"
 # → orphan line labeled; exit 0.
