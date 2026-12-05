@@ -17,6 +17,8 @@ import (
 	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/secrets"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // ---------------------------------------------------------------------------
@@ -1261,6 +1263,223 @@ func TestRunInit_Phase0ScaffoldsConfigDir(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, orphan)); err == nil {
 			t.Errorf("init created orphaned Drive file %s; user files MUST not be touched", orphan)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// T009 (specs/007-v2-cli-roles): US1 new-collector init — non-interactive
+// flag path through the real cobra command path
+// ---------------------------------------------------------------------------
+
+// resetCommandFlags restores every flag registered on cmd — local flags,
+// persistent flags, and anything a previous Execute merged into the full
+// set — to its declared default value. pflag's Parse applies only the flags
+// present in one invocation and never resets the ones a run omits, so a flag
+// bound to a package-level var would otherwise keep whatever value an
+// earlier command-path case set; resetting first hands every case the same
+// slate a fresh `get-out` process starts with (Go pack TC-010: cases are
+// independently runnable, no order dependence).
+func resetCommandFlags(t *testing.T, cmd *cobra.Command) {
+	t.Helper()
+	setDefault := func(f *pflag.Flag) {
+		if err := f.Value.Set(f.DefValue); err != nil {
+			t.Fatalf("reset --%s to declared default %q: %v", f.Name, f.DefValue, err)
+		}
+	}
+	cmd.Flags().VisitAll(setDefault)
+	cmd.PersistentFlags().VisitAll(setDefault)
+}
+
+// executeInitCommand runs `get-out init --config <dir> <args...>` through
+// the real command path — rootCmd's flag parsing and PersistentPreRunE, then
+// initCmd's RunE — the way the binary would, so the tests exercise the
+// contracted non-interactive flag-driven flow (contracts/cli.md §1.2/§1.4:
+// stdin is not a TTY under go test, and --role drives the role selection)
+// rather than calling runInit with hand-set package vars. The environment is
+// hermetic: flags start from their defaults, the secret store is
+// file-backed, HOME points at a temp dir, and every piece of package state
+// the command path touches is restored via t.Cleanup. Tests using it MUST
+// NOT call t.Parallel (the withConfigDir sequential discipline).
+func executeInitCommand(t *testing.T, dir string, args ...string) error {
+	t.Helper()
+
+	// Fresh flag slate before anything else (see resetCommandFlags).
+	resetCommandFlags(t, rootCmd)
+	resetCommandFlags(t, initCmd)
+
+	// Keep the run off the OS keychain: root's PersistentPreRunE builds the
+	// active store via secrets.NewStore(noKeyring, configDir), and a
+	// noKeyring of false probes the real keychain. --no-keyring stays out of
+	// the invocation so the tested command line remains exactly the
+	// contracted one; the var is set (and restored) instead.
+	origNoKeyring := noKeyring
+	noKeyring = true
+	t.Cleanup(func() { noKeyring = origNoKeyring })
+
+	// Hermetic HOME: runInit probes ~/.config/get-out for the legacy v1
+	// migration and resolves user paths from the home dir — neither may see
+	// the real one.
+	t.Setenv("HOME", t.TempDir())
+
+	// PersistentPreRunE (green phase) reassigns the active store; restore
+	// whatever was active so later tests observe their own baseline.
+	origStore, origBackend := secretStore, secretBackend
+	t.Cleanup(func() { secretStore, secretBackend = origStore, origBackend })
+
+	// --config binds into the package-level configDir and SetArgs persists
+	// on rootCmd; both are restored after the case.
+	withConfigDir(t, dir)
+	rootCmd.SetArgs(append([]string{"init", "--config", dir}, args...))
+	t.Cleanup(func() { rootCmd.SetArgs(nil) })
+
+	return rootCmd.Execute()
+}
+
+// TestRunInit_NewCollectorWritesCollectorSection covers the US1 happy path
+// (spec.md US1 scenario 3, FR-001/FR-002, contracts/cli.md §1): a
+// non-interactive `get-out init --role collector` against an empty config
+// dir writes settings.json with a validated collector section carrying the
+// HTTPS ingest endpoint and allow-list SSH target, file mode 0600, no server
+// section, and a file that round-trips through LoadSettings with exactly the
+// supplied values.
+//
+// TDD red phase (research.md Decision 8): these cases define the contract
+// the T013-T022 implementation must satisfy. They are EXPECTED TO FAIL until
+// the init flags and role-aware write path land — the failure is the red
+// signal, and the cases must never be weakened, skipped, or deleted to force
+// green.
+func TestRunInit_NewCollectorWritesCollectorSection(t *testing.T) {
+	tests := []struct {
+		// name identifies the case in test output.
+		name string
+		// slackWorkspaceURL is passed via --slack-workspace-url (common
+		// field, FR-002).
+		slackWorkspaceURL string
+		// ingestEndpoint is passed via --ingest-endpoint; every case uses a
+		// valid HTTPS URL per the #20 validator (FR-002).
+		ingestEndpoint string
+		// sshTarget is passed via --ssh-target; empty omits the flag so the
+		// contracts/cli.md §1.2 default (lap1) applies.
+		sshTarget string
+		// stateDir names a directory under the case's config dir passed via
+		// --state-dir; empty omits the flag so the §1.2 default
+		// (~/.get-out/collector-state, stored unexpanded) applies.
+		stateDir string
+	}{
+		{
+			name:              "explicit https endpoint and allow-list ssh target",
+			slackWorkspaceURL: "https://app.slack.com",
+			ingestEndpoint:    "https://ingest.example.invalid",
+			sshTarget:         "lap1",
+			stateDir:          "state",
+		},
+		{
+			name:              "ssh target with user and port persists verbatim",
+			slackWorkspaceURL: "https://myteam.slack.com",
+			ingestEndpoint:    "https://lap1.example.invalid:8443/ingest",
+			sshTarget:         "jay@lap1:2222",
+			stateDir:          "collector-state-alt",
+		},
+		{
+			name:              "omitted ssh target and state dir keep contract defaults",
+			slackWorkspaceURL: "https://app.slack.com",
+			ingestEndpoint:    "https://ingest.example.invalid",
+			sshTarget:         "",
+			stateDir:          "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// No t.Parallel: the case drives package-level cobra/flag state
+			// (configDir, noKeyring, rootCmd args) restored via t.Cleanup —
+			// the same sequential discipline withConfigDir follows.
+			dir := t.TempDir()
+
+			args := []string{
+				"--role", "collector",
+				"--slack-workspace-url", tt.slackWorkspaceURL,
+				"--ingest-endpoint", tt.ingestEndpoint,
+			}
+			// The expected round-tripped value is the flag value verbatim
+			// (FR-002: init persists what it validated); an omitted flag
+			// expects the §1.2 contract default.
+			wantSSH := config.DefaultCollectorSSHTarget
+			if tt.sshTarget != "" {
+				args = append(args, "--ssh-target", tt.sshTarget)
+				wantSSH = tt.sshTarget
+			}
+			wantState := config.DefaultCollectorStateDir
+			if tt.stateDir != "" {
+				wantState = filepath.Join(dir, tt.stateDir)
+				args = append(args, "--state-dir", wantState)
+			}
+
+			if err := executeInitCommand(t, dir, args...); err != nil {
+				t.Fatalf("get-out init --role collector on an empty dir failed: %v", err)
+			}
+
+			settingsPath := filepath.Join(dir, "settings.json")
+
+			// Write contract (§1.7): the file exists with mode 0600.
+			info, err := os.Stat(settingsPath)
+			if err != nil {
+				t.Fatalf("settings.json was not created: %v", err)
+			}
+			if got := info.Mode().Perm(); got != 0600 {
+				t.Errorf("settings.json mode = %04o, want 0600 (contracts/cli.md §1.7)", got)
+			}
+
+			// Raw-shape contract: a collector key, no server key, and no
+			// plaintext secret key (§1.7 — sections appear only when
+			// non-nil, and init never writes slackBotToken).
+			raw, err := os.ReadFile(settingsPath)
+			if err != nil {
+				t.Fatalf("os.ReadFile(settings.json) error: %v", err)
+			}
+			var keys map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &keys); err != nil {
+				t.Fatalf("settings.json is not valid JSON: %v\ncontent: %s", err, raw)
+			}
+			if _, ok := keys["collector"]; !ok {
+				t.Errorf("settings.json has no collector section (FR-002):\n%s", raw)
+			}
+			if _, ok := keys["server"]; ok {
+				t.Errorf("settings.json has a server section; a collector-only init must leave the server role absent (spec.md US1 scenario 3):\n%s", raw)
+			}
+			if _, ok := keys["slackBotToken"]; ok {
+				t.Errorf("settings.json contains plaintext slackBotToken; init must never write it (contracts/cli.md §1.7):\n%s", raw)
+			}
+
+			// Round-trip contract: the written file reloads through the
+			// same loader the rest of the CLI uses, validates, and carries
+			// exactly the supplied values.
+			result, err := config.LoadSettings(settingsPath)
+			if err != nil {
+				t.Fatalf("LoadSettings round-trip failed: %v", err)
+			}
+			if err := result.Settings.Validate(); err != nil {
+				t.Errorf("round-tripped settings failed Settings.Validate: %v", err)
+			}
+			if result.Collector == nil {
+				t.Fatal("round-tripped settings have no collector section")
+			}
+			if result.Server != nil {
+				t.Error("round-tripped settings have a server section; want nil for a collector-only init")
+			}
+			if got := result.SlackWorkspaceURL; got != tt.slackWorkspaceURL {
+				t.Errorf("slackWorkspaceUrl = %q, want %q", got, tt.slackWorkspaceURL)
+			}
+			if got := result.Collector.IngestEndpoint; got != tt.ingestEndpoint {
+				t.Errorf("collector.ingestEndpoint = %q, want %q", got, tt.ingestEndpoint)
+			}
+			if got := result.Collector.SSHTarget; got != wantSSH {
+				t.Errorf("collector.sshTarget = %q, want %q", got, wantSSH)
+			}
+			if got := result.Collector.StateDir; got != wantState {
+				t.Errorf("collector.stateDir = %q, want %q", got, wantState)
+			}
+		})
 	}
 }
 
