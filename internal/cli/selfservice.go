@@ -263,6 +263,85 @@ func validateInitInvocation(flags initFlags, interactive bool) error {
 	return nil
 }
 
+// ---------------------------------------------------------------------------
+// T015: init flag-to-config builder (collector role)
+// ---------------------------------------------------------------------------
+
+// firstNonEmpty returns the first value that is not the empty string, or ""
+// when every value is empty. It spells init's per-field fallback chain in
+// one place: a non-empty flag value wins, then the existing settings.json
+// value, then the contracts/cli.md §1.2 contract default the caller passes
+// last. The existing value outranking the default is what keeps an
+// idempotent re-run from clobbering an operator's non-default value with
+// the fresh-run default (FR-005); an empty flag is indistinguishable from
+// an omitted one because every init flag's declared default is "" (see
+// initFlags).
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// buildCollectorConfig is init's collector flag-to-config builder (T015,
+// FR-002, contracts/cli.md §1.4): it resolves the collector section's
+// fields from the invocation's flags and the existing settings and returns
+// the built section for mergeSettings (T017) to splice into the merged
+// Settings as the new collector pointer.
+//
+// Per-field resolution is flag value, then existing settings.json value,
+// then the contracts/cli.md §1.2 contract default:
+//
+//   - IngestEndpoint has no non-empty default: "" means not-yet-configured
+//     and is valid at init (FR-002) because CollectorConfig.Validate checks
+//     each rule only when the field is non-empty. A fresh run may
+//     legitimately persist an empty endpoint, and a re-run whose flag is
+//     omitted or explicitly empty keeps the existing endpoint (§1.4).
+//   - SSHTarget falls back to config.DefaultCollectorSSHTarget only when
+//     neither the flag nor the existing section supplies a value.
+//   - StateDir falls back to config.DefaultCollectorStateDir the same way.
+//
+// existing is read, never mutated: the section is snapshotted by value and
+// the returned section is freshly allocated, so the caller's role pointers
+// stay intact for the merge's preserve-or-replace semantics (FR-004). A nil
+// existing (fresh host) or a nil Collector section simply contributes no
+// fallback values.
+//
+// Validation (FR-006, research.md Decision 2) runs through a temporary
+// Settings{Collector: built} before any merge or write can consume the
+// section: pkg/config's Settings.Validate owns the HTTPS, allow-list, and
+// traversal rules (this builder never re-implements them), and the
+// temporary Settings is the exact surface the merged file will be validated
+// through — so init cannot build a section the loader would later reject.
+// The wrapped error keeps the validator's field prefix
+// (collector.ingestEndpoint: ...) for the contracts/cli.md §1.6 error
+// shape.
+func buildCollectorConfig(flags initFlags, existing *config.Settings) (*config.CollectorConfig, error) {
+	// Snapshot the existing collector section by value: the merge (T017)
+	// replaces the Collector pointer wholesale, and a build that wrote
+	// through the existing pointer would leak partial values into the
+	// settings being merged even when this build is rejected.
+	var prev config.CollectorConfig
+	if existing != nil && existing.Collector != nil {
+		prev = *existing.Collector
+	}
+
+	built := &config.CollectorConfig{
+		// IngestEndpoint: flag, then existing; "" (not-yet-configured)
+		// is the contract default and is valid per FR-002.
+		IngestEndpoint: firstNonEmpty(flags.IngestEndpoint, prev.IngestEndpoint),
+		SSHTarget:      firstNonEmpty(flags.SSHTarget, prev.SSHTarget, config.DefaultCollectorSSHTarget),
+		StateDir:       firstNonEmpty(flags.StateDir, prev.StateDir, config.DefaultCollectorStateDir),
+	}
+
+	if err := (&config.Settings{Collector: built}).Validate(); err != nil {
+		return nil, fmt.Errorf("invalid collector config: %w", err)
+	}
+	return built, nil
+}
+
 func runInit(cmd *cobra.Command, args []string) error {
 	newDir := configDir
 
