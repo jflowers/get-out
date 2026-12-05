@@ -464,6 +464,9 @@ type Collector struct {
 	// the same override.
 	configDir string
 
+	// full, when true, ignores the stored last-seen ts (FR-012 --full).
+	full bool
+
 	// store persists collector-state.json (FR-012, FR-014): Run loads the
 	// checkpoint from it and saves state after a run that advanced. The
 	// FileStateStore default derives its path from Options.ConfigDir;
@@ -545,6 +548,11 @@ type Options struct {
 	// identity WireSlackClient extracts from the browser session. It
 	// MUST match the rawrecord safe-ID charset ^[A-Z0-9]+$.
 	TeamID string
+
+	// Full, when true, ignores the stored last-seen ts and re-streams
+	// from oldest (FR-012/--full). The ingest dedup ensures no duplicates
+	// on lap1; the collector still advances state after ack.
+	Full bool
 }
 
 // New creates a Collector from opts. It validates the options a run cannot
@@ -595,6 +603,7 @@ func New(opts Options) (*Collector, error) {
 		redactor:    opts.Redactor,
 		teamID:      opts.TeamID,
 		configDir:   opts.ConfigDir,
+		full:        opts.Full,
 		now:         time.Now,
 	}, nil
 }
@@ -1138,9 +1147,13 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 	// FR-005: oldest is the stored last-seen ts on incremental runs and
 	// empty on a first run — a conversation absent from the checkpoint
 	// map has never had a successful emission.
-	lastSeen := ""
+	storedLastSeen := ""
 	if checkpoint := state.Conversations[id]; checkpoint != nil {
-		lastSeen = checkpoint.LastSeenTS
+		storedLastSeen = checkpoint.LastSeenTS
+	}
+	lastSeen := storedLastSeen
+	if c.full {
+		lastSeen = ""
 	}
 
 	// greatestSeen is the walk's checkpoint candidate: the greatest ts
@@ -1148,7 +1161,7 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 	// move forward (data-model validation rules: last_seen_ts never moves
 	// backward) and so a walk that finds nothing new leaves it exactly
 	// where the previous run did — no advancement to report.
-	greatestSeen := lastSeen
+	greatestSeen := storedLastSeen
 
 	cursor := ""
 	for {

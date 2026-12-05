@@ -1,6 +1,6 @@
 # get-out Development Guidelines
 
-Auto-generated from all feature plans. Last updated: 2026-12-04
+Auto-generated from all feature plans. Last updated: 2026-12-05
 
 ## Active Technologies
 - Go 1.25.0 + Chromedp (CDP), cobra v1.10.2 (CLI), charmbracelet/huh (interactive prompts), charmbracelet/lipgloss (styled output), github.com/zalando/go-keyring v0.2.6 (OS keychain)
@@ -13,6 +13,7 @@ Auto-generated from all feature plans. Last updated: 2026-12-04
 - JSON files in `~/.get-out/` (no database) — `conversations.json` (scope, read-only for collector), `collector-state.json` (new; single JSON object keyed by conversation ID with `last_seen_ts` + per-thread `latest_reply` map + top-level `users` map per Clarifications; `~/.get-out/` canonical root per 003-distribution, honoring `--config` override), plus `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` day-bucketed JSONL per #21 layout (emitter target; transport to archive host ingest is #24 out of scope) (006-collector-incremental-streaming)
 - Go 1.25.0 + `net/http` (stdlib HTTP server), `github.com/spf13/cobra` v1.10.2 (CLI), `github.com/charmbracelet/log` (logging), `pkg/rawrecord` (record contract: `MessageRecord`, `ValidateBytes`, `RecordPath`, `DayBucket`, `DedupKey`, `FilePerm`/`DirPerm`), `golang.org/x/sync` already available via indirect (006-ingest-append-only-receiver)
 - Local filesystem `raw/` JSONL tree — `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` (0600 files, 0700 dirs); no database (006-ingest-append-only-receiver)
+- `get-out collect` (007): `pkg/push` (bare-array POST /ingest, 30s, 3×5xx retry), `pkg/tunnel` (ssh -N -L probe-or-spawn), `pkg/redact` enrichment, `collector.Full` re-stream, `--conversation` filter, exit codes 0/1/2/3/4/5/6/7, ack-gated `collector-state.json` only durable on M1 when `collector.ingestEndpoint` set (raw/ retired FR-019; fallback retained for tests) — implemented: all tasks complete, redaction wired, E2E + exit-code matrix + coverage floors verified (see specs/007-get-out-collect-collect-redact-and-push/spec.md Status)
 
 ## Project Structure
 
@@ -22,7 +23,8 @@ get-out/
 ├── internal/cli/             # Command implementations
 │   ├── root.go               # Base command and global flags
 │   ├── selfservice.go        # Self-service commands (init, doctor, setup-browser)
-│   ├── collect.go            # collect command — loads scope via pkg/collector, runs one incremental pass, prints per-conversation RunSummary (006)
+│   ├── collect.go            # collect command — streams, redacts, pushes over SSH tunnel (007); flags --full/--conversation
+│   ├── exitcodes.go          # stable exit codes 0/1/2/3/4/5/6/7 for launchd (007)
 │   ├── helpers.go            # Shared formatting helpers
 │   ├── spinner.go            # Progress spinner used by collect's streaming loop
 │   ├── status.go             # Show collector checkpoint status (read-only, exit 0)
@@ -30,15 +32,17 @@ get-out/
 ├── pkg/
 │   ├── chrome/               # Chrome DevTools Protocol client
 │   ├── slackapi/             # Slack API client (browser + bot modes)
-│   ├── rawrecord/            # Raw JSONL record schema + on-disk layout (#21, a306e77)
+│   ├── rawrecord/            # Raw record contract: MessageRecord, ValidateBytes, RecordPath, DayBucket, DedupKey, ContentHash, StripRaw, FilePerm/DirPerm — raw JSONL schema + on-disk layout (#21, a306e77)
 │   ├── collector/            # Incremental streaming collection with inline threads (006: collector.go, state.go, scope.go, errors.go, fake_client.go, fake_emitter.go)
+│   ├── redact/               # Granite Guardian classification + redaction (#22)
 │   ├── ollama/               # Ollama REST API client and Granite Guardian classifier
 │   ├── parser/               # Slack mrkdwn conversion (Docs-neutral)
 │   ├── config/               # Configuration loading
 │   ├── secrets/              # SecretStore interface + KeychainStore/FileStore backends
 │   ├── models/               # Shared domain types (ConversationType)
-│   ├── rawrecord/            # Raw record contract: MessageRecord, ValidateBytes, RecordPath, DayBucket, DedupKey (#21)
-│   └── ingest/               # Append-only HTTP ingest receiver — sole writer to raw/ (#24)
+│   ├── ingest/               # Append-only HTTP ingest receiver — sole writer to raw/ (#24)
+│   ├── push/                 # HTTP POST /ingest bare-array client with retries (007: client.go)
+│   └── tunnel/               # SSH local-forward manager: probe-or-spawn ssh -N -L (007: manager.go)
 ├── config/                   # Configuration files (gitignored except examples)
 │   ├── settings.json         # Application settings (Slack workspace URL, etc.) with optional `collector` (M1) and `server` (lap1) sections — see `config/settings.json.example`
 │   ├── conversations.json    # Conversations to export (collector scope: export-enabled entries drive get-out collect)
@@ -70,6 +74,9 @@ go build -o get-out ./cmd/get-out
 # Run one incremental collection pass into the local archive
 ./get-out collect
 
+# Flags: --full (re-stream from oldest), --conversation <id>, composable
+./get-out collect --full --conversation C04KFBJTDJR
+
 # Show collector checkpoint status (read-only)
 ./get-out status --config ./config
 
@@ -98,6 +105,7 @@ When making changes, always review and update:
 3. **Constitution** - Architectural decisions
 
 ## Recent Changes
+- 007-get-out-collect-collect-redact-and-push: `get-out collect` v2 wiring — collector (#23) → Granite Guardian redaction (#22) → bare-array `POST /ingest` over an SSH local forward to lap1 (#24); ack-gated `collector-state.json` (FR-009/FR-010), composable `--full`/`--conversation` flags, stable exit codes 0/1/2/3/4/5/6/7 (FR-015), new `pkg/push` + `pkg/tunnel`, flag-parse errors exit 2 via root `FlagErrorFunc`; raw/ retired on M1 when `collector.ingestEndpoint` is set (FR-019) — see `specs/007-get-out-collect-collect-redact-and-push/spec.md`
 - 020-config-cleanup-v2: Stripped Google/local-export legacy fields from `pkg/config/types.go` and `*.json.example`, deleted legacy channels example, added `CollectorConfig`/`ServerConfig` with validation (loopback-only `IngestBind`, HTTPS `IngestEndpoint`, SSH `SSHTarget` allow-list, `..` traversal guard), loader tolerates old fields with warnings, `doctor` flags plaintext token — see `config/settings.json.example` for `collector` (M1) and `server` (lap1) role sections
 - 006-collector-incremental-streaming: Added Go 1.25.0 + Chromedp (CDP via `pkg/chrome`), `pkg/slackapi` (`client.go`, `ratelimit.go`, `errors.go`, `types.go`), `pkg/rawrecord` (commit a306e77 — `MessageRecord`, `RecordPath`, `ContentHash`, `StripRaw`, `FilePerm`), `pkg/config` (`conversations.json` scope), `pkg/secrets` (if credential helpers needed), cobra v1.10.2 (CLI), charmbracelet/huh + lipgloss (existing self-service UX)
 - 006-ingest-append-only-receiver: Added Go 1.25.0 + `net/http` (stdlib HTTP server), `github.com/spf13/cobra` v1.10.2 (CLI), `github.com/charmbracelet/log` (logging), `pkg/rawrecord` (record contract: `MessageRecord`, `ValidateBytes`, `RecordPath`, `DayBucket`, `DedupKey`, `FilePerm`/`DirPerm`), `golang.org/x/sync` already available via indirect

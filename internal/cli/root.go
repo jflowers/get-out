@@ -109,6 +109,14 @@ func init() {
 	// collect command (defined in collect.go) so `get-out collect` is
 	// reachable from the binary; the root help above names it.
 	rootCmd.AddCommand(collectCmd)
+
+	// Flag-parse errors deliver the documented exit 2 (FR-015): without a
+	// FlagErrorFunc, cobra returns the raw parse error and main's
+	// os.Exit(ExitCode(err)) would map it to the generic 1. The function
+	// set on the root is inherited by every subcommand.
+	rootCmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
+		return &ExitError{Code: ExitBadArgs, Err: err}
+	})
 }
 
 func defaultConfigDir() string {

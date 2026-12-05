@@ -57,7 +57,7 @@ func TestPersonResolver_ResolveName(t *testing.T) {
 		People: []config.PersonConfig{
 			{SlackID: "U001", DisplayName: "Alice"},
 			{SlackID: "U002", DisplayName: "Bob"},
-			{SlackID: "U003", DisplayName: ""},  // no display name
+			{SlackID: "U003", DisplayName: ""}, // no display name
 		},
 	}
 	pr := NewPersonResolver(people)
