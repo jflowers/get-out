@@ -202,10 +202,20 @@ func TestOpen_RejectsEmptyAndTraversalPaths(t *testing.T) {
 	})
 
 	t.Run("traversal path", func(t *testing.T) {
-		// Run from a temp directory so ../../../ resolves inside the
-		// per-user temp area: the test can assert nothing was created
-		// without ever pointing at a real location.
-		t.Chdir(t.TempDir())
+		// Run from a directory nested three levels inside the temp
+		// area so ../../../ resolves back inside it on every
+		// platform. On Linux CI runners t.TempDir() is only
+		// /tmp/<test>/001 deep, where ../../../etc would escape to
+		// the real /etc and the not-created assertions below could
+		// never hold; the store rejects the path before any
+		// filesystem touch, so only the assertions need a
+		// controlled resolution target.
+		tmp := t.TempDir()
+		cwd := filepath.Join(tmp, "nest", "three", "levels")
+		if err := os.MkdirAll(cwd, 0o700); err != nil {
+			t.Fatalf("setup: %v", err)
+		}
+		t.Chdir(cwd)
 		const rel = "../../../etc/get-out.db"
 
 		s, err := Open(rel)
@@ -222,8 +232,8 @@ func TestOpen_RejectsEmptyAndTraversalPaths(t *testing.T) {
 		if _, err := os.Stat(rel); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("rejected open must create no file at %s", rel)
 		}
-		if _, err := os.Stat("../../../etc"); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("rejected open must create no directory at ../../../etc")
+		if _, err := os.Stat(filepath.Join(tmp, "etc")); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("rejected open must create no directory at %s", filepath.Join(tmp, "etc"))
 		}
 	})
 
