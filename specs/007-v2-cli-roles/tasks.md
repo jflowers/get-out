@@ -7,6 +7,15 @@
 
 **Organization**: Tasks are grouped by user story to enable independent implementation and testing of each story.
 
+**Active Tech Constraints**: `settings.json` 0600 and
+config dir 0700; secrets via `pkg/secrets` only
+(never plaintext `slackBotToken`); HTTPS /
+allow-list / loopback / traversal enforced by
+`pkg/config` reuse (Security First,
+FR-001..FR-018); timeouts bounded (Chrome 2s /
+Slack 5s / Ollama 5s / SSH 2s / ingest 2s);
+dual-role valid (FR-004).
+
 ## Format: `[ID] [P?] [Story] Description`
 
 - **[P]**: Can run in parallel (different files, no dependencies)
