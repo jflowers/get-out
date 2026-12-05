@@ -2119,6 +2119,128 @@ func TestRunInit_NonInteractiveGuardFailsWithoutPartialWrite(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// T022 (specs/007-v2-cli-roles): US1 --config traversal guard
+// ---------------------------------------------------------------------------
+
+// TestRunInit_TraversingConfigDirRejectedBeforeAnyProbe covers T022's command
+// path: a --config value containing ".." traversal segments is rejected
+// before any probe — the legacy-lookahead Stat, scaffoldConfigDir's
+// MkdirAll, migrateFiles, and the atomic write all sit behind the guard —
+// with an error naming the raw value and the ".." rule (contracts/cli.md
+// §1.8: error naming path, no partial file; SC-003: no Stat on a traversing
+// path). The refusal matches the boundary collect and pkg/collector's
+// loaders apply to the same flag value.
+func TestRunInit_TraversingConfigDirRejectedBeforeAnyProbe(t *testing.T) {
+	// No t.Parallel: the case drives package-level cobra/flag state
+	// (configDir, rootCmd args) restored via t.Cleanup — the same
+	// sequential discipline executeInitCommand documents.
+	base := t.TempDir()
+
+	// The raw value is built by concatenation, never filepath.Join: Join
+	// would Clean the ".." segment away, and the guard exists to judge the
+	// raw --config value (the same discipline the T012 state-dir case
+	// follows for its literal "../escape" flag).
+	rawConfig := base + "/nested/../escape"
+
+	err := executeInitCommand(t, rawConfig, "--role", "collector")
+	if err == nil {
+		t.Fatal("init with a traversing --config succeeded; the T022 guard must reject the value before any probe (SC-003)")
+	}
+	for _, part := range []string{`traversal segments`, rawConfig} {
+		if !strings.Contains(err.Error(), part) {
+			t.Errorf("init error = %q, want it to name %q (T022 error contract: error naming path with \"..\")", err.Error(), part)
+		}
+	}
+
+	// No probe, no write: neither the literal nested/ component nor the
+	// cleaned escape/ target may exist — scaffoldConfigDir's MkdirAll is
+	// the first step that would create either, and the guard runs before
+	// it, so the run never touched the traversing path (SC-003).
+	for _, created := range []string{filepath.Join(base, "nested"), filepath.Join(base, "escape")} {
+		if _, statErr := os.Stat(created); statErr == nil {
+			t.Errorf("%s exists after the rejected init; nothing may be created through a traversing --config (SC-003/SC-004)", created)
+		}
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		t.Fatalf("os.ReadDir(base) error: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("base dir holds %d entries after the rejected init; the failed run must leave it exactly as it was (FR-006, contracts/cli.md §1.8)", len(entries))
+	}
+}
+
+// TestScaffoldConfigDir_TraversingDirRejected covers T022's propagation to
+// scaffoldConfigDir: the scaffold helper guards its own dir argument before
+// the os.Stat probe, so a direct caller cannot stat or create through a
+// traversing value even when runInit's own guard has not run first
+// (SC-003/SC-004). The exact message matches the collector loaders'
+// refusal boundary for the same value class.
+func TestScaffoldConfigDir_TraversingDirRejected(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+
+	// Raw concatenation again: Join would Clean the ".." away.
+	rawDir := base + "/nested/../escape"
+
+	created, err := scaffoldConfigDir(rawDir)
+	if err == nil {
+		t.Fatal("scaffoldConfigDir with a traversing dir succeeded; the T022 guard must reject it before the Stat probe (SC-003)")
+	}
+	if created != nil {
+		t.Errorf("created = %v on error, want nil", created)
+	}
+	wantErr := fmt.Sprintf(`config dir %q contains ".." traversal segments`, rawDir)
+	if err.Error() != wantErr {
+		t.Errorf("scaffoldConfigDir error = %q, want the collector-boundary refusal %q", err.Error(), wantErr)
+	}
+
+	// No directory may be created through the traversal: neither the
+	// literal nested/ component nor the cleaned escape/ target.
+	for _, dir := range []string{filepath.Join(base, "nested"), filepath.Join(base, "escape")} {
+		if _, statErr := os.Stat(dir); statErr == nil {
+			t.Errorf("%s exists after the rejected scaffold; nothing may be created through a traversing dir (SC-004)", dir)
+		}
+	}
+}
+
+// TestAtomicWriteSettings_TraversingPathRejected covers T022's propagation
+// to atomicWriteSettings: the write guards its own path before the Stat
+// pre-check, so a direct caller passing a raw traversing path gets the
+// refusal — naming the path — before the writability probe, the temp-file
+// write, or the rename (SC-003; contracts/cli.md §1.7's no-partial-file
+// contract).
+func TestAtomicWriteSettings_TraversingPathRejected(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+
+	// Raw concatenation: Join would Clean the ".." away, and the guard
+	// exists to judge the raw path.
+	rawPath := base + "/nested/../escape/settings.json"
+
+	err := atomicWriteSettings(rawPath, dualRoleSettings("/state", "/data"))
+	if err == nil {
+		t.Fatal("atomicWriteSettings with a traversing path succeeded; the T022 guard must reject it before any probe (SC-003)")
+	}
+	wantErr := fmt.Sprintf(`cannot write %s: path contains ".." traversal segments`, rawPath)
+	if err.Error() != wantErr {
+		t.Errorf("atomicWriteSettings error = %q, want %q", err.Error(), wantErr)
+	}
+
+	// No partial artifact anywhere through the traversal: no settings.json
+	// at the raw or cleaned location, and no lingering tmp file.
+	for _, p := range []string{
+		rawPath,
+		rawPath + ".tmp",
+		filepath.Join(base, "escape", "settings.json"),
+	} {
+		if _, statErr := os.Stat(p); statErr == nil {
+			t.Errorf("%s exists after the rejected write; no partial file may appear through a traversing path (contracts/cli.md §1.7)", p)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
 // T014 (specs/007-v2-cli-roles): US1 role validation — guard decision table
 // and command-path atomicity
 // ---------------------------------------------------------------------------

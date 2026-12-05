@@ -149,9 +149,11 @@ loader enforces, never a re-implementation: collector.ingestEndpoint
 must be HTTPS with a non-empty host and no userinfo; collector.sshTarget
 must match the [user@]host[:port] allow-list; server.ingestBind must be
 a loopback host with a port in 1-65535; and stateDir, dataDir, and
-mcpAccessConfig must not contain ".." path segments. An invalid value
-fails with the field named (for example collector.ingestEndpoint: ...)
-before anything is written.
+mcpAccessConfig must not contain ".." path segments. The --config
+directory itself is held to the same rule: a value containing ".."
+traversal segments is rejected before any file is probed or written.
+An invalid value fails with the field named (for example
+collector.ingestEndpoint: ...) before anything is written.
 
 Merge and idempotency:
 
@@ -203,7 +205,21 @@ var sensitiveFiles = map[string]bool{
 
 // scaffoldConfigDir creates the config directory and starter files if they
 // don't already exist. It returns the names of files that were created.
+//
+// A dir containing ".." traversal segments is rejected before any probe
+// (T022): the guard judges the raw value — never a Clean'd form — so
+// neither the Stat nor the MkdirAll below can touch or create directories
+// outside the intended root. That is the same refusal boundary collect, the
+// orphan checks, and pkg/collector's loaders apply to a --config value
+// (SC-003/SC-004); runInit applies it to the flag before this helper runs,
+// and the guard here covers direct callers.
 func scaffoldConfigDir(dir string) (created []string, err error) {
+	// T022: traversal guard before any probe (SC-003 — no Stat on a
+	// traversing path). hasTraversalSegments is helpers.go's centralized
+	// rule (T004); the message matches the collector loaders' refusal.
+	if hasTraversalSegments(dir) {
+		return nil, fmt.Errorf(`config dir %q contains ".." traversal segments`, dir)
+	}
 	// Check if exists and is a dir.
 	info, err := os.Stat(dir)
 	if err == nil && !info.IsDir() {
@@ -573,6 +589,13 @@ func mergeSettings(existing *config.Settings, role string, newSection any) (*con
 // not-writable directory surfaces at the temp-file write, naming the path,
 // with the existing settings.json left untouched.
 //
+// The path itself carries the same traversal guard runInit applies to the
+// --config root (T022, SC-003): a path with ".." segments is refused before
+// the Stat pre-check, naming the path. runInit guards the raw --config value
+// before filepath.Join cleans it into settingsPath, so this guard is defense
+// in depth for direct callers — a raw traversing path can never reach the
+// writability probe, the temp-file write, or the rename.
+//
 // Idempotent re-runs render byte-equal files (T020, FR-005,
 // contracts/cli.md §1.5): the merged Settings is the product of one
 // deterministic chain — LoadSettings' typed load, the T015/T016 builders'
@@ -595,6 +618,14 @@ func atomicWriteSettings(path string, s *config.Settings) error {
 		// write rather than persist an empty document over real settings
 		// (the same refusal FileStateStore.Save makes for a nil state).
 		return fmt.Errorf("cannot write %s: settings is nil — pass mergeSettings' validated result, never a nil *Settings (FR-004)", path)
+	}
+
+	// T022: traversal guard, pre-Stat (SC-003 — no probe on a traversing
+	// path). The raw path is judged, never a Clean'd form, so a ".."
+	// segment cannot reach the writability probe, the temp-file write, or
+	// the rename; the error names the path per contracts/cli.md §1.7.
+	if hasTraversalSegments(path) {
+		return fmt.Errorf(`cannot write %s: path contains ".." traversal segments`, path)
 	}
 
 	// Writability pre-check: scaffoldConfigDir's stat-first shape, so the
@@ -1029,6 +1060,19 @@ func runInit(cmd *cobra.Command, args []string) error {
 	// rejected invocation leaves the config dir exactly as it was.
 	if err := validateInitInvocation(initFlagValues, isTerminal()); err != nil {
 		return err
+	}
+
+	// T022: --config traversal guard, before any probe. The first place
+	// runInit would touch the config path is the legacy-lookahead Stat
+	// below (then scaffoldConfigDir, migrateFiles, and the atomic write);
+	// a --config value with ".." segments is rejected on its raw value
+	// here instead — no Stat, no scaffold, no migration, no write — the
+	// same refusal boundary collect and pkg/collector's loaders apply to
+	// the flag (SC-003/SC-004; contracts/cli.md §1.8's "error naming
+	// path, no partial file"). scaffoldConfigDir and atomicWriteSettings
+	// re-apply the guard for direct callers.
+	if hasTraversalSegments(newDir) {
+		return fmt.Errorf(`config dir %q contains ".." traversal segments — use a --config directory without ".." segments`, newDir)
 	}
 
 	// Resolve the settings the merge builds on — read-only, before any
