@@ -2987,6 +2987,377 @@ func TestMergeSettings_RejectsInvalidInvocations(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// T018 (specs/007-v2-cli-roles): US1 atomic settings write — unit contract
+// ---------------------------------------------------------------------------
+
+// dualRoleSettings returns a merged-shaped Settings whose every field is
+// non-default, so a write that dropped or re-defaulted any section fails a
+// value assertion instead of passing by coincidence. It mirrors what
+// mergeSettings produces after both init invocations (T010's dual-role
+// flow): top-level fields plus both role sections.
+func dualRoleSettings(stateDir, dataDir string) *config.Settings {
+	return &config.Settings{
+		SlackWorkspaceURL: "https://myteam.slack.com",
+		LogLevel:          "DEBUG",
+		Collector: &config.CollectorConfig{
+			IngestEndpoint: "https://ingest.example.invalid",
+			SSHTarget:      "jay@lap1:2222",
+			StateDir:       stateDir,
+		},
+		Server: &config.ServerConfig{
+			DataDir:         dataDir,
+			IngestBind:      "127.0.0.1:8080",
+			MCPAccessConfig: "mcp.json",
+		},
+	}
+}
+
+// TestAtomicWriteSettings_WritesMarshalIndentBytesWith0600 covers the
+// contracts/cli.md §1.7 write contract's happy path at the unit level: an
+// existing config dir receives settings.json with mode 0600, the bytes are
+// exactly the two-space json.MarshalIndent rendering of the merged Settings
+// (the formatting stability FR-005's byte-equality rests on — no extra
+// keys, no trailing newline), the tmp file the rename consumed is gone,
+// and the file round-trips through the same loader the rest of the CLI
+// uses.
+func TestAtomicWriteSettings_WritesMarshalIndentBytesWith0600(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	s := dualRoleSettings(filepath.Join(dir, "state"), filepath.Join(dir, "data"))
+
+	if err := atomicWriteSettings(path, s); err != nil {
+		t.Fatalf("atomicWriteSettings on an existing dir failed: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("settings.json was not created: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0600 {
+		t.Errorf("settings.json mode = %04o, want 0600 (contracts/cli.md §1.7)", got)
+	}
+	if _, err := os.Stat(path + ".tmp"); err == nil {
+		t.Errorf("tmp file lingers after a successful write; the rename must consume it (contracts/cli.md §1.7)")
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(settings.json) error: %v", err)
+	}
+	want, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal of the test settings failed: %v", err)
+	}
+	if !bytes.Equal(raw, want) {
+		t.Errorf("settings.json bytes are not the two-space MarshalIndent rendering of the settings (FR-005 byte-equality contract):\nwant: %s\ngot:  %s", want, raw)
+	}
+
+	result, err := config.LoadSettings(path)
+	if err != nil {
+		t.Fatalf("LoadSettings round-trip failed: %v", err)
+	}
+	if result.Collector == nil || result.Server == nil {
+		t.Fatalf("round-tripped settings lost a role section (collector=%v server=%v):\n%s", result.Collector != nil, result.Server != nil, raw)
+	}
+	if got := result.Collector.IngestEndpoint; got != s.Collector.IngestEndpoint {
+		t.Errorf("round-tripped collector.ingestEndpoint = %q, want %q", got, s.Collector.IngestEndpoint)
+	}
+	if got := result.Server.IngestBind; got != s.Server.IngestBind {
+		t.Errorf("round-tripped server.ingestBind = %q, want %q", got, s.Server.IngestBind)
+	}
+	if got := result.SlackWorkspaceURL; got != s.SlackWorkspaceURL {
+		t.Errorf("round-tripped slackWorkspaceUrl = %q, want %q", got, s.SlackWorkspaceURL)
+	}
+}
+
+// TestAtomicWriteSettings_CreatesMissingConfigDirWith0700 covers the
+// directory half of the §1.7 write contract: a missing config dir
+// (including missing parents) is created with 0700 rather than failing the
+// write, and settings.json still lands inside it with 0600.
+func TestAtomicWriteSettings_CreatesMissingConfigDirWith0700(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	configDir := filepath.Join(base, "nested", "config")
+	path := filepath.Join(configDir, "settings.json")
+	s := dualRoleSettings(filepath.Join(base, "state"), filepath.Join(base, "data"))
+
+	if err := atomicWriteSettings(path, s); err != nil {
+		t.Fatalf("atomicWriteSettings into a missing config dir failed: %v", err)
+	}
+
+	dirInfo, err := os.Stat(configDir)
+	if err != nil {
+		t.Fatalf("config dir was not created: %v", err)
+	}
+	if got := dirInfo.Mode().Perm(); got != 0700 {
+		t.Errorf("created config dir mode = %04o, want 0700 (contracts/cli.md §1.7)", got)
+	}
+	fileInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("settings.json was not created: %v", err)
+	}
+	if got := fileInfo.Mode().Perm(); got != 0600 {
+		t.Errorf("settings.json mode = %04o, want 0600 (contracts/cli.md §1.7)", got)
+	}
+}
+
+// TestAtomicWriteSettings_ReplacesLegacyTargetWith0600 covers the rename
+// half of the write: a pre-existing settings.json — legacy content, mode
+// 0644 — is replaced wholesale by the struct-constructed settings, never
+// merged with or appended to, and the resulting mode is the tmp file's
+// 0600 rather than the seeded file's.
+func TestAtomicWriteSettings_ReplacesLegacyTargetWith0600(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	legacy := []byte("{\n  \"slackWorkspaceUrl\": \"https://old.example.invalid\",\n  \"exportMode\": \"full\"\n}\n")
+	if err := os.WriteFile(path, legacy, 0644); err != nil {
+		t.Fatalf("seeding legacy settings.json failed: %v", err)
+	}
+	s := dualRoleSettings(filepath.Join(dir, "state"), filepath.Join(dir, "data"))
+
+	if err := atomicWriteSettings(path, s); err != nil {
+		t.Fatalf("atomicWriteSettings over a legacy file failed: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("settings.json disappeared across the write: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0600 {
+		t.Errorf("settings.json mode = %04o after the rename, want 0600 — the tmp file's mode must win over the seeded 0644 (contracts/cli.md §1.7)", got)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(settings.json) error: %v", err)
+	}
+	if sectionRaw(t, raw, "exportMode") != nil {
+		t.Errorf("written settings.json still carries the legacy exportMode key; the target must be replaced wholesale, not merged:\n%s", raw)
+	}
+	if got := sectionRaw(t, raw, "slackWorkspaceUrl"); string(got) != `"`+s.SlackWorkspaceURL+`"` {
+		t.Errorf("slackWorkspaceUrl was not replaced by the new settings:\n%s", raw)
+	}
+}
+
+// TestAtomicWriteSettings_FailuresNamePathAndLeaveNothingBehind covers the
+// §1.7 failure edges at the unit level (the T012 atomicity contract's
+// write half): every failure returns an error naming the target path,
+// never creates or truncates settings.json — absent stays absent, present
+// stays byte-identical — and never leaves the tmp file behind.
+func TestAtomicWriteSettings_FailuresNamePathAndLeaveNothingBehind(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		// name identifies the case in test output.
+		name string
+		// arrange seeds the case's fresh config dir and returns the path
+		// atomicWriteSettings is called with plus the settings.json
+		// content expected to survive the failed call ("" expects the
+		// file to stay absent).
+		arrange func(t *testing.T, dir string) (path string, seed string)
+		// settings is what the case passes as s: nil exercises the nil
+		// guard; the path-failure cases pass valid settings so the
+		// rejection demonstrably comes from the path, not the value.
+		settings *config.Settings
+		// wantErrParts are the substrings the returned error must carry.
+		wantErrParts []string
+	}{
+		{
+			name: "nil settings is refused over an existing file",
+			arrange: func(t *testing.T, dir string) (string, string) {
+				seed := `{"slackWorkspaceUrl":"https://myteam.slack.com"}`
+				path := filepath.Join(dir, "settings.json")
+				if err := os.WriteFile(path, []byte(seed), 0600); err != nil {
+					t.Fatalf("seeding settings.json failed: %v", err)
+				}
+				return path, seed
+			},
+			settings:     nil,
+			wantErrParts: []string{"settings is nil"},
+		},
+		{
+			name: "config path occupied by a regular file is refused naming the path",
+			arrange: func(t *testing.T, dir string) (string, string) {
+				blocker := filepath.Join(dir, "blocker")
+				if err := os.WriteFile(blocker, []byte("occupied"), 0644); err != nil {
+					t.Fatalf("seeding blocker file failed: %v", err)
+				}
+				return filepath.Join(blocker, "settings.json"), ""
+			},
+			settings:     dualRoleSettings("/state", "/data"),
+			wantErrParts: []string{"exists but is not a directory"},
+		},
+		{
+			name: "config dir under a file parent fails the stat pre-check",
+			arrange: func(t *testing.T, dir string) (string, string) {
+				blocker := filepath.Join(dir, "blocker")
+				if err := os.WriteFile(blocker, []byte("occupied"), 0644); err != nil {
+					t.Fatalf("seeding blocker file failed: %v", err)
+				}
+				return filepath.Join(blocker, "child", "settings.json"), ""
+			},
+			settings:     dualRoleSettings("/state", "/data"),
+			wantErrParts: []string{"failed to stat config dir"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path, seed := tt.arrange(t, dir)
+
+			err := atomicWriteSettings(path, tt.settings)
+			if err == nil {
+				t.Fatalf("atomicWriteSettings succeeded; the case must fail before any write (contracts/cli.md §1.7)")
+			}
+			for _, part := range tt.wantErrParts {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("atomicWriteSettings error = %q, want it to name %q (contracts/cli.md §1.7 error contract)", err.Error(), part)
+				}
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("atomicWriteSettings error = %q, want it to name the target path %q (contracts/cli.md §1.7 error contract)", err.Error(), path)
+			}
+
+			// Atomicity, file half: absent stays absent, present stays
+			// byte-identical — the target is never even opened.
+			if seed == "" {
+				if _, statErr := os.Stat(path); statErr == nil {
+					got, _ := os.ReadFile(path)
+					t.Errorf("settings.json was created by the failed write; no file must appear (contracts/cli.md §1.7):\ncontent: %s", got)
+				}
+			} else {
+				got, readErr := os.ReadFile(path)
+				if readErr != nil {
+					t.Fatalf("os.ReadFile(settings.json) after the failed write: %v", readErr)
+				}
+				if string(got) != seed {
+					t.Errorf("settings.json changed across the failed write — the original file must be untouched (contracts/cli.md §1.7 atomicity):\nwant: %s\ngot:  %s", seed, got)
+				}
+			}
+
+			// Atomicity, directory half: no tmp or partial artifact of
+			// the aborted write lingers.
+			if _, statErr := os.Stat(path + ".tmp"); statErr == nil {
+				t.Errorf("tmp file lingers after the failed write; it must be cleaned up (contracts/cli.md §1.7)")
+			}
+		})
+	}
+}
+
+// TestAtomicWriteSettings_ReadOnlyDirLeavesExistingFileUntouched covers
+// research.md Decision 7's writability edge case: a present-but-read-only
+// config dir makes the temp-file write fail with an error naming the path,
+// and the existing settings.json survives byte-identical — the no-truncated-
+// file guarantee the tmp+rename shape exists for. The case is skipped when
+// running as root because root bypasses mode bits.
+func TestAtomicWriteSettings_ReadOnlyDirLeavesExistingFileUntouched(t *testing.T) {
+	t.Parallel()
+	if os.Getuid() == 0 {
+		t.Skip("running as root: permission-based write failure does not trigger (root bypasses mode bits)")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	seed := `{"slackWorkspaceUrl":"https://myteam.slack.com"}`
+	if err := os.WriteFile(path, []byte(seed), 0600); err != nil {
+		t.Fatalf("seeding settings.json failed: %v", err)
+	}
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatalf("chmod config dir read-only: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+
+	err := atomicWriteSettings(path, dualRoleSettings(filepath.Join(dir, "state"), filepath.Join(dir, "data")))
+	if err == nil {
+		t.Fatalf("atomicWriteSettings into a read-only dir succeeded; the temp write must fail (research.md Decision 7 edge case)")
+	}
+	if !strings.Contains(err.Error(), path) {
+		t.Errorf("atomicWriteSettings error = %q, want it to name the target path %q (contracts/cli.md §1.7 error contract)", err.Error(), path)
+	}
+
+	got, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("os.ReadFile(settings.json) after the failed write: %v", readErr)
+	}
+	if string(got) != seed {
+		t.Errorf("settings.json was truncated or rewritten by the failed write — the existing file must be untouched (contracts/cli.md §1.7 atomicity):\nwant: %s\ngot:  %s", seed, got)
+	}
+	if _, statErr := os.Stat(path + ".tmp"); statErr == nil {
+		t.Errorf("tmp file lingers after the failed write; it must be cleaned up (contracts/cli.md §1.7)")
+	}
+}
+
+// TestAtomicWriteSettings_NeverReEmitsLegacySlackBotToken covers the
+// contracts/cli.md §4.4 edge case: a settings.json seeded with a legacy
+// plaintext slackBotToken loads (the loader flags the key as stale), and
+// re-writing the loaded struct — the only thing atomicWriteSettings ever
+// marshals — cannot carry the key back out. config.Settings has no such
+// field, and no byte of the existing file is copied into the new one, so
+// the round trip through init's write path also clears the stale-key
+// warning the legacy file produced.
+func TestAtomicWriteSettings_NeverReEmitsLegacySlackBotToken(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	legacy := `{"slackWorkspaceUrl":"https://myteam.slack.com","slackBotToken":"xoxb-legacy-plaintext","collector":{"ingestEndpoint":"https://ingest.example.invalid","sshTarget":"lap1","stateDir":"~/.get-out/collector-state"}}`
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatalf("seeding legacy settings.json failed: %v", err)
+	}
+
+	result, err := config.LoadSettings(path)
+	if err != nil {
+		t.Fatalf("LoadSettings on the legacy seed failed: %v", err)
+	}
+	staleKeySeen := false
+	for _, k := range result.UnknownKeys {
+		if k == "slackBotToken" {
+			staleKeySeen = true
+			break
+		}
+	}
+	if !staleKeySeen {
+		t.Fatalf("the seed file's slackBotToken was not reported by the loader's unknown-key scan; the fixture no longer exercises the edge case:\n%s", legacy)
+	}
+
+	// Merge-shaped mutation, exactly the shape runInit (T021) will hand
+	// the writer: the loaded struct gains the second role section.
+	result.Settings.Server = &config.ServerConfig{DataDir: "~/.get-out/data", IngestBind: "127.0.0.1:8080"}
+
+	if err := atomicWriteSettings(path, result.Settings); err != nil {
+		t.Fatalf("atomicWriteSettings over the legacy file failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("os.ReadFile(settings.json) error: %v", err)
+	}
+	if sectionRaw(t, raw, "slackBotToken") != nil {
+		t.Errorf("written settings.json re-emitted the legacy slackBotToken; only the struct-constructed merge may be marshaled (contracts/cli.md §4.4):\n%s", raw)
+	}
+	if sectionRaw(t, raw, "collector") == nil {
+		t.Errorf("written settings.json dropped the preserved collector section:\n%s", raw)
+	}
+	if sectionRaw(t, raw, "server") == nil {
+		t.Errorf("written settings.json dropped the merged server section:\n%s", raw)
+	}
+
+	// The hygiene payoff, asserted through the loader's own scan: the
+	// written file produces no stale-key warning.
+	after, err := config.LoadSettings(path)
+	if err != nil {
+		t.Fatalf("LoadSettings round-trip after the write failed: %v", err)
+	}
+	if len(after.UnknownKeys) != 0 {
+		t.Errorf("round-tripped settings still report unknown keys %v; the write must clear the legacy stale keys", after.UnknownKeys)
+	}
+	if after.Collector == nil || after.Server == nil {
+		t.Errorf("round-tripped settings lost a role section (collector=%v server=%v)", after.Collector != nil, after.Server != nil)
+	}
+}
+
 // TestCheckChrome_Reachable covers checkChrome's passing path: a live HTTP
 // server on 127.0.0.1 counts as a reachable Chrome debug port.
 func TestCheckChrome_Reachable(t *testing.T) {
