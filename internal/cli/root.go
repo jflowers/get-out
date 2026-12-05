@@ -95,6 +95,9 @@ func Execute() error {
 }
 
 func init() {
+	// Subcommands
+	rootCmd.AddCommand(newIngestCmd())
+
 	// Global flags
 	rootCmd.PersistentFlags().BoolVar(&debugMode, "debug", false, "Enable debug output")
 	rootCmd.PersistentFlags().IntVar(&chromePort, "chrome-port", 9222, "Chrome DevTools Protocol port")
