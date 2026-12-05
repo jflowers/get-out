@@ -51,7 +51,52 @@ func hint(msg string) { fmt.Println(dimStyle.Render("    → " + msg)) }
 // T011/T012: init command
 // ---------------------------------------------------------------------------
 
-var initNonInteractive bool
+// initFlags holds the values of init's role-aware flags (specs/007-v2-cli-roles
+// T013, data-model.md InitWrite). Every field defaults to the empty string —
+// deliberately NOT the contracts/cli.md §1.2 contract defaults — so an omitted
+// flag is indistinguishable from an explicitly empty one: the T015/T016
+// flag-to-config builders fall back to the existing settings.json value before
+// applying the contract default on a fresh run, which is what keeps an
+// idempotent re-run from clobbering an operator's non-default value
+// (contracts/cli.md §1.4: an explicitly empty --ingest-endpoint "" behaves
+// like an omitted flag).
+type initFlags struct {
+	// Role is the host role to provision: "collector" or "server". It is
+	// required in non-interactive mode, but cmd.MarkFlagRequired is
+	// intentionally NOT used — the T014 guard validates it manually so the
+	// error message can name `--role collector|server` exactly as the spec
+	// edge case demands (research.md Decision 1).
+	Role string
+	// SlackWorkspaceURL feeds the common slackWorkspaceUrl field (both roles).
+	SlackWorkspaceURL string
+	// IngestEndpoint feeds collector.ingestEndpoint (HTTPS, non-empty host,
+	// no userinfo). Empty means not-yet-configured and is valid at init
+	// (FR-002).
+	IngestEndpoint string
+	// SSHTarget feeds collector.sshTarget ([user@]host[:port] allow-list).
+	// The lap1 default is applied by the builder, never by the flag.
+	SSHTarget string
+	// StateDir feeds collector.stateDir (no ".." traversal). The
+	// ~/.get-out/collector-state default is applied by the builder.
+	StateDir string
+	// DataDir feeds server.dataDir (no ".." traversal). The ~/.get-out/data
+	// default is applied by the builder.
+	DataDir string
+	// IngestBind feeds server.ingestBind (loopback host, port 1-65535). The
+	// 127.0.0.1:8080 default is applied by the builder.
+	IngestBind string
+	// MCPAccessConfig feeds server.mcpAccessConfig (no ".." traversal).
+	// Empty means MCP access is not configured and is valid at init (FR-003).
+	MCPAccessConfig string
+}
+
+// initFlagValues is the package-level binding target for init's flags. CS-007
+// discourages mutable package-level state; this var follows the same
+// documented exception the root command's global flags (configDir,
+// chromePort, noKeyring) already make — cobra flag registration needs a
+// stable address, and tests reset it through resetCommandFlags (setting each
+// flag back to its declared default) rather than reassigning the var.
+var initFlagValues initFlags
 
 var initCmd = &cobra.Command{
 	Use:          "init",
@@ -74,7 +119,15 @@ Run this command once after installing get-out.`,
 }
 
 func init() {
-	initCmd.Flags().BoolVar(&initNonInteractive, "non-interactive", false, "Skip interactive prompts")
+	f := initCmd.Flags()
+	f.StringVar(&initFlagValues.Role, "role", "", "host role to provision: collector or server (required in non-interactive mode)")
+	f.StringVar(&initFlagValues.SlackWorkspaceURL, "slack-workspace-url", "", "Slack workspace URL (common to collector and server roles)")
+	f.StringVar(&initFlagValues.IngestEndpoint, "ingest-endpoint", "", "collector.ingestEndpoint: HTTPS URL of the ingest receiver (empty = not yet configured)")
+	f.StringVar(&initFlagValues.SSHTarget, "ssh-target", "", "collector.sshTarget: SSH tunnel target [user@]host[:port] (default lap1)")
+	f.StringVar(&initFlagValues.StateDir, "state-dir", "", "collector.stateDir: collector state directory (default ~/.get-out/collector-state)")
+	f.StringVar(&initFlagValues.DataDir, "data-dir", "", "server.dataDir: server data directory (default ~/.get-out/data)")
+	f.StringVar(&initFlagValues.IngestBind, "ingest-bind", "", "server.ingestBind: loopback host:port for the ingest receiver (default 127.0.0.1:8080)")
+	f.StringVar(&initFlagValues.MCPAccessConfig, "mcp-config", "", "server.mcpAccessConfig: path to the MCP access config (empty = not configured)")
 	rootCmd.AddCommand(initCmd)
 }
 
@@ -161,7 +214,12 @@ func runInit(cmd *cobra.Command, args []string) error {
 	// Orphaned Drive files are user-managed; no path handling added here.
 
 	// Step 6: Migrate secrets to SecretStore (idempotent; safe to call every init).
-	interactive := !initNonInteractive
+	// Interactivity is derived from the TTY itself now that the legacy
+	// --non-interactive flag is removed (T013): the huh confirm only makes
+	// sense on a real terminal, and secrets.Migrate already treats a failed
+	// prompt as non-interactive. The role-aware guard (T014) separately
+	// rejects a role-less non-TTY run before this point.
+	interactive := isTerminal()
 	migratePromptFn := secrets.PromptFunc(func(message string) (bool, error) {
 		var confirm bool
 		form := huh.NewForm(

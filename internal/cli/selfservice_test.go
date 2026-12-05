@@ -1219,18 +1219,16 @@ func TestRunDoctor(t *testing.T) {
 
 // TestRunInit_Phase0ScaffoldsConfigDir covers runInit end-to-end in a
 // hermetic environment: temp HOME (so the ~/.config/get-out migration path is
-// skipped), temp config dir, non-interactive mode, and a file-backed secret
-// store. Verifies the Phase 0 contract: starter files scaffolded, no orphaned
-// Drive credentials created or auto-deleted.
+// skipped), temp config dir, non-TTY stdin (go test runs without a terminal,
+// so isTerminal() reports false and init's secret migration runs
+// non-interactively), and a file-backed secret store. Verifies the Phase 0
+// contract: starter files scaffolded, no orphaned Drive credentials created
+// or auto-deleted.
 func TestRunInit_Phase0ScaffoldsConfigDir(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 
 	dir := filepath.Join(t.TempDir(), "get-out")
 	withConfigDir(t, dir)
-
-	origNonInteractive := initNonInteractive
-	initNonInteractive = true
-	t.Cleanup(func() { initNonInteractive = origNonInteractive })
 
 	origStore, origBackend := secretStore, secretBackend
 	secretStore = &secrets.FileStore{ConfigDir: dir}
