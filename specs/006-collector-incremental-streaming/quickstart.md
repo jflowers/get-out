@@ -274,7 +274,7 @@ Point the fake client at a 429 scenario
 or use the unit test that injects one:
 
 ```bash
-go test -race -count=1 -run TestCollector_RateLimit ./pkg/collector/...
+go test -race -count=1 -run TestCollect_RateLimit ./pkg/collector/...
 ```
 
 Expected: the collector backs off for
