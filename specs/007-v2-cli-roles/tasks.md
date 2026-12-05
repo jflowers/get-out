@@ -68,7 +68,7 @@ dual-role valid (FR-004).
 - [x] T009 [US1] Add table tests for new-collector init (empty dir → collector section created with HTTPS/allow-list values, 0600, no server key, `LoadSettings` round-trips) in `internal/cli/selfservice_test.go`
 - [x] T010 [US1] Add table tests for add-server-to-existing-collector merge (existing collector byte-equal after add, merged `Settings.Validate` passes, both roles present) in `internal/cli/selfservice_test.go`
 - [x] T011 [US1] Add table tests for idempotent re-run (same role keep-or-change via flag keep vs endpoint B change, server section preserved, invalid-merge blocked) in `internal/cli/selfservice_test.go`
-- [ ] T012 [US1] Add failure-path tests for non-interactive guard per FR-006 and contracts/cli.md §1.4/§1.6 in `internal/cli/selfservice_test.go` — missing `--role` names `--role collector|server` with no file, `http://` ingestEndpoint names `collector.ingestEndpoint`, `lap1; rm -rf` sshTarget names allow-list, `../escape` stateDir names traversal, `0.0.0.0:8080` binds names loopback; all with no partial `settings.json` written (atomicity: original file unchanged or absent, tmp cleaned)
+- [x] T012 [US1] Add failure-path tests for non-interactive guard per FR-006 and contracts/cli.md §1.4/§1.6 in `internal/cli/selfservice_test.go` — missing `--role` names `--role collector|server` with no file, `http://` ingestEndpoint names `collector.ingestEndpoint`, `lap1; rm -rf` sshTarget names allow-list, `../escape` stateDir names traversal, `0.0.0.0:8080` binds names loopback; all with no partial `settings.json` written (atomicity: original file unchanged or absent, tmp cleaned)
 
 ### Implementation for User Story 1
 
