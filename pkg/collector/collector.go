@@ -8,8 +8,10 @@
 //
 // The collector sits between the browser session and the raw store.
 // Slack credentials come from pkg/chrome CDP extraction (FR-001,
-// FR-002); Slack calls go through the narrow pkg/slackapi surface
-// behind its shared rate limiter (FR-016); every emitted message is a
+// FR-002) — WireSlackClient is that wiring, returning the client the
+// collector runs on and the workspace identity it extracted for; Slack
+// calls go through the narrow pkg/slackapi surface behind its shared
+// rate limiter (FR-016); every emitted message is a
 // pkg/rawrecord.MessageRecord that validates against the embedded
 // raw-record schema at version 1 (FR-009, FR-010). The output
 // boundary is transport-agnostic: records leave through an injected
@@ -70,6 +72,35 @@
 // A re-run with no new messages, edits, replies, or profile changes
 // emits zero records and leaves the state file byte-equal (FR-019).
 //
+// # Rate limiting
+//
+// All Slack traffic flows through one shared limiter (FR-016,
+// research.md Decision 5). WireSlackClient is the production
+// construction path: it attaches to the browser session through
+// pkg/chrome, extracts the xoxc token and d cookie (FR-001, FR-002),
+// and builds the browser-mode *slackapi.Client whose request loop
+// paces calls through a RateLimiter built from DefaultTierIntervals —
+// Tier 3, 1200ms, for conversations.history and conversations.replies,
+// and Tier 4, 600ms, for users.info. Every fetch the walks issue is
+// one of the three SlackClient methods, and each routes through that
+// loop: Wait reserves the endpoint's slot before the call,
+// RecordSuccess decays a previously elevated interval after it,
+// RecordRateLimit raises it to max(double, Retry-After) on a 429, and
+// a 429 is retried up to 3 times before the error surfaces. The
+// collector owns no limiter, retry loop, or sleep of its own —
+// duplicating any of that here would drift from the canonical
+// intervals.
+//
+// The pacing holds because the collector is strictly sequential. Run
+// walks the scope one conversation at a time, a conversation walks its
+// history pages one at a time, a page's threads are fetched inline one
+// at a time before the next page is requested, and the user refresh
+// walks its set one profile at a time once the scope has drained. No
+// goroutine, errgroup, or other concurrency issues a Slack call, so no
+// call can bypass the limiter — the concurrency half of FR-016 holds
+// structurally, and the walks must stay single-goroutine to keep it
+// that way.
+//
 // # Failure model
 //
 // Conversations fail independently: a fetch or emit error is recorded
@@ -79,16 +110,24 @@
 // work is staged and discarded on failure (FR-013). Authentication
 // failures are the exception: they abort the whole run immediately
 // and leave every checkpoint at its pre-run value — and credentials
-// are extracted before the collector is constructed (FR-001), so an
-// extraction failure never starts a run at all. Exhausted
-// rate-limit retries surface the endpoint and retry count (FR-016).
+// are extracted before the collector is constructed (FR-001) — by
+// WireSlackClient, whose failure returns before New is ever called —
+// so an extraction failure never starts a run at all. Exhausted
+// rate-limit retries surface the endpoint and retry count (FR-016): the
+// typed error's Op names the Slack method and wrapExhaustedRateLimit
+// adds the retry budget the client burned — "conversations.history
+// C123: exhausted 3 rate-limit retries: rate limited, retry after 2s" —
+// with the *slackapi.RateLimitError cause still recoverable through
+// errors.As.
 //
 // # Dependencies as interfaces
 //
 // Collaborators are narrow interfaces defined by this package so
 // tests inject fakes without a live Slack session (FR-021):
 // SlackClient (a strict method subset of *slackapi.Client, satisfied
-// by structural typing), RecordEmitter with the optional companion
+// by structural typing; WireSlackClient constructs the production
+// client from the browser session), RecordEmitter with the optional
+// companion
 // UserEmitter, StateStore (FileStateStore persists 0600 via an
 // exclusive-create temp file plus rename, honoring the --config
 // directory override), and Redactor from the redaction pipeline
@@ -110,7 +149,8 @@
 // # File layout
 //
 // collector.go holds the orchestration surface: Options, New, Run,
-// and the dependency interfaces above. state.go holds the checkpoint
+// the dependency interfaces above, and WireSlackClient — the
+// production chrome-to-client wiring. state.go holds the checkpoint
 // types and their persistence: ConversationState, ThreadState,
 // UserState, CollectorState, FileStateStore, and the MemoryStateStore
 // test double. scope.go holds the conversations.json scope loader and
@@ -135,6 +175,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/rawrecord"
 	"github.com/jflowers/get-out/pkg/slackapi"
 )
@@ -210,6 +251,80 @@ type SlackClient interface {
 // stay unreachable through it (FR-003). fake_client.go pins the test
 // double the same way.
 var _ SlackClient = (*slackapi.Client)(nil)
+
+// SlackClientWire is the production Slack wiring WireSlackClient
+// returns: the real browser-mode *slackapi.Client together with the
+// workspace identity its credentials were extracted for — exactly the
+// two browser-session values Options carries (Client and TeamID).
+//
+// The token and cookie never surface on this type: they are sealed
+// inside the client, whose request loop keeps them off every error
+// path the collector observes (credential hygiene, research.md NFR).
+type SlackClientWire struct {
+	// Client is the browser-mode *slackapi.Client (xoxc token + d
+	// cookie). It satisfies SlackClient by structural typing, and every
+	// fetch the collector issues flows through its request loop behind
+	// the shared rate limiter (FR-016).
+	Client *slackapi.Client
+
+	// TeamID is the workspace identity the credentials belong to, read
+	// from the same localConfig_v2 team entry that yielded the token —
+	// the identity auth.test would report for these credentials. It
+	// feeds Options.TeamID, which New validates against the rawrecord
+	// safe-ID charset before any RecordPath derivation.
+	TeamID string
+}
+
+// WireSlackClient extracts Slack credentials from the machine's browser
+// session and constructs the real *slackapi.Client the collector runs
+// on in production (FR-001, FR-002, FR-016; research.md Decision 5).
+//
+// The wiring is: chrome.Connect attaches to the Chrome debug port (a
+// nil cfg selects chrome.DefaultConfig — port 9222, 30s timeout);
+// Session.ExtractCredentials reads the xoxc token from localStorage's
+// localConfig_v2 and the d cookie from the Slack tab; and
+// slackapi.NewBrowserClient builds the browser-mode client, whose
+// request loop paces every call through a RateLimiter built from
+// DefaultTierIntervals — Tier 3, 1200ms, for conversations.history and
+// conversations.replies, and Tier 4, 600ms, for users.info. The
+// collector adds no second limiter, retry loop, or sleep: each fetch
+// waits on the limiter, records success or rate limit, and retries a
+// 429 up to 3 times inside that loop, and the collector's strictly
+// sequential walks are what keep every call behind it (FR-016).
+//
+// ctx bounds the target-discovery call and is handed to pkg/chrome per
+// its contract; the CDP session itself deliberately outlives caller
+// cancellation so a Ctrl+C never closes the user's browser tabs (see
+// pkg/chrome).
+//
+// The returned wire carries the client and the TeamID the extraction
+// observed, with the credentials themselves sealed inside the client.
+// Credentials are extracted before the collector is constructed
+// (FR-001), so a connection or extraction failure returns an error
+// here and a run never starts — the fail-fast contract of the auth
+// edge case.
+func WireSlackClient(ctx context.Context, cfg *chrome.Config) (*SlackClientWire, error) {
+	session, err := chrome.Connect(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("collector: connecting to the browser session: %w", err)
+	}
+	// Close is a documented no-op today — the CDP session intentionally
+	// outlives this call so cancellation never closes the user's tabs —
+	// but the defer keeps the wiring correct should pkg/chrome ever grow
+	// real cleanup. The extracted credentials are all the client needs;
+	// nothing downstream touches the session.
+	defer session.Close()
+
+	creds, err := session.ExtractCredentials(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("collector: extracting Slack credentials from the browser session: %w", err)
+	}
+
+	return &SlackClientWire{
+		Client: slackapi.NewBrowserClient(creds.Token, creds.Cookie),
+		TeamID: creds.TeamID,
+	}, nil
+}
 
 // RecordEmitter receives one validated MessageRecord. The record's
 // content_sha256 is already computed over the pre-redaction raw object and
@@ -379,8 +494,9 @@ type Options struct {
 	// (collector-state.json) derives from.
 	ConfigDir string
 
-	// Client is the Slack API surface the collector fetches through,
-	// usually *slackapi.Client. It MUST be non-nil.
+	// Client is the Slack API surface the collector fetches through —
+	// in production the *slackapi.Client WireSlackClient constructs,
+	// and FakeSlackClient in tests. It MUST be non-nil.
 	Client SlackClient
 
 	// Scope is the authorized set of conversations to collect, built by
@@ -411,8 +527,9 @@ type Options struct {
 	// unredacted records (FR-011).
 	Redactor Redactor
 
-	// TeamID is the workspace identity from auth.test. It MUST match the
-	// rawrecord safe-ID charset ^[A-Z0-9]+$.
+	// TeamID is the workspace identity from auth.test — or the same
+	// identity WireSlackClient extracts from the browser session. It
+	// MUST match the rawrecord safe-ID charset ^[A-Z0-9]+$.
 	TeamID string
 }
 
@@ -509,8 +626,9 @@ const threadPageLimit = 200
 //
 // Authentication failures are the one global exception (spec auth edge
 // case). Credentials are extracted before the collector is constructed —
-// the caller builds the Slack client from pkg/chrome first (FR-001,
-// FR-002) — so an extraction failure never starts a run. Once the run
+// the caller wires the Slack client from pkg/chrome first, through
+// WireSlackClient (FR-001, FR-002) — so an extraction failure never
+// starts a run. Once the run
 // has begun, an auth failure on any conversation — a 401 or any other
 // condition classifying as IsAuthError through the *ConversationError
 // wrap, first or subsequent, before or after successful conversations —
@@ -853,7 +971,7 @@ func (c *Collector) refreshUsers(ctx context.Context, state *CollectorState, enc
 			// recorded, skipped, and the refresh continues (FR-015
 			// failure isolation). The stored updated value stays
 			// untouched; the next run retries the user.
-			skipped = append(skipped, &UserError{UserID: id, Op: OpUserInfo, Err: err})
+			skipped = append(skipped, &UserError{UserID: id, Op: OpUserInfo, Err: wrapExhaustedRateLimit(err)})
 			continue
 		}
 		// The emission gate (FR-015): a snapshot is emitted only when
@@ -1042,7 +1160,15 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 			Oldest: lastSeen,
 		})
 		if err != nil {
-			result.Err = &ConversationError{ConversationID: id, Op: OpConversationHistory, Err: err}
+			// FR-016: an exhausted 429 fails this conversation under
+			// FR-013 isolation; the Op names the endpoint and
+			// wrapExhaustedRateLimit adds the retry count, so the
+			// surfaced failure identifies both.
+			result.Err = &ConversationError{
+				ConversationID: id,
+				Op:             OpConversationHistory,
+				Err:            wrapExhaustedRateLimit(err),
+			}
 			return result
 		}
 		result.PagesStreamed++
@@ -1330,7 +1456,7 @@ func (c *Collector) fetchAndEmitThread(ctx context.Context, conversationID, pare
 			return "", &ConversationError{
 				ConversationID: conversationID,
 				Op:             OpConversationReplies,
-				Err:            fmt.Errorf("fetching thread %s: %w", parentTS, err),
+				Err:            fmt.Errorf("fetching thread %s: %w", parentTS, wrapExhaustedRateLimit(err)),
 			}
 		}
 		for _, msg := range resp.Messages {
@@ -1531,6 +1657,35 @@ func isDeletedParentSignal(err error) bool {
 	}
 	return apiErr.Code == slackapi.ErrCodeThreadNotFound ||
 		apiErr.Code == slackapi.ErrCodeMessageNotFound
+}
+
+// rateLimitRetries is the number of times the real client's request loop
+// retries a 429 before surfacing the error: pkg/slackapi's unexported
+// maxRetries. The collector owns no retry loop of its own (the package
+// doc's rate-limiting section), but FR-016 requires an exhausted 429 to
+// identify the retry count, so this package mirrors the budget the same
+// way notFoundResourceThread mirrors classifyError's literals —
+// restating an externally defined contract at its own boundary rather
+// than reaching into another package's internals. If pkg/slackapi's
+// budget ever changes, this mirror must change with it.
+const rateLimitRetries = 3
+
+// wrapExhaustedRateLimit enriches an exhausted rate-limit error with the
+// retry count the client burned (FR-016). The typed errors the walks
+// build already name the endpoint — ConversationError's and UserError's
+// Op is the Slack method — but the *slackapi.RateLimitError the client
+// surfaces once its retries run out carries only RetryAfter, so the
+// count is the half of the identification the collector must add. Any
+// other error passes through untouched. The %w wrap keeps the
+// RateLimitError recoverable through errors.As (IsRateLimitError's
+// contract) and the chain walk toward Run's auth fail-fast intact, and
+// the added text is static — count only, never credential material
+// (research.md Credential Hygiene NFR).
+func wrapExhaustedRateLimit(err error) error {
+	if !IsRateLimitError(err) {
+		return err
+	}
+	return fmt.Errorf("exhausted %d rate-limit retries: %w", rateLimitRetries, err)
 }
 
 // buildMessageRecord maps one observed Slack message onto its complete
