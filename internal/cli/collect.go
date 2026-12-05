@@ -507,15 +507,15 @@ func (e *rawTreeEmitter) Emit(ctx context.Context, r *rawrecord.MessageRecord) e
 	return nil
 }
 
-func hasTraversalSegments(p string) bool {
-	for _, seg := range strings.Split(p, string(filepath.Separator)) {
-		if seg == ".." {
-			return true
-		}
-	}
-	return false
-}
-
+// rejectSymlinkComponents reports an error when any component of path below
+// root is a symbolic link. MkdirAll and OpenFile both follow symlinks, so
+// without this walk a link planted anywhere inside the raw tree — an
+// intermediate team or day directory, or the day file itself — would redirect
+// the emitter's appends outside the config root (SC-004). Components that do
+// not exist yet are fine: they are created by the caller after this check.
+// The config root itself is deliberately not checked: a user who points
+// --config at a symlinked directory chose that root, exactly as the state
+// store's constructor allows.
 func rejectSymlinkComponents(root, path string) error {
 	rel, err := filepath.Rel(root, path)
 	if err != nil {
