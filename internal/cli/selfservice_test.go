@@ -20,6 +20,7 @@ import (
 	"github.com/charmbracelet/huh"
 	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/config"
+	"github.com/jflowers/get-out/pkg/ollama"
 	"github.com/jflowers/get-out/pkg/secrets"
 	"github.com/jflowers/get-out/pkg/slackapi"
 	"github.com/spf13/cobra"
@@ -1829,6 +1830,294 @@ func TestRunDoctor(t *testing.T) {
 
 			// The summary line reflects the counted results (formatDoctorSummary
 			// contract at the orchestration level).
+			wantSummary := fmt.Sprintf("  %d passed · %d warnings · %d failures", d.passCount, d.warnCount, d.failCount)
+			if !strings.Contains(out, wantSummary) {
+				t.Errorf("output missing summary %q\noutput: %s", wantSummary, out)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// T023: doctor harness — collector-only matrix through runDoctorChecks
+// ---------------------------------------------------------------------------
+
+// fakeOllamaClient is the canned ollamaClient stand-in: recorded Ping and
+// ModelAvailable calls with fixed outcomes.
+type fakeOllamaClient struct {
+	pingErr  error
+	modelOK  bool
+	modelErr error
+	pings    int
+	models   int
+}
+
+// Ping records the call and returns the canned outcome.
+func (c *fakeOllamaClient) Ping(ctx context.Context) error {
+	c.pings++
+	return c.pingErr
+}
+
+// ModelAvailable records the call and returns the canned outcome.
+func (c *fakeOllamaClient) ModelAvailable(ctx context.Context) (bool, error) {
+	c.models++
+	return c.modelOK, c.modelErr
+}
+
+// withNewOllamaClient installs f as the newOllamaClient seam for the test's
+// duration and restores the production factory via t.Cleanup.
+func withNewOllamaClient(t *testing.T, f func(endpoint, model string, opts ...ollama.Option) ollamaClient) {
+	t.Helper()
+	orig := newOllamaClient
+	newOllamaClient = f
+	t.Cleanup(func() { newOllamaClient = orig })
+}
+
+// TestRunDoctorCollectorMatrix drives the full doctor battery (FR-007
+// orchestration + FR-008's collector suite) on collector-role configs with
+// every injectable seam faked: chromeConnect/slackValidateAuth for the
+// browser checks, newOllamaClient for the sensitivity filter, dialFunc for
+// SSH, and httpClient for ingest health. Chrome reachability itself rides
+// an httptest server (checkChrome keeps its own inline client by design),
+// so no probe leaves the machine. The baseline fixtures (conversations.json
+// with one conversation, people.json, no checkpoint) pin the baseline at
+// exactly 4 passes and 0 warns/fails, making every case's counts exact.
+//
+// runDoctor's exit contract (exit 1 when failCount > 0) is asserted at the
+// decision variable — the command wrapper is a thin os.Exit shell around
+// runDoctorChecks, the same note TestRunDoctor carries.
+func TestRunDoctorCollectorMatrix(t *testing.T) {
+	// Sentinel credentials proving FR-011 at the battery level: the full
+	// collector run never prints the token or the cookie.
+	const (
+		tokenValue  = "xoxc-matrix-secret"
+		cookieValue = "d-matrix-secret"
+	)
+
+	tests := []struct {
+		name           string
+		settingsJSON   string
+		chromeUp       bool   // serve HTTP on the Chrome debug port vs closed port 1
+		wantPass       int    // exact pass/warn/fail counts per §2.5
+		wantWarn       int    //
+		wantFail       int    //
+		wantOllamaPing int    // expected calls into the fake Ollama client
+		wantIngestGet  int    // expected calls into the fake ingest getter
+		wantDialed     string // expected dialFunc address (SSH target resolution)
+		wantOutput     []string
+		notOutput      []string
+	}{
+		{
+			// All six collector checks pass (Ollama enabled → C4 emits its
+			// reachability and model rows; the other checks one row each).
+			name:         "all collector checks pass with ollama enabled",
+			settingsJSON: `{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": true}}`,
+			chromeUp:     true,
+			wantPass:     11, // 4 baseline + Chrome, Slack tab, token, Ollama, model, SSH, ingest
+			wantWarn:     0,
+			wantFail:     0,
+			wantDialed:   "lap1:22",
+			wantOllamaPing: 1,
+			wantIngestGet:  1,
+			wantOutput: []string{
+				"Chrome reachable on port",
+				"Slack tab found (1 tab(s))",
+				"Slack token: valid (team get-out, user op)",
+				"Ollama: OK (http://localhost:11434)",
+				"Sensitivity model: OK (granite-guardian:8b)",
+				"SSH: lap1 reachable",
+				"Ingest: healthy at https://lap1.example:8765/healthz",
+			},
+			notOutput: []string{"── Collector ──", "No role configured"},
+		},
+		{
+			// Chrome down: C2/C3 are skipped as warns — never fails, never
+			// passes — and the token check is skipped with them; the
+			// Chrome failure is the suite's only fail, so runDoctor's exit
+			// condition (failCount > 0) holds.
+			name:         "chrome down skips slack tab and token as warns",
+			settingsJSON: `{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": true}}`,
+			chromeUp:     false,
+			wantPass:     8, // 4 baseline + Ollama, model, SSH, ingest
+			wantWarn:     2, // Slack tab skipped, Slack token skipped
+			wantFail:     1, // Chrome unreachable
+			wantDialed:   "lap1:22",
+			wantOllamaPing: 1,
+			wantIngestGet:  1,
+			wantOutput: []string{
+				"Chrome not reachable on port 1",
+				"Slack tab check skipped (Chrome not reachable)",
+				"Slack token check skipped (Chrome not reachable)",
+			},
+			notOutput: []string{"Slack tab found", "Slack token: valid", "── Collector ──"},
+		},
+		{
+			// Edge Case 5 (FR-010): ollama.enabled == false → no Ollama or
+			// model rows at all and the Ollama seam is never reached.
+			name:         "ollama disabled emits no ollama rows",
+			settingsJSON: `{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": false}}`,
+			chromeUp:     true,
+			wantPass:     9, // 4 baseline + Chrome, Slack tab, token, SSH, ingest
+			wantWarn:     0,
+			wantFail:     0,
+			wantDialed:   "lap1:22",
+			wantOllamaPing: 0,
+			wantIngestGet:  1,
+			notOutput:      []string{"Ollama:", "Sensitivity model:", "── Collector ──"},
+		},
+		{
+			// Edge Case 6 + the unset-ingest contract: `collector: {}`
+			// loads with sshTarget defaulted to lap1 (no ollama section at
+			// all — the MISSING half of Edge Case 5) and the empty
+			// ingestEndpoint warns, never fails.
+			name:         "empty collector section defaults ssh target and warns on unset ingest",
+			settingsJSON: `{"collector": {}}`,
+			chromeUp:     true,
+			wantPass:     8, // 4 baseline + Chrome, Slack tab, token, SSH
+			wantWarn:     1, // no ingestEndpoint configured
+			wantFail:     0,
+			wantDialed:     "lap1:22",
+			wantOllamaPing: 0,
+			wantIngestGet:  0,
+			wantOutput: []string{
+				"SSH: lap1 reachable",
+				"Ingest: no ingestEndpoint configured",
+			},
+			notOutput: []string{"── Collector ──", "No role configured", "Ollama:"},
+		},
+		{
+			// Dual-role config (collector + server sections): the collector
+			// suite renders its `── Collector ──` label (T006's section
+			// contract; the server suite itself lands with Phase 5).
+			name:         "dual role config labels the collector suite",
+			settingsJSON: `{"collector": {}, "server": {}}`,
+			chromeUp:     true,
+			wantPass:     8, // 4 baseline + Chrome, Slack tab, token, SSH
+			wantWarn:     1, // no ingestEndpoint configured
+			wantFail:     0,
+			wantDialed:     "lap1:22",
+			wantOllamaPing: 0,
+			wantIngestGet:  0,
+			wantOutput:     []string{"── Collector ──"},
+			notOutput:      []string{"No role configured"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// t.TempDir() is 0755 here; runInit creates the real config dir
+			// 0700, so normalize to the steady state the counts assume.
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]string{
+				"settings.json": tt.settingsJSON,
+				// One valid conversation and a people.json pin the baseline
+				// at 4 passes (config dir, conversations, people,
+				// collector-state first run) with no warnings.
+				"conversations.json": `{"conversations":[{"id":"C123ABCDEFG","name":"general","type":"channel","mode":"browser","export":true}]}`,
+				"people.json":        `{"people":[]}`,
+			}
+			for name, content := range files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			withConfigDir(t, dir)
+
+			// Chrome reachability: an httptest server answers the debug
+			// port when the case wants Chrome up; closed port 1 gives the
+			// deterministic refusal when down.
+			if tt.chromeUp {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer srv.Close()
+				withChromePort(t, srv.Listener.Addr().(*net.TCPAddr).Port)
+			} else {
+				withChromePort(t, 1)
+			}
+
+			origStore, origBackend := secretStore, secretBackend
+			secretStore = newFakeSecretStore()
+			secretBackend = secrets.BackendFile
+			t.Cleanup(func() { secretStore, secretBackend = origStore, origBackend })
+
+			// Every collector seam faked: no live Chrome, Slack, Ollama,
+			// SSH host, or ingest receiver.
+			withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
+				targets: []chrome.TargetInfo{slackTabTarget()},
+				creds:   &chrome.SlackCredentials{Token: tokenValue, Cookie: cookieValue, TeamID: "T000", TeamDomain: "get-out"},
+			}})
+			withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
+				return &slackapi.AuthTestResponse{OK: true, Team: "get-out", User: "op"}, nil
+			})
+			fakeOllama := &fakeOllamaClient{modelOK: true}
+			withNewOllamaClient(t, func(endpoint, model string, opts ...ollama.Option) ollamaClient {
+				return fakeOllama
+			})
+			var dialed string
+			withDialFunc(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {
+				dialed = addr
+				// net.Pipe's error is documented as always nil; the peer
+				// end is dropped because checkSSHReach only Close()s.
+				conn, _ := net.Pipe()
+				return conn, nil
+			})
+			fakeIngest := &fakeHTTPGetter{status: http.StatusOK}
+			withHTTPClient(t, fakeIngest)
+
+			var buf bytes.Buffer
+			home := t.TempDir()
+			d := runDoctorChecks(&buf, home, "linux")
+
+			if d.passCount != tt.wantPass {
+				t.Errorf("passCount = %d, want %d\noutput: %s", d.passCount, tt.wantPass, buf.String())
+			}
+			if d.warnCount != tt.wantWarn {
+				t.Errorf("warnCount = %d, want %d\noutput: %s", d.warnCount, tt.wantWarn, buf.String())
+			}
+			if d.failCount != tt.wantFail {
+				t.Errorf("failCount = %d, want %d\noutput: %s", d.failCount, tt.wantFail, buf.String())
+			}
+			// The exit contract rides the decision variable: runDoctor
+			// exits 1 exactly when failCount > 0 (asserted on the one
+			// failing case; the passing cases assert failCount == 0 above).
+			if tt.wantFail > 0 && d.failCount <= 0 {
+				t.Errorf("failCount = %d; runDoctor would not exit 1 on a failing battery", d.failCount)
+			}
+
+			out := buf.String()
+			for _, sub := range tt.wantOutput {
+				if !strings.Contains(out, sub) {
+					t.Errorf("output missing %q\noutput: %s", sub, out)
+				}
+			}
+			for _, sub := range tt.notOutput {
+				if strings.Contains(out, sub) {
+					t.Errorf("output must not contain %q\noutput: %s", sub, out)
+				}
+			}
+
+			if tt.wantDialed != "" && dialed != tt.wantDialed {
+				t.Errorf("SSH dialed %q; want %q", dialed, tt.wantDialed)
+			}
+			if fakeOllama.pings != tt.wantOllamaPing {
+				t.Errorf("Ollama seam reached %d time(s), want %d (FR-010 gating)", fakeOllama.pings, tt.wantOllamaPing)
+			}
+			if fakeIngest.calls != tt.wantIngestGet {
+				t.Errorf("ingest seam reached %d time(s), want %d", fakeIngest.calls, tt.wantIngestGet)
+			}
+
+			// FR-011: the token and cookie values never print.
+			for _, secret := range []string{tokenValue, cookieValue} {
+				if strings.Contains(out, secret) {
+					t.Errorf("output leaked %q\noutput: %s", secret, out)
+				}
+			}
+
+			// The summary line reflects the counted results.
 			wantSummary := fmt.Sprintf("  %d passed · %d warnings · %d failures", d.passCount, d.warnCount, d.failCount)
 			if !strings.Contains(out, wantSummary) {
 				t.Errorf("output missing summary %q\noutput: %s", wantSummary, out)
