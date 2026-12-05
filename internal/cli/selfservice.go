@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -492,6 +493,88 @@ func mergeSettings(existing *config.Settings, role string, newSection any) (*con
 		return nil, fmt.Errorf("invalid merged settings: %w", err)
 	}
 	return &merged, nil
+}
+
+// ---------------------------------------------------------------------------
+// T018: atomic settings write
+// ---------------------------------------------------------------------------
+
+// atomicWriteSettings persists s to path atomically (T018, FR-006,
+// contracts/cli.md §1.7, research.md Decision 7): json.MarshalIndent with a
+// two-space indent renders the merged Settings, the bytes land in a temp
+// file beside the target with mode 0600, and os.Rename moves it into place.
+// The temp file is created in the same directory as the target — same
+// directory means same filesystem, which is what makes the rename an atomic
+// replace — so a crash, ENOSPC, or permission error can never truncate or
+// half-write settings.json: the target is never opened for writing (the
+// same durability pattern FileStateStore.Save applies to the checkpoint).
+// Any failure after the temp file exists removes it before returning, so no
+// artifact of an aborted write lingers (the T012 atomicity contract).
+//
+// The config directory is pre-checked with os.Stat before any write is
+// attempted (research.md Decision 7's writability edge case): a config path
+// occupied by something other than a directory, or a directory that cannot
+// even be stat'd (an unreadable parent), fails with an error naming the
+// path before a single byte is written, and a missing config dir is created
+// with 0700 — the same mode scaffoldConfigDir uses. A present-but-
+// not-writable directory surfaces at the temp-file write, naming the path,
+// with the existing settings.json left untouched.
+//
+// Only the struct-constructed s is marshaled — never bytes copied from an
+// existing settings.json. config.Settings carries no slackBotToken field
+// (the typed field was removed in #20; the loader reports the raw key as
+// stale), so a legacy plaintext slackBotToken cannot survive into the
+// written file (edge case, contracts/cli.md §4.4).
+func atomicWriteSettings(path string, s *config.Settings) error {
+	if s == nil {
+		// json.MarshalIndent renders a nil *Settings as "null" — a file
+		// LoadSettings would silently load as defaults — so refuse the
+		// write rather than persist an empty document over real settings
+		// (the same refusal FileStateStore.Save makes for a nil state).
+		return fmt.Errorf("cannot write %s: settings is nil — pass mergeSettings' validated result, never a nil *Settings (FR-004)", path)
+	}
+
+	// Writability pre-check: scaffoldConfigDir's stat-first shape, so the
+	// failures Stat can see — a config path occupied by a regular file, a
+	// parent that cannot be traversed — error here, naming the path,
+	// before any write is attempted (no truncated file on the edge case).
+	configDir := filepath.Dir(path)
+	info, err := os.Stat(configDir)
+	if err == nil && !info.IsDir() {
+		return fmt.Errorf("cannot write %s: config path %s exists but is not a directory", path, configDir)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("cannot write %s: failed to stat config dir %s: %w", path, configDir, err)
+	}
+	// Missing config dir: create it with 0700. MkdirAll is a no-op when
+	// the directory already exists (it never re-chmods), so this also
+	// closes the race where the dir vanishes between Stat and the write.
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		return fmt.Errorf("cannot write %s: failed to create config dir %s: %w", path, configDir, err)
+	}
+
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return fmt.Errorf("cannot write %s: failed to marshal settings: %w", path, err)
+	}
+
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		// WriteFile may have created a partial temp file before failing
+		// (ENOSPC mid-write, EACCES on a read-only config dir). The temp
+		// file is exclusively this call's — removing it cannot touch
+		// anything else — and the target was never opened, so the
+		// existing settings.json cannot have been truncated.
+		os.Remove(tmp)
+		return fmt.Errorf("cannot write %s: failed to write temp file %s: %w", path, tmp, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		// The rename error outranks the removal's; a leftover temp file
+		// would only fail the next run's write, never corrupt the target.
+		os.Remove(tmp)
+		return fmt.Errorf("cannot write %s: failed to rename %s into place: %w", path, tmp, err)
+	}
+	return nil
 }
 
 func runInit(cmd *cobra.Command, args []string) error {
