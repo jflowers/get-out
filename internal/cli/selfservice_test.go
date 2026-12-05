@@ -1483,6 +1483,252 @@ func TestRunInit_NewCollectorWritesCollectorSection(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// T010 (specs/007-v2-cli-roles): US1 add-server-to-existing-collector merge
+// through the real cobra command path — two invocations, merged sections
+// ---------------------------------------------------------------------------
+
+// sectionRaw extracts the raw JSON bytes of a top-level key from a
+// settings.json document, failing the test when the document is not valid
+// JSON. It returns nil when the key is absent, so merge tests distinguish a
+// dropped section (nil) from a preserved one (non-nil) before comparing
+// bytes.
+func sectionRaw(t *testing.T, data []byte, key string) json.RawMessage {
+	t.Helper()
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		t.Fatalf("settings.json is not valid JSON: %v\ncontent: %s", err, data)
+	}
+	return keys[key]
+}
+
+// TestRunInit_AddServerToExistingCollectorMergesSections covers the US1
+// merge path (spec.md US1 scenario 4, FR-004, contracts/cli.md §1.5 and
+// §5.2): given a settings.json holding a valid collector section written by
+// a prior `get-out init --role collector` (the two-invocation dual-role flow
+// the spec Clarifications and quickstart §§1-2 prescribe), a non-interactive
+// `get-out init --role server` on the same config dir must merge sections,
+// not replace the file — the existing collector section preserved
+// byte-equal, the new server section carrying exactly the supplied flags
+// (contract defaults when omitted), both roles present, and the merged file
+// passing Settings.Validate on a LoadSettings round-trip.
+//
+// TDD red phase (research.md Decision 8): these cases define the contract
+// the T013-T022 implementation must satisfy. They are EXPECTED TO FAIL until
+// the init flags and role-aware merge path land — the failure is the red
+// signal, and the cases must never be weakened, skipped, or deleted to force
+// green.
+func TestRunInit_AddServerToExistingCollectorMergesSections(t *testing.T) {
+	tests := []struct {
+		// name identifies the case in test output.
+		name string
+		// slackWorkspaceURL seeds run 1 via --slack-workspace-url and is the
+		// expected merged value: run 2 omits the flag in the preservation
+		// cases and re-passes it unchanged in the repass case. Every case
+		// uses a non-default workspace URL so a merge that dropped the key
+		// cannot hide behind LoadSettings re-defaulting an empty value to
+		// https://app.slack.com.
+		slackWorkspaceURL string
+		// ingestEndpoint seeds run 1's collector section via
+		// --ingest-endpoint (FR-002); every case uses a valid HTTPS URL per
+		// the #20 validator.
+		ingestEndpoint string
+		// sshTarget seeds run 1's collector section via --ssh-target. The
+		// merge cases always pass it explicitly — mirroring quickstart §1's
+		// non-interactive invocation — so byte-equality isolates the merge
+		// contract from the omitted-flag default question T009's round-trip
+		// cases own.
+		sshTarget string
+		// dataDir names a directory under the case's config dir passed to
+		// run 2 via --data-dir; empty omits the flag so the contracts/cli.md
+		// §1.2 default applies.
+		dataDir string
+		// ingestBind is passed to run 2 via --ingest-bind; empty omits the
+		// flag so the §1.2 loopback default applies.
+		ingestBind string
+		// mcpConfig names a file under the case's config dir passed to run 2
+		// via --mcp-config; empty omits the flag (MCP not configured). The
+		// file is intentionally not created — init validates traversal only
+		// (contracts/cli.md §1.6); existence is doctor's S4 concern.
+		mcpConfig string
+		// repassWorkspaceURL passes --slack-workspace-url again in run 2 —
+		// the common field is accepted for either role (§1.2) without
+		// disturbing the inactive collector section.
+		repassWorkspaceURL bool
+	}{
+		{
+			name:              "explicit data dir and loopback bind",
+			slackWorkspaceURL: "https://myteam.slack.com",
+			ingestEndpoint:    "https://ingest.example.invalid",
+			sshTarget:         "lap1",
+			dataDir:           "data",
+			ingestBind:        "127.0.0.1:8080",
+		},
+		{
+			name:              "omitted data dir and bind keep contract defaults",
+			slackWorkspaceURL: "https://acme.slack.com",
+			ingestEndpoint:    "https://lap1.example.invalid:8443/ingest",
+			sshTarget:         "jay@lap1:2222",
+		},
+		{
+			name:               "mcp config path and alternate loopback bind round-trip",
+			slackWorkspaceURL:  "https://ops.slack.com",
+			ingestEndpoint:     "https://ingest.acme.invalid",
+			sshTarget:          "archive-1.example.com",
+			dataDir:            "data",
+			ingestBind:         "localhost:8765",
+			mcpConfig:          "mcp.json",
+			repassWorkspaceURL: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// No t.Parallel: the case drives package-level cobra/flag state
+			// (configDir, noKeyring, rootCmd args) restored via t.Cleanup —
+			// the same sequential discipline withConfigDir follows.
+			dir := t.TempDir()
+			settingsPath := filepath.Join(dir, "settings.json")
+
+			// Run 1 seeds the collector role with every flag explicit, the
+			// exact shape of quickstart §1's non-interactive invocation, so
+			// the "existing collector" under test is precisely the file init
+			// itself writes.
+			stateDir := filepath.Join(dir, "state")
+			collectorArgs := []string{
+				"--role", "collector",
+				"--slack-workspace-url", tt.slackWorkspaceURL,
+				"--ingest-endpoint", tt.ingestEndpoint,
+				"--ssh-target", tt.sshTarget,
+				"--state-dir", stateDir,
+			}
+			if err := executeInitCommand(t, dir, collectorArgs...); err != nil {
+				t.Fatalf("run 1 (init --role collector) failed: %v", err)
+			}
+
+			// contracts/cli.md §5.2 Given: settings.json with a valid
+			// collector section and no server section yet.
+			before, err := os.ReadFile(settingsPath)
+			if err != nil {
+				t.Fatalf("run 1 did not create settings.json: %v", err)
+			}
+			if sectionRaw(t, before, "collector") == nil {
+				t.Fatalf("run 1 wrote settings.json without a collector section:\n%s", before)
+			}
+			if sectionRaw(t, before, "server") != nil {
+				t.Fatalf("run 1 wrote a server section; a collector-only init must leave the server role absent (spec.md US1 scenario 3):\n%s", before)
+			}
+
+			// Run 2 adds the server role to the same config dir — the
+			// quickstart §2 dual-role flow (two invocations, merged
+			// sections).
+			serverArgs := []string{"--role", "server"}
+			wantData := config.DefaultServerDataDir
+			if tt.dataDir != "" {
+				wantData = filepath.Join(dir, tt.dataDir)
+				serverArgs = append(serverArgs, "--data-dir", wantData)
+			}
+			wantBind := config.DefaultServerIngestBind
+			if tt.ingestBind != "" {
+				wantBind = tt.ingestBind
+				serverArgs = append(serverArgs, "--ingest-bind", tt.ingestBind)
+			}
+			wantMCP := ""
+			if tt.mcpConfig != "" {
+				wantMCP = filepath.Join(dir, tt.mcpConfig)
+				serverArgs = append(serverArgs, "--mcp-config", wantMCP)
+			}
+			if tt.repassWorkspaceURL {
+				serverArgs = append(serverArgs, "--slack-workspace-url", tt.slackWorkspaceURL)
+			}
+			if err := executeInitCommand(t, dir, serverArgs...); err != nil {
+				t.Fatalf("run 2 (init --role server) failed to merge into the existing collector config: %v", err)
+			}
+
+			// Write contract (§1.7): the merged file exists with mode 0600.
+			info, err := os.Stat(settingsPath)
+			if err != nil {
+				t.Fatalf("settings.json disappeared across the server add: %v", err)
+			}
+			if got := info.Mode().Perm(); got != 0600 {
+				t.Errorf("merged settings.json mode = %04o, want 0600 (contracts/cli.md §1.7)", got)
+			}
+
+			// Both roles present (spec.md US1 scenario 4, FR-004): the raw
+			// document carries collector and server keys.
+			after, err := os.ReadFile(settingsPath)
+			if err != nil {
+				t.Fatalf("os.ReadFile(settings.json) error: %v", err)
+			}
+			collectorBefore := sectionRaw(t, before, "collector")
+			collectorAfter := sectionRaw(t, after, "collector")
+			if collectorAfter == nil {
+				t.Fatalf("merged settings.json dropped the collector section — the server add must merge, not replace (FR-004):\n%s", after)
+			}
+			if sectionRaw(t, after, "server") == nil {
+				t.Fatalf("merged settings.json has no server section (spec.md US1 scenario 4):\n%s", after)
+			}
+
+			// FR-004 byte-equal preservation: the collector section is
+			// byte-equal to the one run 1 wrote — the contracts/cli.md §1.5
+			// "inactive section pointer preserved byte-equal" rule, checked
+			// on the raw JSON so any reformat, reorder, or value change in
+			// the inactive section fails.
+			if string(collectorBefore) != string(collectorAfter) {
+				t.Errorf("collector section changed across the server add — the inactive section must be preserved byte-equal (FR-004):\nbefore: %s\nafter:  %s", collectorBefore, collectorAfter)
+			}
+
+			// Round-trip contract: the merged file reloads through the same
+			// loader the rest of the CLI uses and passes Settings.Validate
+			// (FR-004 — init must validate the merged Settings before
+			// writing).
+			result, err := config.LoadSettings(settingsPath)
+			if err != nil {
+				t.Fatalf("LoadSettings round-trip on the merged file failed: %v", err)
+			}
+			if err := result.Settings.Validate(); err != nil {
+				t.Errorf("merged settings failed Settings.Validate: %v", err)
+			}
+			if result.Collector == nil {
+				t.Fatal("round-tripped merged settings have no collector section")
+			}
+			if result.Server == nil {
+				t.Fatal("round-tripped merged settings have no server section")
+			}
+
+			// Collector values unchanged — the value-level view of the
+			// byte-equal check, with per-field diagnostics.
+			if got := result.Collector.IngestEndpoint; got != tt.ingestEndpoint {
+				t.Errorf("collector.ingestEndpoint = %q after the merge, want %q", got, tt.ingestEndpoint)
+			}
+			if got := result.Collector.SSHTarget; got != tt.sshTarget {
+				t.Errorf("collector.sshTarget = %q after the merge, want %q", got, tt.sshTarget)
+			}
+			if got := result.Collector.StateDir; got != stateDir {
+				t.Errorf("collector.stateDir = %q after the merge, want %q", got, stateDir)
+			}
+
+			// Server values carry exactly the supplied flags, with the
+			// contracts/cli.md §1.2 defaults when omitted.
+			if got := result.Server.DataDir; got != wantData {
+				t.Errorf("server.dataDir = %q, want %q", got, wantData)
+			}
+			if got := result.Server.IngestBind; got != wantBind {
+				t.Errorf("server.ingestBind = %q, want %q", got, wantBind)
+			}
+			if got := result.Server.MCPAccessConfig; got != wantMCP {
+				t.Errorf("server.mcpAccessConfig = %q, want %q", got, wantMCP)
+			}
+
+			// The common field survives the merge: preserved from run 1 when
+			// the flag is omitted, honored unchanged when re-passed.
+			if got := result.SlackWorkspaceURL; got != tt.slackWorkspaceURL {
+				t.Errorf("slackWorkspaceUrl = %q after the merge, want %q", got, tt.slackWorkspaceURL)
+			}
+		})
+	}
+}
+
 // TestCheckChrome_Reachable covers checkChrome's passing path: a live HTTP
 // server on 127.0.0.1 counts as a reachable Chrome debug port.
 func TestCheckChrome_Reachable(t *testing.T) {
