@@ -471,6 +471,20 @@ type Collector struct {
 	// New performs no I/O.
 	store StateStore
 
+	// now is the clock Run draws its observation instant from — the
+	// instant every record this run stamps CollectedAt and every
+	// promoted checkpoint records LastSeenAt. The clock is injected
+	// rather than read from the wall inside Run because SC-005's
+	// revision contract — the edited message's next-run record carries
+	// "a newer collected_at than the prior record for that ts" — is
+	// only deterministically testable with a controlled clock:
+	// collected_at is RFC 3339 at second granularity, so back-to-back
+	// wall-clock runs inside one test land in the same second and are
+	// indistinguishable. New wires time.Now without reading it (the
+	// constructor stays pure); tests assign a fixed instant through the
+	// field, the same unexported injection pattern store follows.
+	now func() time.Time
+
 	// redactor is nil when redaction is unconfigured (FR-011).
 	redactor Redactor
 
@@ -581,6 +595,7 @@ func New(opts Options) (*Collector, error) {
 		redactor:    opts.Redactor,
 		teamID:      opts.TeamID,
 		configDir:   opts.ConfigDir,
+		now:         time.Now,
 	}, nil
 }
 
@@ -728,7 +743,10 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 	if err != nil {
 		return nil, fmt.Errorf("collector: resolving the collector host: %w", err)
 	}
-	observedAt := time.Now().UTC()
+	// observedAt is the run's single observation instant, drawn from the
+	// injected clock (the now field) so the SC-005 revision contract's
+	// newer-collected_at clause stays deterministically testable.
+	observedAt := c.now().UTC()
 	// collectedAt is the RFC 3339 instant every record this run carries —
 	// buildMessageRecord stamps the same value — and the LastSeenAt the
 	// promoted checkpoints record: one formatting decision, one string.

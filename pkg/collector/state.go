@@ -247,11 +247,19 @@ func (s *CollectorState) Validate() error {
 // s — the promote-after-success half of the staging pattern (FR-013,
 // research.md Decision 8). lastSeenTS is the candidate a completed walk
 // reported: the greatest ts the conversation's history pages and threads
-// fully emitted, which the walk only reports when it moved past the
-// stored checkpoint, so the assignment never moves LastSeenTS backward
-// (data-model validation rules). lastSeenAt is the run's collected_at —
-// the instant of the records that moved the checkpoint — stamped into
-// the entry's LastSeenAt diagnostics field.
+// fully emitted. The merge enforces the data-model validation rule
+// "LastSeenTS must not move backward — staging compares and only
+// promotes the greatest seen in the run" at this boundary: the candidate
+// advances the entry only when strictly greater than the stored value,
+// so a stale or out-of-order candidate cannot rewind the checkpoint.
+// The walk already reports only past-checkpoint candidates, which makes
+// the guard defense in depth — the same role the thread merge's >=
+// comparison plays below — rather than a second gate the walk depends
+// on. lastSeenAt is the run's collected_at — the instant of the records
+// that moved the checkpoint — stamped into the entry's LastSeenAt
+// diagnostics field, and only then: LastSeenAt documents itself as
+// recorded "when LastSeenTS last advanced", so it moves only with a
+// strictly greater ts.
 //
 // threads is the walk's staged thread map (FR-006/FR-007): each entry
 // carries a parent thread_ts and the greatest reply ts the walk emitted
@@ -275,7 +283,12 @@ func (s *CollectorState) promoteConversation(id, lastSeenTS, lastSeenAt string, 
 		entry = &ConversationState{}
 		s.Conversations[id] = entry
 	}
-	if lastSeenTS != "" {
+	// The never-backward guard. Slack ts strings are fixed-width, so
+	// lexicographic > is chronological comparison, and the empty stored
+	// value of a first promotion sorts below every candidate. An empty
+	// candidate — the thread-only walk — and an equal one are not
+	// advancements either, so both leave the entry untouched.
+	if lastSeenTS > entry.LastSeenTS {
 		entry.LastSeenTS = lastSeenTS
 		entry.LastSeenAt = lastSeenAt
 	}

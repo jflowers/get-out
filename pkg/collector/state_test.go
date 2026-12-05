@@ -795,6 +795,104 @@ func TestCollectorState_JSONRoundTrip(t *testing.T) {
 	}
 }
 
+// TestPromoteConversation_NeverMovesLastSeenTSBackward pins the
+// data-model validation rule "ConversationState.LastSeenTS must not
+// move backward — staging compares and only promotes the greatest seen
+// in the run" at the promotion boundary itself (T045): whatever
+// candidate a caller stages, the merge keeps the stored checkpoint at
+// the greatest ts it has ever accepted. The walks already report only
+// past-checkpoint candidates, so the guard is defense in depth — but it
+// is the guard, not the callers' convention, that upholds the
+// invariant, the same way the thread merge's >= comparison upholds it
+// for Threads. LastSeenAt follows the same discipline because it
+// documents itself as stamped "when LastSeenTS last advanced": no
+// advancement, no re-stamp.
+func TestPromoteConversation_NeverMovesLastSeenTSBackward(t *testing.T) {
+	state := &CollectorState{Conversations: make(map[string]*ConversationState)}
+
+	// First promotion: an entry with no checkpoint admits any candidate
+	// — the first successful emission creates it.
+	state.promoteConversation("C012ABC34D", "1712150400.000200", "2026-12-04T00:00:02Z", nil)
+	entry := state.Conversations["C012ABC34D"]
+	if entry == nil {
+		t.Fatal("promotion created no entry for C012ABC34D")
+	}
+	if got, want := entry.LastSeenTS, "1712150400.000200"; got != want {
+		t.Fatalf("first promotion LastSeenTS = %q, want %q", got, want)
+	}
+	if got, want := entry.LastSeenAt, "2026-12-04T00:00:02Z"; got != want {
+		t.Fatalf("first promotion LastSeenAt = %q, want %q", got, want)
+	}
+
+	// A lower candidate is rejected outright: the checkpoint did not
+	// advance, so neither LastSeenTS nor LastSeenAt moves.
+	state.promoteConversation("C012ABC34D", "1712150300.000100", "2026-12-04T00:00:03Z", nil)
+	if got, want := entry.LastSeenTS, "1712150400.000200"; got != want {
+		t.Errorf("LastSeenTS after lower candidate = %q, want %q (a stale candidate must not rewind the checkpoint)", got, want)
+	}
+	if got, want := entry.LastSeenAt, "2026-12-04T00:00:02Z"; got != want {
+		t.Errorf("LastSeenAt after lower candidate = %q, want %q (no advancement, no re-stamp)", got, want)
+	}
+
+	// An equal candidate is not an advancement either.
+	state.promoteConversation("C012ABC34D", "1712150400.000200", "2026-12-04T00:00:04Z", nil)
+	if got, want := entry.LastSeenTS, "1712150400.000200"; got != want {
+		t.Errorf("LastSeenTS after equal candidate = %q, want %q", got, want)
+	}
+	if got, want := entry.LastSeenAt, "2026-12-04T00:00:02Z"; got != want {
+		t.Errorf("LastSeenAt after equal candidate = %q, want %q (an equal ts is not an advancement)", got, want)
+	}
+
+	// A greater candidate advances the checkpoint and re-stamps.
+	state.promoteConversation("C012ABC34D", "1712150400.000300", "2026-12-04T00:00:05Z", nil)
+	if got, want := entry.LastSeenTS, "1712150400.000300"; got != want {
+		t.Errorf("LastSeenTS after greater candidate = %q, want %q", got, want)
+	}
+	if got, want := entry.LastSeenAt, "2026-12-04T00:00:05Z"; got != want {
+		t.Errorf("LastSeenAt after greater candidate = %q, want %q", got, want)
+	}
+
+	// Out-of-order promotions keep the greatest: after the .000300
+	// promotion above, a .000250 candidate leaves the checkpoint where
+	// the greater promotion put it.
+	state.promoteConversation("C012ABC34D", "1712150400.000250", "2026-12-04T00:00:06Z", nil)
+	if got, want := entry.LastSeenTS, "1712150400.000300"; got != want {
+		t.Errorf("LastSeenTS after out-of-order candidate = %q, want %q (promotion keeps the greatest seen in the run)", got, want)
+	}
+
+	// An empty candidate is the thread-only walk — a late reply that
+	// arrived before the stored checkpoint: the checkpoint stays
+	// untouched while the staged threads still merge.
+	state.promoteConversation("C012ABC34D", "", "2026-12-04T00:00:07Z", map[string]string{
+		"1712150200.000100": "1712150350.000100",
+	})
+	if got, want := entry.LastSeenTS, "1712150400.000300"; got != want {
+		t.Errorf("LastSeenTS after empty candidate = %q, want %q (a thread-only walk leaves the checkpoint)", got, want)
+	}
+	if got, want := entry.LastSeenAt, "2026-12-04T00:00:05Z"; got != want {
+		t.Errorf("LastSeenAt after empty candidate = %q, want %q", got, want)
+	}
+	if got, want := entry.Threads["1712150200.000100"], "1712150350.000100"; got != want {
+		t.Errorf("Threads[1712150200.000100] = %q, want %q (thread staging merges independently of the checkpoint)", got, want)
+	}
+
+	// The thread merge never moves backward either — the same rule for
+	// Threads entries: a lower staged value cannot rewind a thread's
+	// latest_reply.
+	state.promoteConversation("C012ABC34D", "", "2026-12-04T00:00:08Z", map[string]string{
+		"1712150200.000100": "1712150300.000100",
+	})
+	if got, want := entry.Threads["1712150200.000100"], "1712150350.000100"; got != want {
+		t.Errorf("Threads[1712150200.000100] after lower staged value = %q, want %q (threads never move backward)", got, want)
+	}
+
+	// Every merged value stayed well-formed, so the hardened state
+	// still passes the validation both JSON boundaries run.
+	if err := state.Validate(); err != nil {
+		t.Errorf("Validate() after promotions = %v, want nil", err)
+	}
+}
+
 func TestMemoryStateStore_LoadBeforeSaveReturnsFirstRunState(t *testing.T) {
 	// The double mirrors FileStateStore's missing-file branch exactly:
 	// before any save, Load returns the first-run state — a ready-to-use

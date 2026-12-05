@@ -4348,6 +4348,179 @@ func TestCollect_EditedBoundaryMessage_EmitsRevisionNotSkipped(t *testing.T) {
 	}
 }
 
+func TestCollect_EditedMessage_SecondRunEmitsRevisionWithNewerCollectedAt(t *testing.T) {
+	// SC-005 (T045): the edited-boundary test above pins one run's
+	// revision emission — distinct content_sha256, EditsEmitted, the
+	// dedup-key distinction — but the clause the spec adds on top, "a
+	// newer collected_at than the prior record for that ts" (spec.md
+	// SC-005; contracts/collector.md SC-005; the raw-record schema's
+	// revision semantics), needs two runs compared across a run
+	// boundary. It is only deterministically assertable with a
+	// controlled clock: buildMessageRecord formats RFC 3339 at second
+	// granularity, so two wall-clock runs inside one test land in the
+	// same second. The now seam (the Collector.now field this test
+	// injects) fixes run one at 10:00Z and run two an hour later,
+	// making both records' collected_at exactly assertable and their
+	// strict ordering provable rather than flaky.
+	opts := validOptions(t)
+	client := opts.Client.(*FakeSlackClient)
+
+	original := pageMessage("1712150400.000200", "the text as first collected")
+	edited := pageMessage("1712150400.000200", "the text after the edit")
+	edited.Edited = &slackapi.Edited{User: "U012ABC34D", TS: "1712150400.000250"}
+
+	// The fake serves one page per run — the idempotent re-run test's
+	// queue pattern, whose served-index counter spans both runs — with
+	// the second page carrying the workspace's post-edit state: the
+	// same message, same ts, changed text, edit metadata. The fake
+	// ignores oldest, so serving the boundary message to run two is
+	// exactly the re-observation the walk's edit exception (FR-017)
+	// exists to catch.
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{original}, false, ""),
+		historyPage([]slackapi.Message{edited}, false, ""),
+	}
+
+	firstInstant := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	secondInstant := firstInstant.Add(time.Hour)
+
+	firstEmitter := &FakeRecordEmitter{}
+	opts.Emitter = firstEmitter
+	store := &MemoryStateStore{}
+
+	// Run one is wired manually — New plus direct field injection —
+	// because both seams (store, now) are unexported, the sanctioned
+	// test path Run's documentation names.
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	c.store = store
+	c.now = func() time.Time { return firstInstant }
+	first, err := c.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run one Run() error = %v, want nil", err)
+	}
+
+	// Run one collected the original message and advanced the
+	// checkpoint past it.
+	firstResult := first.Conversations[0]
+	if firstResult.Err != nil {
+		t.Fatalf("run one conversation err = %v, want nil", firstResult.Err)
+	}
+	if got, want := firstResult.MessagesEmitted, 1; got != want {
+		t.Errorf("run one MessagesEmitted = %d, want %d", got, want)
+	}
+	if got, want := firstResult.NewLastSeenTS, "1712150400.000200"; got != want {
+		t.Errorf("run one NewLastSeenTS = %q, want %q", got, want)
+	}
+	if got, want := len(firstEmitter.Records), 1; got != want {
+		t.Fatalf("run one emitted %d records, want %d", got, want)
+	}
+	firstRecord := firstEmitter.Records[0]
+	if got, want := firstRecord.TS, "1712150400.000200"; got != want {
+		t.Errorf("run one record TS = %q, want %q", got, want)
+	}
+	if got, want := firstRecord.CollectedAt, "2026-12-04T10:00:00Z"; got != want {
+		t.Errorf("run one record CollectedAt = %q, want %q (the injected first instant, RFC 3339)", got, want)
+	}
+	originalRaw, err := json.Marshal(original)
+	if err != nil {
+		t.Fatalf("marshaling the pre-edit message: %v", err)
+	}
+	originalHash, err := rawrecord.ContentHash(originalRaw)
+	if err != nil {
+		t.Fatalf("hashing the pre-edit message: %v", err)
+	}
+	if got, want := firstRecord.ContentSHA256, originalHash; got != want {
+		t.Errorf("run one record ContentSHA256 = %s, want the hash of the pre-edit message %s", got, want)
+	}
+
+	// The promoted checkpoint's LastSeenAt is the same injected instant
+	// the run-one record carries — one formatting decision, one string
+	// (Run's collectedAt).
+	stateAfterFirst, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after run one: %v", err)
+	}
+	checkpoint := stateAfterFirst.Conversations["C012ABC34D"]
+	if checkpoint == nil || checkpoint.LastSeenTS != "1712150400.000200" {
+		t.Fatalf("checkpoint after run one = %+v, want LastSeenTS %q (promoted by run one's save)", checkpoint, "1712150400.000200")
+	}
+	if got, want := checkpoint.LastSeenAt, firstRecord.CollectedAt; got != want {
+		t.Errorf("checkpoint LastSeenAt after run one = %q, want the run-one record's CollectedAt %q (both stamp the run's single observation instant)", got, want)
+	}
+
+	// Run two: the launchd cadence's next invocation over the edited
+	// workspace — the same collector and store, with the emitter and
+	// clock swapped through the fields, and the clock advanced an hour
+	// so the revision's collected_at is a different, later second.
+	secondEmitter := &FakeRecordEmitter{}
+	c.emitter = secondEmitter
+	c.now = func() time.Time { return secondInstant }
+	second, err := c.Run(context.Background())
+	if err != nil {
+		t.Fatalf("run two Run() error = %v, want nil", err)
+	}
+
+	secondResult := second.Conversations[0]
+	if secondResult.Err != nil {
+		t.Fatalf("run two conversation err = %v, want nil", secondResult.Err)
+	}
+	if got, want := secondResult.EditsEmitted, 1; got != want {
+		t.Errorf("run two EditsEmitted = %d, want %d (the re-observed edit is a revision, not a skip)", got, want)
+	}
+	if got, want := secondResult.MessagesEmitted, 1; got != want {
+		t.Errorf("run two MessagesEmitted = %d, want %d (the revision is the run's only record)", got, want)
+	}
+	if got := secondResult.NewLastSeenTS; got != "" {
+		t.Errorf("run two NewLastSeenTS = %q, want empty (the revision keeps the original ts, which cannot move the checkpoint)", got)
+	}
+	if got, want := len(secondEmitter.Records), 1; got != want {
+		t.Fatalf("run two emitted %d records, want %d (only the revision)", got, want)
+	}
+	revision := secondEmitter.Records[0]
+
+	// SC-005, clause by clause. Same ts: the edit kept the original
+	// message's identity.
+	if got, want := revision.TS, firstRecord.TS; got != want {
+		t.Errorf("revision TS = %q, want the run-one record's %q (an edit keeps the original ts)", got, want)
+	}
+	// Different content_sha256: the revision's hash covers exactly the
+	// re-observed message, and differs from the pre-edit record's.
+	editedRaw, err := json.Marshal(edited)
+	if err != nil {
+		t.Fatalf("marshaling the edited message: %v", err)
+	}
+	wantHash, err := rawrecord.ContentHash(editedRaw)
+	if err != nil {
+		t.Fatalf("hashing the edited message: %v", err)
+	}
+	if got, want := revision.ContentSHA256, wantHash; got != want {
+		t.Errorf("revision ContentSHA256 = %s, want the hash of the edited message %s", got, want)
+	}
+	if got, want := revision.ContentSHA256, firstRecord.ContentSHA256; got == want {
+		t.Errorf("revision ContentSHA256 = run-one record's %s, want a different hash (changed text means changed content)", want)
+	}
+	// Newer collected_at: the exact injected instants, and strict
+	// ordering between them.
+	if got, want := revision.CollectedAt, "2026-12-04T11:00:00Z"; got != want {
+		t.Errorf("revision CollectedAt = %q, want %q (the injected second instant, RFC 3339)", got, want)
+	}
+	if revision.CollectedAt <= firstRecord.CollectedAt {
+		t.Errorf("revision CollectedAt = %q, want strictly newer than the run-one record's %q (SC-005)", revision.CollectedAt, firstRecord.CollectedAt)
+	}
+	// The dedup key distinguishes the two records: same conversation
+	// and ts, different content digest, so the composite differs and
+	// downstream dedup appends the revision rather than dropping it.
+	if rawrecord.DedupKey(revision) == rawrecord.DedupKey(firstRecord) {
+		t.Errorf("dedup keys both = %q, want distinct keys for the two records (SC-005)", rawrecord.DedupKey(revision))
+	}
+	if got, want := rawrecord.DedupKey(revision), "C012ABC34D/1712150400.000200/"+wantHash; got != want {
+		t.Errorf("revision dedup key = %q, want %q (conversation_id/ts/content_sha256)", got, want)
+	}
+}
+
 func TestCollect_AuthorlessDeletion_FailsConstruction(t *testing.T) {
 	// The raw-record schema requires a non-empty user on every complete
 	// record, and a deletion broadcast carries no author of its own —
