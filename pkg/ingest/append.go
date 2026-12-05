@@ -49,6 +49,13 @@ var (
 type appender struct {
 	root  string
 	locks *locks
+
+	// syncFile, when non-nil, replaces f.Sync as the day-file flush in
+	// appendFileDedup. It exists so same-package tests can count flushes
+	// and pin FR-008's one-fsync-per-file accounting without a
+	// package-level func var (CS-007); production leaves it nil and the
+	// flush is a plain f.Sync.
+	syncFile func(f *os.File) error
 }
 
 // newAppender returns an appender writing under the resolved archive root
@@ -209,7 +216,13 @@ func (a *appender) appendFileDedup(rel string, cands []recordCandidate) (map[int
 	// batch writes nothing and syncs nothing — the file is untouched
 	// (FR-010's "replay writes nothing the second time").
 	if appended > 0 {
-		if err := f.Sync(); err != nil {
+		var err error
+		if a.syncFile != nil {
+			err = a.syncFile(f)
+		} else {
+			err = f.Sync()
+		}
+		if err != nil {
 			_ = f.Close()
 			return outcomes, 0, fmt.Errorf("ingest: fsync day file %s: %w", rel, err)
 		}
