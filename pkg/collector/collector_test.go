@@ -2427,8 +2427,14 @@ func TestCollect_RateLimit_RepliesBurst_PacesThroughSharedLimiter_NoOpVsRealPaci
 
 	// The pacing proof, read against the shared limiter's own
 	// configuration: every paced gap observes the Tier-3 baseline for
-	// conversations.replies (less scheduling tolerance), while the NoOp
-	// gaps stay far under it.
+	// conversations.replies (less scheduling tolerance), and the
+	// differential below — the slowest unpaced gap still faster than the
+	// quickest paced one — is what separates the runs. The NoOp gaps get
+	// no absolute wall-clock bound of their own: unpaced round-trips on a
+	// shared CI runner are unbounded above (scheduler stalls, GC pauses
+	// under -race), while load only widens paced gaps, so the lower-bound
+	// and differential assertions stay load-safe where a fixed "<500ms"
+	// budget would flake spuriously.
 	tier3 := slackapi.DefaultTierIntervals()["conversations.replies"]
 	if got, want := len(pacedGaps), 2; got != want {
 		t.Fatalf("paced run conversations.replies gaps = %d, want %d (three fetches, two consecutive gaps)", got, want)
@@ -2440,11 +2446,6 @@ func TestCollect_RateLimit_RepliesBurst_PacesThroughSharedLimiter_NoOpVsRealPaci
 	}
 	if got, want := len(noOpGaps), 2; got != want {
 		t.Fatalf("no-op run conversations.replies gaps = %d, want %d (three fetches, two consecutive gaps)", got, want)
-	}
-	for i, gap := range noOpGaps {
-		if gap >= 500*time.Millisecond {
-			t.Errorf("no-op run replies gap %d = %v, want under 500ms (nothing paces the fetches)", i, gap)
-		}
 	}
 	if slices.Max(noOpGaps) >= slices.Min(pacedGaps) {
 		t.Errorf("no-op run max gap %v >= paced run min gap %v; the shared limiter's pacing must separate the runs", slices.Max(noOpGaps), slices.Min(pacedGaps))
@@ -6722,6 +6723,14 @@ func TestCollect_BoundedMemory_FiftyThousandMessagesPeakHeapUnderBudget(t *testi
 	// production runtime's own garbage collection, not a hand-paced ideal.
 	// The race detector's shadow memory lives outside the Go heap, so
 	// running under -race does not distort HeapAlloc.
+	//
+	// This is the suite's heaviest single test, so -short skips it for fast
+	// local iteration (go test -short ./...); the full run stays the CI
+	// contract (go test -race -count=1 ./...), where the SC-001 budget is
+	// verified on every push.
+	if testing.Short() {
+		t.Skip("bounded-memory measurement skipped in -short mode (SC-001 budget verified by the full CI run)")
+	}
 	const (
 		wantMessages = 50_000
 		sc001Budget  = 32 << 20 // 32 MiB, the SC-001 peak-growth budget

@@ -1031,6 +1031,58 @@ func TestCheckOrphanedExportIndex(t *testing.T) {
 	}
 }
 
+// TestCheckOrphanedSkipsTraversalConfigDir pins the boundary consistency the
+// code review asked for (SC-004): both orphan checks warn and skip when the
+// --config value contains ".." traversal segments instead of stat-ing files
+// outside the intended root — the same rule the collector's loaders
+// (NewFileStateStore, LoadCollectionScope) and the collect command's raw tree
+// emitter enforce, so doctor never reports on paths collect would refuse.
+// Warnings only, per the doctor non-blocking contract; the secret-store half
+// of the Drive check is unaffected because it does not live under --config.
+func TestCheckOrphanedSkipsTraversalConfigDir(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(warn_ *int)
+	}{
+		{
+			name: "drive credentials",
+			run: func(warn_ *int) {
+				checkOrphanedDriveCredentials("../outside", newFakeSecretStore(), warn_)
+			},
+		},
+		{
+			name: "export index",
+			run: func(warn_ *int) {
+				checkOrphanedExportIndex("../outside", warn_)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var warnCount int
+			out := captureStdout(t, func() {
+				tt.run(&warnCount)
+			})
+
+			if warnCount != 1 {
+				t.Errorf("warnCount = %d, want 1 (the traversal skip warning)\noutput: %s", warnCount, out)
+			}
+			for _, sub := range []string{"traversal segments", "skipped", `Use a --config directory without ".." segments`} {
+				if !strings.Contains(out, sub) {
+					t.Errorf("output missing %q\noutput: %s", sub, out)
+				}
+			}
+			// The skip must not have stat'd anything outside the root: no
+			// orphan verdict of either kind appears.
+			for _, banned := range []string{"Orphaned Drive file", "export-index.json present"} {
+				if strings.Contains(out, banned) {
+					t.Errorf("output reports %q despite the traversal skip: doctor stat'd outside the intended root\noutput: %s", banned, out)
+				}
+			}
+		})
+	}
+}
+
 // TestCheckCollectorState covers T043's collector checkpoint health note: a
 // missing file is the healthy first-run state, a loadable file passes with
 // its conversation count, and corrupt files are detected through the same

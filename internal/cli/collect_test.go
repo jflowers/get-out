@@ -249,6 +249,80 @@ func TestRawTreeEmitter_SecondAppendStartsOnANewLine(t *testing.T) {
 	}
 }
 
+// TestRawTreeEmitter_RejectsSymlinkedPathComponents pins the raw tree's
+// symlink defense (SC-004, review iteration 1): Emit checks every component
+// of the day file's path below the config root with os.Lstat and refuses a
+// symbolic link anywhere on that chain — the day file itself or an
+// intermediate directory — instead of following it outside the root. MkdirAll
+// and OpenFile both follow links, so without the walk a planted symlink
+// would redirect the emitter's appends to an arbitrary file.
+func TestRawTreeEmitter_RejectsSymlinkedPathComponents(t *testing.T) {
+	victimDir := t.TempDir()
+	victim := filepath.Join(victimDir, "victim.jsonl")
+	const sentinel = "pre-existing victim contents\n"
+	if err := os.WriteFile(victim, []byte(sentinel), 0o600); err != nil {
+		t.Fatalf("writing victim %s: %v", victim, err)
+	}
+
+	tests := []struct {
+		name  string
+		plant func(t *testing.T, dir string)
+	}{
+		{
+			name: "day file itself is a symlink",
+			plant: func(t *testing.T, dir string) {
+				t.Helper()
+				dayDir := filepath.Join(dir, "raw", "T0123ABCD", "C123ABC45", "2024", "04")
+				if err := os.MkdirAll(dayDir, rawrecord.DirPerm); err != nil {
+					t.Fatalf("creating the day directory: %v", err)
+				}
+				if err := os.Symlink(victim, filepath.Join(dayDir, "03.jsonl")); err != nil {
+					t.Fatalf("planting the day-file symlink: %v", err)
+				}
+			},
+		},
+		{
+			name: "intermediate team directory is a symlink",
+			plant: func(t *testing.T, dir string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Join(dir, "raw"), rawrecord.DirPerm); err != nil {
+					t.Fatalf("creating the raw root: %v", err)
+				}
+				if err := os.Symlink(victimDir, filepath.Join(dir, "raw", "T0123ABCD")); err != nil {
+					t.Fatalf("planting the team-directory symlink: %v", err)
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tt.plant(t, dir)
+			e, err := newRawTreeEmitter(dir)
+			if err != nil {
+				t.Fatalf("newRawTreeEmitter(%q) failed: %v", dir, err)
+			}
+
+			record := fixtureRecord("T0123ABCD", "C123ABC45", "1712150400.000100")
+			if err := e.Emit(context.Background(), record); err == nil {
+				t.Fatal("Emit() = nil error despite a symlink on the day file's path, want a rejection")
+			} else if msg := err.Error(); !strings.Contains(msg, "symbolic link") {
+				t.Errorf("Emit() error = %q, want it to name the symlink", msg)
+			}
+
+			// Nothing was written through the link: the victim keeps
+			// its contents byte for byte.
+			got, readErr := os.ReadFile(victim)
+			if readErr != nil {
+				t.Fatalf("reading victim %s: %v", victim, readErr)
+			}
+			if string(got) != sentinel {
+				t.Errorf("victim contents = %q, want unchanged %q: Emit wrote through the symlink", got, sentinel)
+			}
+		})
+	}
+}
+
 func TestRawTreeEmitter_RejectsInvalidRecords(t *testing.T) {
 	dir := t.TempDir()
 	e, err := newRawTreeEmitter(dir)

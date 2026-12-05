@@ -413,12 +413,24 @@ func checkConfigDir(dir string, backend secrets.Backend, pass_, warn_, fail_ *in
 // permit) — the user SHOULD delete them manually; nothing is auto-deleted.
 // Extracted from runDoctor so the P0 orphan-warning contract (warn output and
 // warnCount increments) is testable without running the full doctor flow.
+//
+// The file half of the check applies the same boundary the collector's
+// loaders do: a --config value containing ".." traversal segments is warned
+// on and skipped rather than stat'd, so doctor never reports on files
+// outside the root collect would refuse (SC-004 consistency; the secret
+// store is not under the config dir and is checked either way).
 func checkOrphanedDriveCredentials(dir string, store secrets.SecretStore, warn_ *int) {
-	for _, orphan := range []string{"credentials.json", "token.json"} {
-		if _, err := os.Stat(filepath.Join(dir, orphan)); err == nil {
-			warn(fmt.Sprintf("Orphaned Drive file present: %s (SHOULD be deleted manually)", orphan))
-			hint(fmt.Sprintf("Run: rm %s", filepath.Join(dir, orphan)))
-			*warn_++
+	if hasTraversalSegments(dir) {
+		warn(fmt.Sprintf("Config directory %q contains \"..\" traversal segments — orphaned Drive file check skipped (collect rejects the same value)", dir))
+		hint(`Use a --config directory without ".." segments`)
+		*warn_++
+	} else {
+		for _, orphan := range []string{"credentials.json", "token.json"} {
+			if _, err := os.Stat(filepath.Join(dir, orphan)); err == nil {
+				warn(fmt.Sprintf("Orphaned Drive file present: %s (SHOULD be deleted manually)", orphan))
+				hint(fmt.Sprintf("Run: rm %s", filepath.Join(dir, orphan)))
+				*warn_++
+			}
 		}
 	}
 	if _, err := store.Get(secrets.KeyOAuthToken); err == nil {
@@ -495,10 +507,22 @@ func checkLegacyService(home, goos string, warn_ *int) {
 // SHOULD delete it manually, and nothing is auto-deleted. Detection is one
 // os.Stat; the file is never opened or modified.
 //
+// The check applies the same boundary the collector's loaders do
+// (checkOrphanedDriveCredentials above): a --config value containing ".."
+// traversal segments is warned on and skipped rather than stat'd, so doctor
+// never reports on files outside the root collect would refuse (SC-004
+// consistency).
+//
 // Like checkOrphanedDriveCredentials and checkLegacyService, the function
 // takes only a warn_ counter: it cannot contribute a failure, keeping the
 // health note non-blocking per the contracts/collector.md CLI contract.
 func checkOrphanedExportIndex(dir string, warn_ *int) {
+	if hasTraversalSegments(dir) {
+		warn(fmt.Sprintf("Config directory %q contains \"..\" traversal segments — export-index.json orphan check skipped (collect rejects the same value)", dir))
+		hint(`Use a --config directory without ".." segments`)
+		*warn_++
+		return
+	}
 	path := filepath.Join(dir, "export-index.json")
 	if _, err := os.Stat(path); err == nil {
 		warn("Orphaned v1 export-index.json present (Drive-era checkpoint replaced by collector-state.json)")

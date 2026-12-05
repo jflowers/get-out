@@ -524,11 +524,17 @@ func NewFileStateStore(configDir string) (*FileStateStore, error) {
 // read, or whose content fails CollectorState's validation, fails fast with
 // an error naming Path — the file itself is never deleted, overwritten, or
 // silently repaired on the way out (spec edge case, data-model.md
-// Validation Rules). The failure is a *StateError (Op "reading" or
-// "loading"), so callers classify it with IsStateError.
+// Validation Rules). A Path that is itself a symbolic link is refused the
+// same way: following it would read a checkpoint outside the config root
+// the store was constructed with (SC-004), so the link is reported, not
+// chased. The failure is a *StateError (Op "reading" or "loading"), so
+// callers classify it with IsStateError.
 func (s *FileStateStore) Load() (*CollectorState, error) {
 	if s.Path == "" {
 		return nil, errors.New("FileStateStore.Path is empty: construct the store with NewFileStateStore")
+	}
+	if info, err := os.Lstat(s.Path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return nil, &StateError{Op: "reading", Path: s.Path, Err: errors.New("state file is a symbolic link: refusing to follow it outside the config root")}
 	}
 	data, err := os.ReadFile(s.Path)
 	if err != nil {
@@ -553,11 +559,14 @@ func (s *FileStateStore) Load() (*CollectorState, error) {
 // written — then the bytes go to Path+".tmp", created exclusively with
 // rawrecord.FilePerm (0600, owner-only, FR-014), and the temp file is
 // renamed over Path. The exclusive create rejects a pre-planted temp-file
-// symlink instead of writing through it, and a torn write leaves the
-// previous checkpoint intact. Empty runs never reach Save — the caller
-// invokes it only after at least one conversation advanced, which is what
-// keeps the file byte-equal (FR-019, SC-002). Any failure is a *StateError
-// (Op "saving"), so callers classify it with IsStateError.
+// symlink instead of writing through it, a stale temp file left by a torn
+// previous run is recovered (see writeStateTemp), and a Path that is itself
+// a symbolic link is refused outright rather than replaced — the boundary
+// Load enforces on the way in (SC-004). A torn write leaves the previous
+// checkpoint intact. Empty runs never reach Save — the caller invokes it
+// only after at least one conversation advanced, which is what keeps the
+// file byte-equal (FR-019, SC-002). Any failure is a *StateError (Op
+// "saving"), so callers classify it with IsStateError.
 func (s *FileStateStore) Save(state *CollectorState) error {
 	if s.Path == "" {
 		return errors.New("FileStateStore.Path is empty: construct the store with NewFileStateStore")
@@ -566,6 +575,9 @@ func (s *FileStateStore) Save(state *CollectorState) error {
 		// json.Marshal renders a nil *CollectorState as "null" — a file
 		// Load would reject as corrupt — so refuse the save instead.
 		return errors.New("saving collector state: state is nil")
+	}
+	if info, err := os.Lstat(s.Path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return &StateError{Op: "saving", Path: s.Path, Err: errors.New("state file is a symbolic link: refusing to replace or follow it outside the config root")}
 	}
 	data, err := json.Marshal(state)
 	if err != nil {
@@ -591,16 +603,44 @@ func (s *FileStateStore) Save(state *CollectorState) error {
 // rawrecord.FilePerm: the exclusive create is the symlink defense —
 // anything already at path, including a pre-planted symlink, fails the
 // open instead of being written through (research.md, Path and temp-file
-// safety). Once the create succeeds the file belongs to this call alone,
-// so any later failure removes it: a torn write must not leave a stale
-// temp file that blocks the next save's exclusive create. Removal errors
-// are deliberately ignored — the failure being reported outranks them,
-// and a leftover temp file only fails the next save loudly; it never
-// corrupts the checkpoint.
+// safety).
+//
+// One ErrExist case is recovered instead of surfaced: a regular file left
+// at path by a torn previous run (a SIGKILL between create and rename)
+// would otherwise fail every later save's exclusive create and permanently
+// block the checkpoint (FR-014). The recovery is a single remove-then-
+// retry: removing a stale regular temp the previous run owned cannot touch
+// anything this call does not own, and the retry keeps the symlink defense
+// intact because its O_EXCL still fails on anything that reappears at
+// path. Anything else already at path — a symlink, a directory — stays a
+// hard failure rather than being removed by the collector.
+//
+// Once the create succeeds the file belongs to this call alone, so any
+// later failure removes it: a torn write must not leave a stale temp file
+// that blocks the next save's exclusive create. Removal errors are
+// deliberately ignored — the failure being reported outranks them, and a
+// leftover temp file only fails the next save loudly; it never corrupts
+// the checkpoint.
 func writeStateTemp(path string, data []byte) (err error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, rawrecord.FilePerm)
 	if err != nil {
-		return fmt.Errorf("creating temp state file %s: %w", path, err)
+		if !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("creating temp state file %s: %w", path, err)
+		}
+		info, statErr := os.Lstat(path)
+		if statErr != nil {
+			return fmt.Errorf("creating temp state file %s: %w", path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("creating temp state file %s: the temp path holds a %v instead of a regular file; refusing to remove or write through it", path, info.Mode().Type())
+		}
+		if rmErr := os.Remove(path); rmErr != nil {
+			return fmt.Errorf("removing stale temp state file %s: %w", path, rmErr)
+		}
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, rawrecord.FilePerm)
+		if err != nil {
+			return fmt.Errorf("creating temp state file %s: %w", path, err)
+		}
 	}
 	defer func() {
 		if err != nil {

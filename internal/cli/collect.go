@@ -198,6 +198,13 @@ func newRawTreeEmitter(configDir string) (*rawTreeEmitter, error) {
 // with rawrecord.FilePerm (0600) and directories with rawrecord.DirPerm
 // (0700), the layout contract's exported constants.
 //
+// Before any directory is created or file opened, every component of the
+// day file's path below the config root is checked with os.Lstat and a
+// symbolic link anywhere on that chain is refused: MkdirAll and OpenFile
+// both follow links, so a planted symlink inside the raw tree would
+// otherwise redirect appends outside the config root (SC-004, the same
+// boundary the state store's Load/Save enforce on collector-state.json).
+//
 // The write is one f.Write of line+"\n" on a file opened
 // O_APPEND|O_CREATE|O_WRONLY: the raw-record layout requires appends to be a
 // single write() with O_APPEND — atomic on local filesystems, and
@@ -219,6 +226,9 @@ func (e *rawTreeEmitter) Emit(ctx context.Context, r *rawrecord.MessageRecord) e
 		return fmt.Errorf("collect: deriving the record's day-file path: %w", err)
 	}
 	path := filepath.Join(e.root, rel)
+	if err := rejectSymlinkComponents(e.root, path); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), rawrecord.DirPerm); err != nil {
 		return fmt.Errorf("collect: creating the day-file directory for %s: %w", rel, err)
 	}
@@ -252,6 +262,43 @@ func hasTraversalSegments(p string) bool {
 		}
 	}
 	return false
+}
+
+// rejectSymlinkComponents reports an error when any component of path below
+// root is a symbolic link. MkdirAll and OpenFile both follow symlinks, so
+// without this walk a link planted anywhere inside the raw tree — an
+// intermediate team or day directory, or the day file itself — would redirect
+// the emitter's appends outside the config root (SC-004). Components that do
+// not exist yet are fine: they are created by the caller after this check.
+// The config root itself is deliberately not checked: a user who points
+// --config at a symlinked directory chose that root, exactly as the state
+// store's constructor allows.
+func rejectSymlinkComponents(root, path string) error {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return fmt.Errorf("collect: resolving %s against the raw tree root: %w", path, err)
+	}
+	if rel == "." {
+		return nil
+	}
+	cur := root
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, seg)
+		info, statErr := os.Lstat(cur)
+		if statErr != nil {
+			// The walk acts only on positive symlink evidence; every
+			// other condition on the path — a component that does not
+			// exist yet, a file where a directory belongs, permission
+			// trouble — is surfaced by the caller's own MkdirAll or
+			// OpenFile with its natural error, which this check must
+			// not shadow or duplicate.
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("collect: %s is a symbolic link: the raw tree must stay inside the config root", cur)
+		}
+	}
+	return nil
 }
 
 // formatCollectSummary writes one run's summary in the quickstart.md line
