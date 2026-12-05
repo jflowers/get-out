@@ -297,6 +297,13 @@ type doctor struct {
 	passCount int
 	warnCount int
 	failCount int
+	// dualRole gates section's role labels: true only when the run detected
+	// both a collector and a server section in settings.json. The suite
+	// orchestration in runDoctorChecks sets it after LoadSettings once that
+	// wiring lands (T024/T032); the zero value (false) leaves section a
+	// no-op, so single-role and no-role output stays unchanged
+	// (contracts/cli.md §2.4).
+	dualRole bool
 }
 
 // newDoctor returns a doctor that records and prints its results to w.
@@ -325,6 +332,21 @@ func (d *doctor) fail(msg string) {
 // hint prints an indented remediation line without touching any counter.
 func (d *doctor) hint(msg string) {
 	fmt.Fprintln(d.w, dimStyle.Render("    → "+msg))
+}
+
+// section prints a role's labeled header — `── Collector ──`,
+// `── Server ──` — ahead of that role's check suite, so a human reading a
+// dual-role run can attribute each pass/warn/fail to the role that produced
+// it (contracts/cli.md §2.4 dual-role labeling). Single-role runs omit the
+// header for compactness, making this a no-op when dualRole is unset. Like
+// hint, it is presentation only: no pass/warn/fail counter is touched and
+// formatDoctorSummary behavior is unchanged. Suite callers pass the role
+// name as-is ("Collector", "Server"); the title is interpolated verbatim.
+func (d *doctor) section(title string) {
+	if !d.dualRole {
+		return
+	}
+	fmt.Fprintln(d.w, "── "+title+" ──")
 }
 
 // runDoctorChecks is runDoctor's extracted body: the full doctor
