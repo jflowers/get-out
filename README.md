@@ -4,7 +4,7 @@ A CLI tool to export Slack messages (DMs, groups, channels) to a local archive (
 
 ## Features
 
-> **Breaking Change (2026-12-03, #19 Drive removal Phase 0):** `get-out export`, `auth login`, `list`, `discover`, `service install/uninstall` and Google Drive/OAuth integration have been removed. Existing Docs in Drive are untouched (owner's decision). Replacement `collect`/`status`/MCP pipeline lands in #20-#27 under epic #18. Orphaned credentials (`~/.get-out/credentials.json`, `token.json` 0600, OS keychain entries) should be manually deleted — `doctor` warns and `init` shows migration notes. If you installed the v1 background service, remove it manually (its hourly job now fails): on macOS run `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.jflowers.get-out.plist`, then delete that plist and `~/.local/bin/get-out-wrapper.sh`; on Linux run `systemctl --user disable --now get-out.timer`, delete `~/.config/systemd/user/get-out.service`, `get-out.timer`, and the wrapper, then run `systemctl --user daemon-reload`. `doctor` detects the leftovers and prints these commands.
+> **Breaking Change (2026-12-03, #19 Drive removal Phase 0):** `get-out export`, `auth login`, `list`, `discover`, `service install/uninstall` and Google Drive/OAuth integration have been removed. Existing Docs in Drive are untouched (owner's decision). Replacement `collect`/`status`/MCP pipeline lands in #20-#27 under epic #18. Orphaned credentials (`~/.get-out/credentials.json`, `token.json` 0600, OS keychain entries) and the v1 checkpoint (`~/.get-out/export-index.json`, replaced by `collector-state.json`) should be manually deleted — `doctor` warns and `init` shows migration notes. If you installed the v1 background service, remove it manually (its hourly job now fails): on macOS run `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.jflowers.get-out.plist`, then delete that plist and `~/.local/bin/get-out-wrapper.sh`; on Linux run `systemctl --user disable --now get-out.timer`, delete `~/.config/systemd/user/get-out.service`, `get-out.timer`, and the wrapper, then run `systemctl --user daemon-reload`. `doctor` detects the leftovers and prints these commands.
 
 - **Browser-based extraction**: Access DMs and private group messages via Chrome DevTools Protocol
 - **API-based extraction**: Access public/private channels via Slack bot token
@@ -155,7 +155,10 @@ get-out init
 # 2. Verify Chrome + Slack setup
 get-out setup-browser
 
-# 3. Show status (checkpoint unavailable Phase 0)
+# 3. Run one incremental collection pass
+get-out collect
+
+# 4. Show collector checkpoint status (read-only)
 get-out status
 ```
 
@@ -180,7 +183,7 @@ This will:
 
 By default, new users are merged with existing `people.json` entries. Use `--no-merge` to overwrite.
 
-### List Configured Conversations
+### List Configured Conversations (removed in #19)
 
 ```bash
 ./get-out list --config ./config
@@ -204,18 +207,80 @@ The wizard will:
 
 On subsequent runs, Chrome reuses the dedicated profile so you're already signed in.
 
-### Export Messages (removed in #19 — `export` command deleted; replacement `collect` lands in #20-#27)
+### Collect Messages
 
-> See Breaking Change notice above. `get-out status` now reports `checkpoint: unavailable (Drive removal Phase 0, resume via JSONL in #20-#27)`.
+Run one incremental collection pass over every conversation `conversations.json` marks `"export": true`:
 
+```bash
+# Uses ~/.get-out/ as the config directory
+get-out collect
 
-### Check Export Status
+# Or point at a specific config directory
+./get-out collect --config ./config
+```
+
+Each pass streams message history, thread replies, and user profiles through the existing Chrome session (`setup-browser` must have run first), appends raw records under `<configDir>/raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl`, prints a per-conversation summary to stdout (failures to stderr), and advances the checkpoint atomically only when something was collected. A re-run with no new activity emits no records and leaves the checkpoint byte-equal.
+
+Example output:
+
+```text
+collect: 2 conversation(s) in scope
+collect: C012ABC34 [DM Jane Doe] — 18 pages, 3421 messages, 14 threads
+collect: G098WXYZ1 — 0 pages, 0 messages (no new data)
+collect: users refreshed: 12 checked, 1 updated
+collect: run complete — 3421 records, state advanced
+```
+
+Exit codes: `0` on success or partial success (at least one conversation succeeded); non-zero only when the scope is missing, the state file is corrupt, or every conversation failed — safe to schedule.
+
+#### Collector state file
+
+The checkpoint lives at `<configDir>/collector-state.json` (default `~/.get-out/`, honoring `--config`). It is written `0600` and advanced by atomic rename, so a crash mid-write never truncates it. It holds one entry per tracked conversation — the greatest `last_seen_ts` successfully emitted plus open-thread cursors — and a users map that drives profile-refresh change detection.
+
+`get-out status` reports its summary read-only; `get-out doctor` warns when it is corrupt; `get-out collect` fails fast on a corrupt state file rather than deleting or overwriting it.
+
+#### Schedule with launchd (every 15 minutes)
+
+`collect` is a single binary invocation, so a LaunchAgent is all the scheduling it needs:
+
+```xml
+<!-- ~/Library/LaunchAgents/com.get-out.collector.plist -->
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.get-out.collector</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/bin/get-out</string>
+        <string>collect</string>
+    </array>
+    <key>StartInterval</key><integer>900</integer>
+</dict>
+</plist>
+```
+
+```bash
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.get-out.collector.plist
+```
+
+`StartInterval: 900` runs the pass every 15 minutes. Logs go to launchd's stdout/stderr capture; the per-conversation `collect:` summary lines above are the human-readable log.
+
+### Check Collector Status
 
 ```bash
 ./get-out status --config ./config
 ```
 
-In Phase 0, reports `checkpoint: unavailable (Drive removal Phase 0, resume via JSONL in #20-#27)` deterministically with zero filesystem writes (DR-FR-009). Conversation-level progress resumes in #20-#27.
+Reports the collector checkpoint summary read-only — tracked conversation count and each conversation's `last_seen_ts` — with zero filesystem writes and exit 0:
+
+```text
+checkpoint: 2 conversation(s) tracked in collector-state.json
+  C012ABC34 last_seen 1712150400.000100
+  G098WXYZ1 last_seen 1712150400.000400
+```
+
+A missing state file is the healthy pre-collect state; a corrupt one is a warning (`collect` is the hard gate that fails fast).
 
 ### Global Flags
 
@@ -229,12 +294,18 @@ In Phase 0, reports `checkpoint: unavailable (Drive removal Phase 0, resume via 
 
 ### Export Flags (removed in #19)
 
-> All export flags removed with `export` command. See #20-#27 for `collect` flags.
+> All export flags removed with `export` command. `collect` takes no command-specific flags — it uses the global `--config` flag above.
 
 
-## Output Structure (removed in #19)
+## Output Structure
 
-> Drive output structure removed. v2 local archive (JSONL/SQLite/MCP) defined in #34 — see `openspec/changes/remove-google-drive-docs-integration/design.md`.
+Collected messages land in a day-bucketed local archive under the config directory:
+
+```text
+<configDir>/raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl
+```
+
+Each JSONL line is one raw `MessageRecord` (message, thread reply, edit revision, or deletion tombstone) with a content hash for deduplication. Transport to the archive host and ingest receipts are #24; Docs export remains removed.
 
 
 ### Sensitivity Filtering (removed in #19 — `sensitivity.go` deleted with markdown layer; reintroduced in #22 with JSONL enrichment)
@@ -251,11 +322,15 @@ get-out/
 ├── internal/cli/         # Command implementations
 │   ├── root.go           # Base command and global flags
 │   ├── selfservice.go    # Self-service commands (init, doctor, setup-browser)
+│   ├── collect.go        # collect command — one incremental pass, per-conversation RunSummary (006)
 │   ├── helpers.go        # Shared formatting helpers
-│   └── status.go         # Show export status (Phase 0: checkpoint unavailable)
+│   ├── spinner.go        # Progress spinner used by collect's streaming loop
+│   └── status.go         # Show collector checkpoint status (read-only, exit 0)
 ├── pkg/
 │   ├── chrome/           # Chrome DevTools Protocol client
 │   ├── slackapi/         # Slack API client (browser + bot modes)
+│   ├── rawrecord/        # Raw JSONL record schema + on-disk layout (#21)
+│   ├── collector/        # Incremental streaming collection with inline threads (006)
 │   ├── ollama/           # Ollama REST API client and Granite Guardian classifier
 │   ├── parser/           # Slack mrkdwn, user/person resolution (Docs-neutral)
 │   ├── config/           # Configuration loading
@@ -263,7 +338,7 @@ get-out/
 │   └── models/           # Shared domain types
 ├── config/               # Example configuration files (gitignored except examples)
 │   ├── settings.json     # Application settings (Slack workspace URL, etc.)
-│   ├── conversations.json # Conversations to export
+│   ├── conversations.json # Collector scope — export-enabled entries drive collect
 │   └── people.json       # User ID to name mappings
 └── specs/                # Feature specifications
 ```
@@ -328,9 +403,14 @@ The `Gaze quality report` step requires an `OPENCODE_API_KEY` secret set in the 
 2. Makes standard Slack API calls
 3. Requires bot to be installed in the workspace
 
-### Export Process (removed in #19 — Drive export deleted; v2 `collect` pipeline lands in #20-#27)
+### Collection Process
 
-Phase 0 has no export path. `get-out status` reports `checkpoint: unavailable (Drive removal Phase 0, resume via JSONL in #20-#27)` per DR-FR-009. Future `collect` will fetch via Chrome/Slack API, group by date, and write JSONL/SQLite.
+1. Loads the scope from `conversations.json` (export-enabled entries only)
+2. Reads the checkpoint (`collector-state.json`) — a corrupt file fails fast naming the path
+3. Extracts Slack credentials from the Chrome session (`xoxc` token + `d` cookie)
+4. Streams each conversation's history forward from its `last_seen_ts`, fetching thread replies inline
+5. Refreshes user profiles (full state-tracked set) and emits a snapshot only when a user's `updated` advances
+6. Appends raw records to the day-bucketed JSONL archive and advances the checkpoint atomically
 
 ## Security Notes
 

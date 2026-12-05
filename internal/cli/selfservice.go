@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/huh"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/jflowers/get-out/pkg/chrome"
+	"github.com/jflowers/get-out/pkg/collector"
 	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/ollama"
 	"github.com/jflowers/get-out/pkg/secrets"
@@ -253,9 +254,16 @@ Checks:
   6.  Ollama sensitivity filter reachable (only when configured)
   7.  Orphaned Drive credentials warning (credentials.json/token.json if present)
   8.  Legacy v1 background service warning (hourly scheduler removed in #19, if installed)
+  9.  Collector checkpoint health (collector-state.json; a corrupt file is a warning)
+  10. Orphaned v1 export-index.json warning (Drive-era checkpoint replaced by collector-state.json)
 
 Orphaned Drive files and the legacy v1 service are warnings only — the user
 SHOULD remove them manually.
+
+The collector-state.json health note is non-blocking per the 006 collector
+contract (contracts/collector.md): a corrupt checkpoint is reported as a
+warning so scripted "doctor && collect" flows keep working — get-out collect
+is the hard gate that fails fast on a corrupt state file.
 
 Exits 0 when all checks pass or only warnings exist.
 Exits 1 when any check fails.`,
@@ -285,6 +293,11 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 	// Orphaned Drive credentials: warn if present, do not fail (DR-FR-004 permit)
 	checkOrphanedDriveCredentials(configDir, secretStore, &warnCount)
 
+	// T043: orphaned v1 export-index.json — the Drive-era checkpoint that
+	// collector-state.json replaced (research.md Decision 1). Same orphan
+	// class as the Drive files above: warning only, manual removal.
+	checkOrphanedExportIndex(configDir, &warnCount)
+
 	// Legacy v1 background service: read-only detection of the stranded hourly
 	// scheduler; warns with manual removal commands (DR-FR-008 — no file created).
 	if home, err := os.UserHomeDir(); err == nil {
@@ -296,6 +309,10 @@ func runDoctor(cmd *cobra.Command, args []string) error {
 
 	// Check 3: people.json
 	checkPeople(configDir, &passCount, &warnCount, &failCount)
+
+	// T043: collector checkpoint health note — non-blocking by the
+	// contracts/collector.md CLI contract; see checkCollectorState.
+	checkCollectorState(configDir, &passCount, &warnCount)
 
 	// Check 4: Chrome port
 	chromeOK := checkChrome(chromePort, &passCount, &warnCount, &failCount)
@@ -466,6 +483,78 @@ func checkLegacyService(home, goos string, warn_ *int) {
 	if goos == "linux" {
 		hint("Run: systemctl --user daemon-reload")
 	}
+}
+
+// checkOrphanedExportIndex warns when the v1 Drive-era checkpoint
+// export-index.json is still present in the config directory (T043,
+// specs/006-collector-incremental-streaming). collector-state.json replaced
+// it outright — the v1 index tracked exported doc IDs, not stream cursors, so
+// no migration exists (research.md Decision 1) — which makes a leftover file
+// an orphan of the removed Drive export, the same DR-FR-004 permit class as
+// the credentials.json/token.json orphans above: warning only, the user
+// SHOULD delete it manually, and nothing is auto-deleted. Detection is one
+// os.Stat; the file is never opened or modified.
+//
+// Like checkOrphanedDriveCredentials and checkLegacyService, the function
+// takes only a warn_ counter: it cannot contribute a failure, keeping the
+// health note non-blocking per the contracts/collector.md CLI contract.
+func checkOrphanedExportIndex(dir string, warn_ *int) {
+	path := filepath.Join(dir, "export-index.json")
+	if _, err := os.Stat(path); err == nil {
+		warn("Orphaned v1 export-index.json present (Drive-era checkpoint replaced by collector-state.json)")
+		hint(fmt.Sprintf("Run: rm %s", path))
+		*warn_++
+	}
+}
+
+// checkCollectorState reports the health of the collector checkpoint file
+// collector-state.json (T043, specs/006-collector-incremental-streaming): a
+// missing file is the healthy first-run state (FileStateStore.Load's
+// missing-file case), a loadable file passes with its conversation count,
+// and a corrupt or unreadable file is detected through the same
+// NewFileStateStore + Load the collect command uses — so doctor's verdict
+// can never disagree with what collect will actually do.
+//
+// The contracts/collector.md CLI contract pins this note as non-blocking: it
+// deliberately takes no fail_ counter and can never flip doctor's exit code,
+// because "get-out doctor && get-out collect" scripting must keep working
+// when the checkpoint needs attention. The hard gate lives in collect, which
+// exits non-zero on a corrupt state file; doctor only diagnoses. Per the
+// StateStore contract the corrupt file is never deleted, overwritten, or
+// silently repaired on the way out.
+func checkCollectorState(dir string, pass_, warn_ *int) {
+	store, err := collector.NewFileStateStore(dir)
+	if err != nil {
+		// A --config value the state-store constructor rejects (for example
+		// ".." traversal segments) also makes collect refuse to derive the
+		// checkpoint path — surfaced here as a warning, not a failure, per
+		// the non-blocking contract.
+		warn(fmt.Sprintf("collector-state.json: %v", err))
+		hint(`Use a --config directory without ".." segments`)
+		*warn_++
+		return
+	}
+	if _, err := os.Stat(store.Path); os.IsNotExist(err) {
+		pass("collector-state.json: no checkpoint yet (first run)")
+		if verbose {
+			fmt.Println(dimStyle.Render("    " + store.Path))
+		}
+		*pass_++
+		return
+	}
+	state, err := store.Load()
+	if err != nil {
+		warn("collector-state.json is corrupt or unreadable — get-out collect will fail fast until it is repaired")
+		hint(err.Error())
+		hint("Inspect and fix it manually, or remove it to restart collection from scratch")
+		*warn_++
+		return
+	}
+	pass(fmt.Sprintf("collector-state.json: %d conversation checkpoint(s)", len(state.Conversations)))
+	if verbose {
+		fmt.Println(dimStyle.Render("    " + store.Path))
+	}
+	*pass_++
 }
 
 // checkConversations checks check 6.

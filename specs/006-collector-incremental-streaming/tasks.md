@@ -197,10 +197,10 @@ All paths are repo-relative. New package is `pkg/collector/`; CLI wiring is `int
 
 ### CLI and integration
 
-- [ ] T041 Implement `get-out collect [--config <dir>]` command — load scope via `CollectionScope` loader, build Slack browser client via `pkg/chrome` credential extraction, run `Collector.Run`, print per-conversation `RunSummary` to stdout/stderr, and exit 0 on partial success / non-zero only when scope is missing, state is corrupt, or every conversation failed in `internal/cli/collect.go`
-- [ ] T042 Wire `collect` command into `cmd/get-out/main.go` (or `internal/cli/root.go` registration) and add CLI help text describing `collect` behavior, `--config` override, and exit codes in `internal/cli/root.go`
-- [ ] T043 Add `doctor` health note for `collector-state.json` (orphaned `export-index.json` warning, corrupt `collector-state.json` detection) and ensure it remains non-blocking per `contracts/collector.md` CLI contract in `internal/cli/selfservice.go`
-- [ ] T044 Add `status` reporting for collector checkpoint summary (non-blocking; may surface per-conversation `last_seen_ts` counts) in `internal/cli/status.go`
+- [x] T041 Implement `get-out collect [--config <dir>]` command — load scope via `CollectionScope` loader, build Slack browser client via `pkg/chrome` credential extraction, run `Collector.Run`, print per-conversation `RunSummary` to stdout/stderr, and exit 0 on partial success / non-zero only when scope is missing, state is corrupt, or every conversation failed in `internal/cli/collect.go`
+- [x] T042 Wire `collect` command into `cmd/get-out/main.go` (or `internal/cli/root.go` registration) and add CLI help text describing `collect` behavior, `--config` override, and exit codes in `internal/cli/root.go`
+- [x] T043 Add `doctor` health note for `collector-state.json` (orphaned `export-index.json` warning, corrupt `collector-state.json` detection) and ensure it remains non-blocking per `contracts/collector.md` CLI contract in `internal/cli/selfservice.go`
+- [x] T044 Add `status` reporting for collector checkpoint summary (non-blocking; may surface per-conversation `last_seen_ts` counts) in `internal/cli/status.go`
 
 ### Edge cases and cross-cutting correctness
 
@@ -210,8 +210,8 @@ All paths are repo-relative. New package is `pkg/collector/`; CLI wiring is `int
 ### Validation and documentation
 
 - [ ] T047 [P] Run `quickstart.md` validation scenarios end-to-end: first run streams from oldest history with non-zero records, immediate re-run is zero records with byte-equal state, late reply to old thread is collected with correct `thread_ts`, user display-name change is observed as updated snapshot, and `diff ~/.get-out/collector-state.json /tmp/before.json` is empty on empty run in `specs/006-collector-incremental-streaming/quickstart.md` (manual verification, no code change)
-- [ ] T048 [P] Add or update `README.md` with `get-out collect` usage, state file location/permissions, launchd `StartInterval: 900` example, and per-conversation `RunSummary` log-line example per constitution §IX in `README.md`
-- [ ] T049 Update `AGENTS.md` project structure to include `pkg/collector/` (`collector.go`, `state.go`, `scope.go`, `errors.go`, `fake_client.go`) and `internal/cli/collect.go` plus `config/conversations.json` scope note in `AGENTS.md`
+- [x] T048 [P] Add or update `README.md` with `get-out collect` usage, state file location/permissions, launchd `StartInterval: 900` example, and per-conversation `RunSummary` log-line example per constitution §IX in `README.md`
+- [x] T049 Update `AGENTS.md` project structure to include `pkg/collector/` (`collector.go`, `state.go`, `scope.go`, `errors.go`, `fake_client.go`) and `internal/cli/collect.go` plus `config/conversations.json` scope note in `AGENTS.md`
 
 ---
 
