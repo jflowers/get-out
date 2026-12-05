@@ -1955,6 +1955,159 @@ func TestRunInit_IdempotentReRunKeepsOrChangesAndBlocksInvalidMerge(t *testing.T
 	}
 }
 
+// ---------------------------------------------------------------------------
+// T012 (specs/007-v2-cli-roles): US1 failure paths — non-interactive guard
+// and validation gate leave no partial write behind
+// ---------------------------------------------------------------------------
+
+// TestRunInit_NonInteractiveGuardFailsWithoutPartialWrite covers the US1
+// failure paths (spec.md US1 edge cases + FR-006, contracts/cli.md §1.4/§1.6
+// and §5.4): under a non-interactive stdin — go test runs without a TTY, the
+// same condition executeInitCommand documents — `get-out init` MUST fail with
+// an actionable error when --role is missing or when a supplied field fails
+// the #20 validation, and the failure MUST leave the config dir exactly as it
+// was: settings.json stays absent on a fresh dir, byte-identical to its prior
+// content when one existed, and no temporary or partial artifact (an
+// atomicWriteSettings tmp left behind, a truncated target, a scaffolded
+// starter) lingers. The error assertions pin the §1.4 required-flag wording
+// and the §1.6 field prefixes; the reason keywords (https, allow-list, the
+// ".." path segment, loopback) come from the pkg/config validators the gate
+// MUST reuse rather than re-implement (research.md Decision 2), so a
+// duplicated or drift-prone re-validation fails these cases too.
+//
+// TDD red phase (research.md Decision 8): these cases define the contract the
+// T013-T022 implementation must satisfy. They are EXPECTED TO FAIL until the
+// init flags and the role-aware guard/validation path land — the failure is
+// the red signal, and the cases must never be weakened, skipped, or deleted
+// to force green.
+func TestRunInit_NonInteractiveGuardFailsWithoutPartialWrite(t *testing.T) {
+	// Seed fixtures: valid single-role settings.json documents the test
+	// writes directly (not via a prior init run), so the failure-path
+	// contract stays independent of the happy path T009/T010 own. Each
+	// document passes Settings.Validate, so a failed run cannot blame a
+	// bad pre-existing file for its rejection.
+	const (
+		seedCollector = `{"slackWorkspaceUrl":"https://myteam.slack.com","collector":{"ingestEndpoint":"https://ingest.example.invalid","sshTarget":"lap1","stateDir":"~/.get-out/collector-state"}}`
+		seedServer    = `{"slackWorkspaceUrl":"https://myteam.slack.com","server":{"dataDir":"~/.get-out/data","ingestBind":"127.0.0.1:8080"}}`
+	)
+
+	tests := []struct {
+		// name identifies the case in test output.
+		name string
+		// args is the argv beyond `init --config <dir>`; nil invokes init
+		// with no --role at all — the §1.4 missing-flag guard.
+		args []string
+		// seed, when non-empty, is the settings.json content present
+		// before the run — the "original file unchanged" half of the
+		// FR-006 atomicity contract. Empty starts from an absent file.
+		seed string
+		// wantErrParts are the substrings the returned error must carry:
+		// the §1.4 required-flag name or the §1.6 field prefix, plus the
+		// keyword naming the violated rule.
+		wantErrParts []string
+	}{
+		{
+			name:         "missing --role names the required flag",
+			args:         nil,
+			wantErrParts: []string{"--role collector|server"},
+		},
+		{
+			name:         "http ingest endpoint names collector.ingestEndpoint",
+			args:         []string{"--role", "collector", "--ingest-endpoint", "http://ingest.example.invalid"},
+			wantErrParts: []string{"collector.ingestEndpoint", "https"},
+		},
+		{
+			name:         "metacharacter ssh target names the allow-list",
+			args:         []string{"--role", "collector", "--ssh-target", "lap1; rm -rf"},
+			seed:         seedCollector,
+			wantErrParts: []string{"collector.sshTarget", "allow-list"},
+		},
+		{
+			name:         "traversing state dir names the .. path segment",
+			args:         []string{"--role", "collector", "--state-dir", "../escape"},
+			seed:         seedCollector,
+			wantErrParts: []string{"collector.stateDir", `contains a ".." path segment`},
+		},
+		{
+			name:         "non-loopback ingest bind names loopback",
+			args:         []string{"--role", "server", "--ingest-bind", "0.0.0.0:8080"},
+			seed:         seedServer,
+			wantErrParts: []string{"server.ingestBind", "loopback"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// No t.Parallel: the case drives package-level cobra/flag state
+			// (configDir, noKeyring, rootCmd args) restored via t.Cleanup —
+			// the same sequential discipline withConfigDir follows.
+			dir := t.TempDir()
+			settingsPath := filepath.Join(dir, "settings.json")
+
+			if tt.seed != "" {
+				if err := os.WriteFile(settingsPath, []byte(tt.seed), 0600); err != nil {
+					t.Fatalf("seeding settings.json failed: %v", err)
+				}
+			}
+
+			// The invocation under test. The literal "../escape" state dir
+			// is passed verbatim, never filepath.Join'd: Join would Clean
+			// away the ".." segment the traversal guard must see in the raw
+			// flag value (contracts/cli.md §1.6).
+			err := executeInitCommand(t, dir, tt.args...)
+			if err == nil {
+				t.Fatalf("init with args %v succeeded; the non-interactive guard must fail this invocation before any write (FR-006, contracts/cli.md §1.4/§1.6)", tt.args)
+			}
+			for _, part := range tt.wantErrParts {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("init error = %q, want it to name %q (contracts/cli.md §1.4/§1.6 error contract)", err.Error(), part)
+				}
+			}
+
+			// Atomicity, file half (FR-006, contracts/cli.md §1.7): the
+			// failed run never creates, truncates, or overwrites
+			// settings.json — absent stays absent, present stays
+			// byte-identical.
+			if tt.seed == "" {
+				if _, statErr := os.Stat(settingsPath); statErr == nil {
+					got, _ := os.ReadFile(settingsPath)
+					t.Errorf("settings.json was created by the failed init; no file must be written (FR-006, contracts/cli.md §1.4):\ncontent: %s", got)
+				} else if !os.IsNotExist(statErr) {
+					t.Errorf("os.Stat(settings.json) error: %v", statErr)
+				}
+			} else {
+				got, readErr := os.ReadFile(settingsPath)
+				if readErr != nil {
+					t.Fatalf("os.ReadFile(settings.json) after the failed init: %v", readErr)
+				}
+				if string(got) != tt.seed {
+					t.Errorf("settings.json changed across the failed init — the original file must be untouched (FR-006, contracts/cli.md §1.7 atomicity):\nwant: %s\ngot:  %s", tt.seed, got)
+				}
+			}
+
+			// Atomicity, directory half (FR-006, contracts/cli.md §1.7
+			// tmp+rename contract): no artifact of the aborted write
+			// lingers — no *.tmp or partial file, no scaffolded starter;
+			// the config dir holds exactly what it held before the failed
+			// run (nothing, or settings.json alone).
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatalf("os.ReadDir(config dir) error: %v", err)
+			}
+			var lingering []string
+			for _, e := range entries {
+				if tt.seed != "" && e.Name() == "settings.json" {
+					continue
+				}
+				lingering = append(lingering, e.Name())
+			}
+			if len(lingering) > 0 {
+				t.Errorf("failed init left files in the config dir (%v); tmp and partial writes must be cleaned up and no file written (FR-006, contracts/cli.md §1.4/§1.7)", lingering)
+			}
+		})
+	}
+}
+
 // TestCheckChrome_Reachable covers checkChrome's passing path: a live HTTP
 // server on 127.0.0.1 counts as a reachable Chrome debug port.
 func TestCheckChrome_Reachable(t *testing.T) {
