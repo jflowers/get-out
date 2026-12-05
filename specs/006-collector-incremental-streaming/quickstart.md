@@ -231,6 +231,9 @@ go test -race -count=1 ./...
 # Focused:
 go test -race -count=1 ./pkg/collector/... -coverprofile=coverage.out
 go tool cover -func=coverage.out
+# Fast local iteration skips the suite's heaviest
+# measurement (the SC-001 bounded-memory run):
+go test -short ./...
 ```
 
 Required coverage (FR-021/SC-006):

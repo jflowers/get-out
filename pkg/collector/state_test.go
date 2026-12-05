@@ -1579,6 +1579,181 @@ func TestFileStateStore_Save_RejectsPrePlantedSymlinkAtTempPath(t *testing.T) {
 	}
 }
 
+// TestFileStateStore_Load_RejectsSymlinkedStateFile pins the destination half
+// of the state file's symlink defense (SC-004, review iteration 1): a
+// collector-state.json that is itself a symbolic link is refused by Load —
+// os.ReadFile would follow it — instead of reading a checkpoint outside the
+// config root the store was constructed with. The link is reported, never
+// deleted or chased, matching the corrupt-file fail-fast contract.
+func TestFileStateStore_Load_RejectsSymlinkedStateFile(t *testing.T) {
+	configDir := t.TempDir()
+	store, err := NewFileStateStore(configDir)
+	if err != nil {
+		t.Fatalf("NewFileStateStore(%q) error = %v, want nil", configDir, err)
+	}
+
+	// The victim lives outside the config dir — the redirect a planted
+	// symlink aims for — and holds a document Load would happily accept,
+	// so only the symlink rejection keeps it out.
+	victimDir := t.TempDir()
+	victim := filepath.Join(victimDir, "elsewhere-state.json")
+	if err := os.WriteFile(victim, []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("writing victim %s: %v", victim, err)
+	}
+	if err := os.Symlink(victim, store.Path); err != nil {
+		t.Fatalf("planting symlink %s -> %s: %v", store.Path, victim, err)
+	}
+
+	if _, err := store.Load(); err == nil {
+		t.Fatal("Load() = nil error despite a symlinked state file, want a read failure")
+	} else {
+		if !IsStateError(err) {
+			t.Errorf("Load() error = %v, want a *StateError (IsStateError)", err)
+		}
+		var stateErr *StateError
+		if errors.As(err, &stateErr) {
+			if stateErr.Op != "reading" {
+				t.Errorf("StateError.Op = %q, want %q", stateErr.Op, "reading")
+			}
+			if stateErr.Path != store.Path {
+				t.Errorf("StateError.Path = %q, want %q", stateErr.Path, store.Path)
+			}
+		}
+		if msg := err.Error(); !strings.Contains(msg, "symbolic link") {
+			t.Errorf("Load() error = %q, want it to name the symlink", msg)
+		}
+	}
+
+	// Read-only on the way out: the planted link survives the refusal.
+	if info, statErr := os.Lstat(store.Path); statErr != nil {
+		t.Errorf("Lstat(%s) error = %v, want the planted symlink to remain", store.Path, statErr)
+	} else if info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("Lstat(%s).Mode() = %v, want a symlink", store.Path, info.Mode())
+	}
+}
+
+// TestFileStateStore_Save_RejectsSymlinkedStateFile pins the same defense on
+// the write side: Save refuses a state file that is a symbolic link outright
+// rather than replacing or following it, so a planted link can neither
+// redirect the checkpoint outside the config root nor be silently destroyed
+// by the collector (SC-004, review iteration 1).
+func TestFileStateStore_Save_RejectsSymlinkedStateFile(t *testing.T) {
+	configDir := t.TempDir()
+	store, err := NewFileStateStore(configDir)
+	if err != nil {
+		t.Fatalf("NewFileStateStore(%q) error = %v, want nil", configDir, err)
+	}
+
+	victimDir := t.TempDir()
+	victim := filepath.Join(victimDir, "elsewhere-state.json")
+	const sentinel = "pre-existing victim contents"
+	if err := os.WriteFile(victim, []byte(sentinel), 0o600); err != nil {
+		t.Fatalf("writing victim %s: %v", victim, err)
+	}
+	if err := os.Symlink(victim, store.Path); err != nil {
+		t.Fatalf("planting symlink %s -> %s: %v", store.Path, victim, err)
+	}
+
+	state := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {LastSeenTS: "1712150400.000100"},
+		},
+	}
+	if err := store.Save(state); err == nil {
+		t.Fatal("Save() = nil error despite a symlinked state file, want a save failure")
+	} else {
+		if !IsStateError(err) {
+			t.Errorf("Save() error = %v, want a *StateError (IsStateError)", err)
+		}
+		var stateErr *StateError
+		if errors.As(err, &stateErr) {
+			if stateErr.Op != "saving" {
+				t.Errorf("StateError.Op = %q, want %q", stateErr.Op, "saving")
+			}
+			if stateErr.Path != store.Path {
+				t.Errorf("StateError.Path = %q, want %q", stateErr.Path, store.Path)
+			}
+		}
+		if msg := err.Error(); !strings.Contains(msg, "symbolic link") {
+			t.Errorf("Save() error = %q, want it to name the symlink", msg)
+		}
+	}
+
+	// The victim keeps its contents and the planted link stays in place:
+	// the refusal touched nothing.
+	got, readErr := os.ReadFile(victim)
+	if readErr != nil {
+		t.Fatalf("reading victim %s: %v", victim, readErr)
+	}
+	if string(got) != sentinel {
+		t.Errorf("victim contents = %q, want unchanged %q", got, sentinel)
+	}
+	if info, statErr := os.Lstat(store.Path); statErr != nil {
+		t.Errorf("Lstat(%s) error = %v, want the planted symlink to remain", store.Path, statErr)
+	} else if info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("Lstat(%s).Mode() = %v, want a symlink", store.Path, info.Mode())
+	}
+	// No temp file was created either: the refusal happens before staging.
+	if _, statErr := os.Lstat(store.Path + ".tmp"); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("temp file exists after the refused save (stat error = %v), want none", statErr)
+	}
+}
+
+// TestFileStateStore_Save_RecoversStaleTempFromTornRun pins the crash-recovery
+// half of writeStateTemp's ErrExist handling (review iteration 1): a regular
+// temp file left by a run killed between create and rename is removed and the
+// save proceeds, so one torn run cannot permanently block every later
+// checkpoint save (FR-014). The previous checkpoint survives the torn run
+// untouched, the recovered save lands, and no temp file remains after it.
+func TestFileStateStore_Save_RecoversStaleTempFromTornRun(t *testing.T) {
+	configDir := t.TempDir()
+	store, err := NewFileStateStore(configDir)
+	if err != nil {
+		t.Fatalf("NewFileStateStore(%q) error = %v, want nil", configDir, err)
+	}
+
+	// The torn run left a checkpoint behind and died before its rename.
+	prior := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {LastSeenTS: "1712150400.000100"},
+		},
+	}
+	if err := store.Save(prior); err != nil {
+		t.Fatalf("seeding the prior checkpoint: %v", err)
+	}
+	priorBytes, err := os.ReadFile(store.Path)
+	if err != nil {
+		t.Fatalf("reading the prior checkpoint: %v", err)
+	}
+	tmp := store.Path + ".tmp"
+	const stale = "bytes from a run killed between create and rename"
+	if err := os.WriteFile(tmp, []byte(stale), 0o600); err != nil {
+		t.Fatalf("planting the stale temp file %s: %v", tmp, err)
+	}
+
+	// The next save recovers instead of failing on the exclusive create.
+	next := &CollectorState{
+		Conversations: map[string]*ConversationState{
+			"C012ABC34D": {LastSeenTS: "1712150400.000900"},
+		},
+	}
+	if err := store.Save(next); err != nil {
+		t.Fatalf("Save() error = %v, want the stale temp recovered and the save to succeed", err)
+	}
+
+	// The stale bytes are gone and no temp file remains after the rename.
+	if _, statErr := os.Lstat(tmp); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("temp file %s remains after the recovered save (stat error = %v), want none", tmp, statErr)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load() after the recovered save: %v", err)
+	}
+	if got := loaded.Conversations["C012ABC34D"].LastSeenTS; got != "1712150400.000900" {
+		t.Errorf("loaded LastSeenTS = %q, want the recovered save's %q (prior bytes were %q)", got, "1712150400.000900", priorBytes)
+	}
+}
+
 // TestConfigDirTraversal_RejectedByStateAndScopeLoads pins the
 // canonicalization + prefix-verification control on the --config value:
 // both loads that derive a path from it — NewFileStateStore's

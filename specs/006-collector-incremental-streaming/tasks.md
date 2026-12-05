@@ -204,12 +204,12 @@ All paths are repo-relative. New package is `pkg/collector/`; CLI wiring is `int
 
 ### Edge cases and cross-cutting correctness
 
-- [ ] T045 Harden cross-cutting edge cases in one pass: state file corrupt/unreadable fails fast naming path without delete/overwrite, missing state file on first run treats all in-scope conversations as unseen (`oldest` not set), edited messages emit new `MessageRecord` with distinct `content_sha256` + newer `collected_at` (SC-005) verifiable via `DedupKey`, and per-conversation staging never moves `LastSeenTS` backward in `pkg/collector/collector.go`
-- [ ] T046 Add fake-client contract tests that prove SC-006 end-to-end: history pagination across multiple cursors, thread inline fetch and late-reply re-check, edits producing new revisions, and idempotent re-run (zero records, byte-equal) all pass with no live Slack in `pkg/collector/collector_test.go`
+- [x] T045 Harden cross-cutting edge cases in one pass: state file corrupt/unreadable fails fast naming path without delete/overwrite, missing state file on first run treats all in-scope conversations as unseen (`oldest` not set), edited messages emit new `MessageRecord` with distinct `content_sha256` + newer `collected_at` (SC-005) verifiable via `DedupKey`, and per-conversation staging never moves `LastSeenTS` backward in `pkg/collector/collector.go`
+- [x] T046 Add fake-client contract tests that prove SC-006 end-to-end: history pagination across multiple cursors, thread inline fetch and late-reply re-check, edits producing new revisions, and idempotent re-run (zero records, byte-equal) all pass with no live Slack in `pkg/collector/collector_test.go`
 
 ### Validation and documentation
 
-- [ ] T047 [P] Run `quickstart.md` validation scenarios end-to-end: first run streams from oldest history with non-zero records, immediate re-run is zero records with byte-equal state, late reply to old thread is collected with correct `thread_ts`, user display-name change is observed as updated snapshot, and `diff ~/.get-out/collector-state.json /tmp/before.json` is empty on empty run in `specs/006-collector-incremental-streaming/quickstart.md` (manual verification, no code change)
+- [x] T047 [P] Run `quickstart.md` validation scenarios end-to-end: first run streams from oldest history with non-zero records, immediate re-run is zero records with byte-equal state, late reply to old thread is collected with correct `thread_ts`, user display-name change is observed as updated snapshot, and `diff ~/.get-out/collector-state.json /tmp/before.json` is empty on empty run in `specs/006-collector-incremental-streaming/quickstart.md` (manual verification, no code change)
 - [x] T048 [P] Add or update `README.md` with `get-out collect` usage, state file location/permissions, launchd `StartInterval: 900` example, and per-conversation `RunSummary` log-line example per constitution §IX in `README.md`
 - [x] T049 Update `AGENTS.md` project structure to include `pkg/collector/` (`collector.go`, `state.go`, `scope.go`, `errors.go`, `fake_client.go`) and `internal/cli/collect.go` plus `config/conversations.json` scope note in `AGENTS.md`
 
