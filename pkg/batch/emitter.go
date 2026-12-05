@@ -12,6 +12,7 @@
 package batch
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -170,6 +171,91 @@ type batchingEmitter struct {
 	totals map[string]convTotals
 }
 
+// Options configures NewBatchingEmitter. Every field is injected, never
+// defaulted: the wiring (T018, internal/cli/collect.go) owns each
+// construction decision — which redactor (built with its chunk size),
+// which pusher (behind the run's single tunnel), the run's loaded
+// checkpoint and its store, and the validated batch-size flags — so the
+// constructor validates and assembles, nothing more (data-model §8; the
+// in-package tests construct the struct directly over the same shape,
+// which is why the type itself stays unexported).
+type Options struct {
+	// Redactor classifies and redacts each flushed batch through
+	// RedactBatch. Nil is the unconfigured-Ollama pass-through — the
+	// same nil-Redactor semantics 007's pushingEmitter applies per
+	// record: batches POST unredacted, no classification failure can
+	// occur, and no redaction provenance is stamped.
+	Redactor *redact.Redactor
+
+	// Pusher POSTs each flushed batch as one bare JSON array. Required.
+	Pusher *push.Pusher
+
+	// State is the run's loaded collector checkpoint — the pre-run
+	// content the emitter starts from. Each acked batch swaps in the
+	// promoted successor, so after any flush failure b.state is exactly
+	// the last durably-acked checkpoint. Required.
+	State *collector.CollectorState
+
+	// Store persists the checkpoint after every acked batch and is the
+	// base each promotion re-loads and merges into. Required.
+	Store collector.StateStore
+
+	// Out receives the batch path's progress output (FR-013, T020).
+	// Nil means io.Discard.
+	Out io.Writer
+
+	// IngestBatchSize is the buffer's flush threshold: records per
+	// bare-array POST. Must be >= 1; the wiring's flag validation (1..500,
+	// exit 2) runs before construction, so this is defense in depth.
+	IngestBatchSize int
+
+	// RedactBatchSize is the classification chunk size the run wired
+	// into the redactor through WithChunkSize — carried for the progress
+	// and summary surfaces. Must be >= 1.
+	RedactBatchSize int
+}
+
+// NewBatchingEmitter assembles the batched push path's RecordEmitter
+// from injected collaborators (data-model §8, T018's wiring seam). It
+// validates the pair invariants the pipeline depends on — pusher, state,
+// and store present, both batch sizes positive — and returns the emitter
+// with staged and totals initialized, ready for Emit. The caller keeps
+// responsibility for end-of-run Flush: collector.RecordEmitter carries
+// only Emit, so the wiring calls Flush itself after the collector's Run
+// returns.
+func NewBatchingEmitter(opts Options) (*batchingEmitter, error) {
+	if opts.Pusher == nil {
+		return nil, errors.New("batch: constructing emitter: pusher is nil")
+	}
+	if opts.State == nil {
+		return nil, errors.New("batch: constructing emitter: state is nil")
+	}
+	if opts.Store == nil {
+		return nil, errors.New("batch: constructing emitter: store is nil")
+	}
+	if opts.IngestBatchSize < 1 {
+		return nil, fmt.Errorf("batch: constructing emitter: ingest batch size %d must be at least 1", opts.IngestBatchSize)
+	}
+	if opts.RedactBatchSize < 1 {
+		return nil, fmt.Errorf("batch: constructing emitter: redact batch size %d must be at least 1", opts.RedactBatchSize)
+	}
+	out := opts.Out
+	if out == nil {
+		out = io.Discard
+	}
+	return &batchingEmitter{
+		staged:          make(map[string]batchStaging),
+		redactor:        opts.Redactor,
+		pusher:          opts.Pusher,
+		state:           opts.State,
+		store:           opts.Store,
+		out:             out,
+		ingestBatchSize: opts.IngestBatchSize,
+		redactBatchSize: opts.RedactBatchSize,
+		totals:          make(map[string]convTotals),
+	}, nil
+}
+
 // Emit receives one record from the collector's stream and buffers it
 // on the batched path (collector.RecordEmitter): it validates r
 // through rawrecord.Validate before buffering — the in-memory struct
@@ -227,13 +313,23 @@ func (b *batchingEmitter) Emit(ctx context.Context, r *rawrecord.MessageRecord) 
 // any batch failure discards the staging without advancing state or
 // Saving. Draining an empty buffer is a no-op: no classification, no
 // POST, no Save (data-model §8).
+//
+// Flush is also the one entry point that follows the collector's own
+// end-of-run Save, so a failed tail flush carries one more obligation
+// the mid-run triggers never have: restoreAfterFailedFlush rolls the
+// checkpoint file back to the last acked state when — and only when —
+// the collector's save advanced it past records that never reached the
+// archive (FR-009).
 func (b *batchingEmitter) Flush(ctx context.Context) error {
 	// Trigger (c) drains through the same pipeline (a) and (b) use, so a
 	// conversation tail smaller than ingestBatchSize still reaches the
 	// archive; flushBuffer's empty-buffer branch is the no-op, and T017's
 	// promotion-and-Save landing point inside it serves all three
 	// triggers.
-	return b.flushBuffer(ctx)
+	if err := b.flushBuffer(ctx); err != nil {
+		return b.restoreAfterFailedFlush(err)
+	}
+	return nil
 }
 
 // stage accumulates r's conversation advancement into staged (FR-008):
@@ -274,10 +370,11 @@ func (b *batchingEmitter) stage(r *rawrecord.MessageRecord) {
 // rejects, and validateAck re-derives the same policy over the returned
 // push.Result before anything promotes — so a 200 with short or rejected
 // accounting is an un-acked outcome: no promotion, no Save. Only then
-// does the landing point run: promoteAndSave merges the flushed
-// conversation's staged advancement into a cloned checkpoint, persists
-// the clone through store — every ack durable across process death
-// (FR-008) — and swaps it in as b.state only after the Save succeeds, so
+// does the landing point run: promoteAndSave re-loads the checkpoint
+// from store, merges the flushed conversation's staged advancement into
+// it, persists it through store — every ack durable across process
+// death (FR-008) — and swaps it in as b.state only after the Save
+// succeeds, so
 // a Save failure after an ack discards the promotion wholesale: the
 // aborting error wraps the store's cause ("checkpoint save failed"), the
 // in-memory checkpoint stays at its last durably-saved value, and the
@@ -309,8 +406,28 @@ func (b *batchingEmitter) flushBuffer(ctx context.Context) error {
 	convID := batch[0].ConversationID
 	defer delete(b.staged, convID)
 
+	return b.pushBatch(ctx, batch, convID)
+}
+
+// pushBatch is flushBuffer's pipeline half: it classifies and redacts
+// the drained batch, POSTs it as one bare JSON array, and — only on the
+// batch's ack — promotes the flushed conversation's staged advancement
+// and Saves through store (FR-008, FR-009). Every failure path returns
+// without promoting; flushBuffer owns what happens to the file after
+// that.
+func (b *batchingEmitter) pushBatch(ctx context.Context, batch []*rawrecord.MessageRecord, convID string) error {
 	classifyStart := time.Now()
-	redacted, err := b.redactor.RedactBatch(ctx, batch)
+	// A nil redactor — the ollama section absent or not enabled — is the
+	// unconfigured pass-through: the batch POSTs unredacted, exactly the
+	// nil-Redactor semantics 007's pushingEmitter applies per record, so
+	// an unconfigured Ollama keeps collect working on the batch path
+	// (data-model §9 scopes redaction provenance to configured
+	// redactors) and no classification failure can occur.
+	redacted := batch
+	var err error
+	if b.redactor != nil {
+		redacted, err = b.redactor.RedactBatch(ctx, batch)
+	}
 	classifyMs := time.Since(classifyStart).Milliseconds()
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrClassifierDown, err)
@@ -340,24 +457,87 @@ func (b *batchingEmitter) flushBuffer(ctx context.Context) error {
 	return nil
 }
 
+// restoreAfterFailedFlush enforces FR-009's file-level contract after a
+// failed end-of-run Flush: the checkpoint on disk must sit at the last
+// acked state, so the next run re-collects the failed batch from the
+// prior last_seen_ts. The emitter's per-ack Saves already keep it there
+// mid-run, but one writer outside this emitter can advance the file
+// past un-acked records: the collector's Run — which sees only Emit
+// success, not the ack gate — promotes each walked conversation and
+// Saves once at end of run, before the wiring's end-of-run Flush drains
+// the final conversation's tail. A tail flush that then fails would
+// leave that save contaminating the file with advancement for records
+// that never reached the archive. The restore is gated on actual
+// divergence — statesEqual compares the file's content with b.state, so
+// a failed flush over an uncontaminated file (mid-run semantics, or a
+// run whose collector never Saved) writes nothing and the "no Save for
+// a failed batch" contract holds — and rewrites b.state, the last
+// durably-acked checkpoint, only over genuinely contaminated content:
+// acked batches stay advanced, the un-acked tail rolls back, and
+// anything the collector's final Save carried that this emitter does
+// not own (user refresh promotions) dies with the restore and re-emits
+// next run, at-least-once under the ingest's content-hash dedup. A
+// restore that itself fails — the same disk that just refused a Save —
+// joins its error so the run reports both the flush failure and the
+// file's uncertain state; the original flush error stays first for
+// exit-code classification.
+func (b *batchingEmitter) restoreAfterFailedFlush(err error) error {
+	current, lerr := b.store.Load()
+	if lerr != nil {
+		return errors.Join(err, fmt.Errorf("batch: reading the checkpoint before restoring it after a failed flush: %w", lerr))
+	}
+	if statesEqual(current, b.state) {
+		return err
+	}
+	if rerr := b.store.Save(b.state); rerr != nil {
+		return errors.Join(err, fmt.Errorf("batch: restoring the checkpoint to its last acked state after a failed flush: %w", rerr))
+	}
+	return err
+}
+
+// statesEqual reports whether two checkpoints carry the same persisted
+// content. It compares the JSON encodings — encoding/json sorts map
+// keys, so the encoding is deterministic for the same logical content —
+// which makes the comparison exactly as broad as what a Save can change
+// and no broader. A marshal failure (an unencodable state) reads as
+// unequal, failing safe toward the restore.
+func statesEqual(a, b *collector.CollectorState) bool {
+	ab, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	bb, err := json.Marshal(b)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(ab, bb)
+}
+
 // promoteAndSave is the ack-gated landing point's state half (FR-008,
-// FR-009, data-model §4): it merges the flushed conversation's staged
-// advancement into a deep clone of the run's checkpoint, persists the
-// clone through store — the immediate, 0600 atomic temp+rename write
-// FileStateStore already provides — and swaps the clone in as b.state
-// only after the Save succeeds. The clone is the discard mechanism for
-// the spec's Save-failure-after-ack edge case (ENOSPC, permission denied,
-// I/O error on the collector machine): the batch is treated as failed
-// despite the ingest ack — the aborting error wraps the store's cause so
-// errors.Is recovers it (CS-006) — and b.state still holds the last
-// durably-saved checkpoint, so the promotion cannot leak into a later
-// batch's Save. The run continues past a per-conversation Emit error and
-// only the CLI layer aborts, so an in-place promotion would otherwise
-// ride the next conversation's successful Save into the file and break
-// the re-run's re-collection guarantee. records is the acked batch;
-// latestCollectedAt derives from it the LastSeenAt the promotion stamps.
+// FR-009, data-model §4): it re-loads the checkpoint from store, merges
+// the flushed conversation's staged advancement into it, persists it
+// through store — the immediate, 0600 atomic temp+rename write
+// FileStateStore already provides — and swaps it in as b.state only
+// after the Save succeeds. Re-loading (rather than cloning b.state) is
+// what keeps every acked promotion additive: the file can hold content
+// this emitter does not own — the collector's Run Saves its own
+// walk-level promotions and user-refresh promotions once at end of run
+// (007's save-if-advanced) — and merging into the loaded base never
+// clobbers them, while promoteStaging's never-backward rules keep the
+// merge order-free. The unswapped b.state is the discard mechanism for
+// the spec's Save-failure-after-ack edge case (ENOSPC, permission
+// denied, I/O error on the collector machine): the batch is treated as
+// failed despite the ingest ack — the aborting error wraps the store's
+// cause so errors.Is recovers it (CS-006) — and b.state still holds the
+// last durably-saved checkpoint, so the promotion cannot leak into a
+// later batch's Save or the failed-flush restore. records is the acked
+// batch; latestCollectedAt derives from it the LastSeenAt the promotion
+// stamps.
 func (b *batchingEmitter) promoteAndSave(convID string, records []*rawrecord.MessageRecord) error {
-	promoted := cloneState(b.state)
+	promoted, err := b.store.Load()
+	if err != nil {
+		return fmt.Errorf("batch: reloading the checkpoint before promoting %s: %w", convID, err)
+	}
 	promoteStaging(promoted, convID, b.staged[convID], latestCollectedAt(records))
 	if err := b.store.Save(promoted); err != nil {
 		return fmt.Errorf("batch: checkpoint save failed after acking %s: %w", convID, err)
@@ -408,40 +588,6 @@ func promoteStaging(state *collector.CollectorState, convID string, staged batch
 		}
 		entry.Threads[threadTS] = latest
 	}
-}
-
-// cloneState returns a deep copy of state: a new CollectorState whose
-// Conversations map holds a copy of every ConversationState and, inside
-// each, a copy of its Threads map, plus a copy of Users. The deep copy is
-// what makes promoteAndSave's swap a real transaction: a promotion merged
-// into the clone can be dropped whole when the Save fails, because
-// nothing the merge touched is shared with b.state. It mirrors the
-// unexported clone helpers collector.MemoryStateStore snapshots with
-// (cloneConversations, cloneUserState), restated here for the same reason
-// promoteStaging restates the merge: no shared seam. Entries are never
-// nil — the state a run Loads comes through validation, which rejects
-// null entries on both JSON boundaries.
-func cloneState(state *collector.CollectorState) *collector.CollectorState {
-	cloned := &collector.CollectorState{
-		Conversations: make(map[string]*collector.ConversationState, len(state.Conversations)),
-	}
-	for id, entry := range state.Conversations {
-		copied := *entry
-		if entry.Threads != nil {
-			copied.Threads = make(map[string]string, len(entry.Threads))
-			for ts, latest := range entry.Threads {
-				copied.Threads[ts] = latest
-			}
-		}
-		cloned.Conversations[id] = &copied
-	}
-	if state.Users != nil {
-		cloned.Users = make(collector.UserState, len(state.Users))
-		for id, updated := range state.Users {
-			cloned.Users[id] = updated
-		}
-	}
-	return cloned
 }
 
 // latestCollectedAt returns the collected_at of the batch's greatest-ts

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -103,8 +104,9 @@ func (f *fakeClassifier) Classify(_ context.Context, texts []string) ([]redact.C
 // its outputs, so re-decoding the full record here would re-test
 // rawrecord, not the emitter.
 type postedRecord struct {
-	ConversationID string `json:"conversation_id"`
-	TS             string `json:"ts"`
+	ConversationID string                  `json:"conversation_id"`
+	TS             string                  `json:"ts"`
+	Redaction      rawrecord.RedactionInfo `json:"redaction"`
 }
 
 // ingestRecorder is a stand-in ingest receiver: an httptest server that
@@ -455,14 +457,16 @@ func posted(conversationID, ts string) postedRecord {
 
 // assertPostedBatch compares one posted batch against the expected
 // (conversation, ts) sequence — emit order, which the redaction pipeline
-// preserves and the bare-array POST carries.
+// preserves and the bare-array POST carries. The comparison is
+// field-by-field because postedRecord's redaction block carries a slice
+// (Categories), which makes the struct non-comparable with ==.
 func assertPostedBatch(t *testing.T, got, want []postedRecord) {
 	t.Helper()
 	if len(got) != len(want) {
 		t.Fatalf("posted batch has %d records, want %d: got %+v", len(got), len(want), got)
 	}
 	for i, wantRec := range want {
-		if got[i] != wantRec {
+		if got[i].ConversationID != wantRec.ConversationID || got[i].TS != wantRec.TS {
 			t.Errorf("posted record %d = %+v, want %+v", i, got[i], wantRec)
 		}
 	}
@@ -1152,5 +1156,230 @@ func TestBatchingEmitter_EmptyRunLeavesStateFileByteEqual(t *testing.T) {
 	}
 	if !bytes.Equal(before, after) {
 		t.Errorf("state file changed on an empty run: before %d bytes, after %d bytes, want byte-equal (no Save when nothing advanced)", len(before), len(after))
+	}
+}
+
+// TestNewBatchingEmitter pins the construction seam the wiring (T018)
+// drives: NewBatchingEmitter validates the pipeline's pair invariants —
+// pusher, state, and store present, both batch sizes positive — rejects
+// each with an error naming the violation, and on the happy path returns
+// an emitter satisfying collector.RecordEmitter with staged and totals
+// initialized and Out defaulted to io.Discard.
+func TestNewBatchingEmitter(t *testing.T) {
+	ingest := newIngestRecorder(t)
+	store := &collector.MemoryStateStore{}
+	state, err := store.Load()
+	if err != nil {
+		t.Fatalf("MemoryStateStore.Load: %v", err)
+	}
+	pusher, err := push.New(push.Options{
+		IngestURL: ingest.url,
+		Client:    ingest.server.Client(),
+	})
+	if err != nil {
+		t.Fatalf("push.New: %v", err)
+	}
+	valid := Options{
+		Pusher:          pusher,
+		State:           state,
+		Store:           store,
+		IngestBatchSize: 2,
+		RedactBatchSize: 100,
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func(*Options)
+		wantErr string
+	}{
+		{"pusher nil", func(o *Options) { o.Pusher = nil }, "pusher is nil"},
+		{"state nil", func(o *Options) { o.State = nil }, "state is nil"},
+		{"store nil", func(o *Options) { o.Store = nil }, "store is nil"},
+		{"ingest batch size zero", func(o *Options) { o.IngestBatchSize = 0 }, "ingest batch size 0 must be at least 1"},
+		{"redact batch size zero", func(o *Options) { o.RedactBatchSize = 0 }, "redact batch size 0 must be at least 1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := valid
+			tc.mutate(&opts)
+			emitter, err := NewBatchingEmitter(opts)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("NewBatchingEmitter error = %v, want an error containing %q", err, tc.wantErr)
+			}
+			if emitter != nil {
+				t.Errorf("NewBatchingEmitter returned emitter %v alongside its error, want nil", emitter)
+			}
+		})
+	}
+
+	emitter, err := NewBatchingEmitter(valid)
+	if err != nil {
+		t.Fatalf("NewBatchingEmitter(valid): %v", err)
+	}
+	var asRecordEmitter collector.RecordEmitter = emitter
+	_ = asRecordEmitter
+	if emitter.staged == nil {
+		t.Errorf("constructed emitter staged map is nil, want initialized")
+	}
+	if emitter.totals == nil {
+		t.Errorf("constructed emitter totals map is nil, want initialized")
+	}
+	if emitter.out != io.Writer(io.Discard) {
+		t.Errorf("constructed emitter out = %v, want io.Discard when Options.Out is nil", emitter.out)
+	}
+}
+
+// TestBatchingEmitter_NilRedactorPostsUnredacted pins the batch path's
+// nil-Redactor pass-through — 007's unconfigured-Ollama semantics
+// preserved on the batch path (data-model §9 scopes redaction
+// provenance to configured redactors): with no redactor, a buffer-fill
+// flush POSTs the records exactly as emitted — their original
+// unconfigured-classifier redaction stamp, unmutated, no classification
+// running — and the ack still promotes and Saves the checkpoint.
+func TestBatchingEmitter_NilRedactorPostsUnredacted(t *testing.T) {
+	ingest := newIngestRecorder(t)
+	store := &collector.MemoryStateStore{}
+	state, err := store.Load()
+	if err != nil {
+		t.Fatalf("MemoryStateStore.Load: %v", err)
+	}
+	pusher, err := push.New(push.Options{
+		IngestURL: ingest.url,
+		Client:    ingest.server.Client(),
+	})
+	if err != nil {
+		t.Fatalf("push.New: %v", err)
+	}
+	emitter, err := NewBatchingEmitter(Options{
+		State:           state,
+		Store:           store,
+		Pusher:          pusher,
+		IngestBatchSize: 2,
+		RedactBatchSize: 100,
+	})
+	if err != nil {
+		t.Fatalf("NewBatchingEmitter: %v", err)
+	}
+
+	first := emitterRecord(t, "C100", "1712150400.000100", "first message")
+	second := emitterRecord(t, "C100", "1712150400.000200", "second message")
+	for _, r := range []*rawrecord.MessageRecord{first, second} {
+		if err := emitter.Emit(context.Background(), r); err != nil {
+			t.Fatalf("Emit(%s %s): %v", r.ConversationID, r.TS, err)
+		}
+	}
+	if got := ingest.batchCount(); got != 1 {
+		t.Fatalf("batches POSTed = %d after the buffer filled, want 1 (nil redactor still pushes)", got)
+	}
+	for i, want := range []*rawrecord.MessageRecord{first, second} {
+		got := ingest.batches[0][i]
+		if got.ConversationID != want.ConversationID || got.TS != want.TS {
+			t.Errorf("posted record %d = %s %s, want %s %s (emit order preserved)", i, got.ConversationID, got.TS, want.ConversationID, want.TS)
+		}
+		if got.Redaction.Classifier != fixtureUnconfiguredClassifier {
+			t.Errorf("posted record %d redaction classifier = %q, want the record's own %q (nil redactor passes records through unredacted, no stamp)", i, got.Redaction.Classifier, fixtureUnconfiguredClassifier)
+		}
+		if got.Redaction.Redacted {
+			t.Errorf("posted record %d marked redacted under a nil redactor, want unredacted pass-through", i)
+		}
+	}
+	persisted, err := store.Load()
+	if err != nil {
+		t.Fatalf("loading persisted state: %v", err)
+	}
+	if got := lastSeen(persisted, "C100"); got != "1712150400.000200" {
+		t.Errorf("persisted last_seen_ts = %q after the acked unredacted batch, want 1712150400.000200 (nil redactor still ack-gates promotion)", got)
+	}
+}
+
+// TestBatchingEmitter_FailedTailFlushRestoresLastAckedState pins the
+// FR-009 file-level contract after a failed end-of-run Flush: the
+// collector's Run sees only Emit success — Emit buffers, the ack gate
+// comes later — so it promotes each walked conversation and Saves once
+// at end of run, before the wiring's Flush drains the final
+// conversation's tail. A tail flush that then fails must not leave that
+// save advancing the checkpoint past records that never reached the
+// archive: the restore rewrites the last acked state over the
+// contamination, so the acked advancement survives, the un-acked tail
+// rolls back, and the next run re-collects it from the prior
+// last_seen_ts.
+func TestBatchingEmitter_FailedTailFlushRestoresLastAckedState(t *testing.T) {
+	h := newEmitterHarness(t, 3, 100)
+
+	// Three records fill, flush, ack, and Save: the checkpoint is
+	// durably at the third record's ts.
+	h.emit(t, emitterRecord(t, "C100", "1712150400.000100", "one"))
+	h.emit(t, emitterRecord(t, "C100", "1712150400.000200", "two"))
+	h.emit(t, emitterRecord(t, "C100", "1712150400.000300", "three"))
+	if got := h.saves(t); got != 1 {
+		t.Fatalf("saves = %d after the first acked batch, want 1", got)
+	}
+	// A fourth record buffers as the conversation's un-flushed tail.
+	h.emit(t, emitterRecord(t, "C100", "1712150400.000400", "four"))
+	h.buffered(t, 1)
+
+	// The collector's end-of-run Save: Run saw the tail's Emit succeed,
+	// so its walk-level promotion writes ts .000400 into the file before
+	// the wiring's Flush drains the tail. This is the contamination the
+	// restore exists to undo.
+	walkLevel := h.loadedState(t)
+	walkLevel.Conversations["C100"].LastSeenTS = "1712150400.000400"
+	if err := h.store.Save(walkLevel); err != nil {
+		t.Fatalf("simulating the collector's end-of-run Save: %v", err)
+	}
+	if got := lastSeen(h.loadedState(t), "C100"); got != "1712150400.000400" {
+		t.Fatalf("contamination setup: persisted last_seen_ts = %q, want 1712150400.000400", got)
+	}
+
+	// The tail flush fails: the classifier is down on its second call
+	// (the first classified the acked batch).
+	h.classifier.errorsByCall = map[int]error{1: errOllamaDown}
+	err := h.flushErr()
+	if !errors.Is(err, ErrClassifierDown) {
+		t.Fatalf("failed tail Flush error = %v, want it to wrap ErrClassifierDown", err)
+	}
+
+	// The restore rolled the file back to the last acked state: the
+	// acked .000300 advancement survives, the un-acked .000400
+	// contamination is gone, and the next run re-collects the tail.
+	if got := lastSeen(h.loadedState(t), "C100"); got != "1712150400.000300" {
+		t.Errorf("persisted last_seen_ts = %q after the failed tail flush, want 1712150400.000300 (the collector's walk-level promotion of un-acked records rolled back)", got)
+	}
+}
+
+// TestBatchingEmitter_AckedBatchPreservesForeignCheckpointContent pins
+// the Load-merge promotion base: the collector's end-of-run Save can
+// persist content this emitter does not own — user refresh promotions
+// (007's refreshUsers) — and a later acked batch's Save must not
+// clobber it. promoteAndSave re-loads the file and merges the batch's
+// staging into it, so every ack is additive over everything already
+// persisted, never a rewrite of what b.state alone remembers.
+func TestBatchingEmitter_AckedBatchPreservesForeignCheckpointContent(t *testing.T) {
+	h := newEmitterHarness(t, 2, 100)
+
+	h.emit(t, emitterRecord(t, "C100", "1712150400.000100", "one"))
+	h.emit(t, emitterRecord(t, "C100", "1712150400.000200", "two")) // fill: ack and Save
+
+	// The collector's user refresh lands in the file between the two
+	// conversations' batches — foreign content the emitter never staged.
+	// UserState values are User.Updated — Unix seconds.
+	withUsers := h.loadedState(t)
+	withUsers.Users = collector.UserState{"U00000001": 1764906000}
+	if err := h.store.Save(withUsers); err != nil {
+		t.Fatalf("simulating the collector's user refresh Save: %v", err)
+	}
+
+	h.emit(t, emitterRecord(t, "C200", "1712150400.000100", "three"))
+	h.emit(t, emitterRecord(t, "C200", "1712150400.000200", "four")) // fill: ack and Save
+
+	final := h.loadedState(t)
+	if got := lastSeen(final, "C100"); got != "1712150400.000200" {
+		t.Errorf("persisted C100 last_seen_ts = %q, want 1712150400.000200 (earlier ack intact)", got)
+	}
+	if got := lastSeen(final, "C200"); got != "1712150400.000200" {
+		t.Errorf("persisted C200 last_seen_ts = %q, want 1712150400.000200 (new ack promoted)", got)
+	}
+	if got, ok := final.Users["U00000001"]; !ok || got != 1764906000 {
+		t.Errorf("foreign user promotion = %v (present: %t), want U00000001 at 1764906000 to survive the acked batch's Save", final.Users, ok)
 	}
 }
