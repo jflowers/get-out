@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -504,5 +505,117 @@ func TestPutMessages_NullTextIndexesAsEmpty(t *testing.T) {
 		if got := ftsMatches(t, s, term); got != 0 {
 			t.Errorf("MATCH %q against a textless row = %d, want 0", term, got)
 		}
+	}
+}
+
+// TestPutMessages_RetightensSidecarsAfterBatchCommit pins the write-path
+// half of store-schema FR-008 that tightenSidecars' doc claims: a database
+// restored as only the .db file reopens writable with its sidecars carrying
+// a permissive default mode (SQLite creates them from filesystem defaults,
+// as a restore or an unclean shutdown leaves them), and the first batch
+// write commits against that state — the write path re-tightens both to
+// 0600 once the commit lands, so committed message content is never group-
+// or world-readable.
+func TestPutMessages_RetightensSidecarsAfterBatchCommit(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.db")
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open the original store: %v", err)
+	}
+	if err := s.PutMessages([]rawrecord.MessageRecord{
+		validMessage("C06RESTO", "1775347200.000100", "pre-restore content", "2026-04-05T10:00:00Z"),
+	}); err != nil {
+		t.Fatalf("seed the original store: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close the original store: %v", err)
+	}
+
+	// The restore: only the database file survives.
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Remove(sidecarPath(path, suffix)); err != nil {
+			t.Fatalf("remove the %s sidecar for the restore: %v", suffix, err)
+		}
+	}
+
+	s, err = Open(path)
+	if err != nil {
+		t.Fatalf("reopen the restored store: %v", err)
+	}
+	defer s.Close()
+
+	// SQLite materializes the sidecars during the reopened store's own
+	// reads, so the restoration's permissive default is reproduced the way
+	// TestOpen_TightensPreExistingPermissiveFiles reproduces one — an
+	// explicit chmod to 0644 that holds whatever the umask is. The batch
+	// write then commits against permissive sidecars, and only the write
+	// path's post-commit re-tighten can restore 0600.
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Chmod(sidecarPath(path, suffix), 0o644); err != nil {
+			t.Fatalf("loosen the %s sidecar to 0644: %v", suffix, err)
+		}
+	}
+	if err := s.PutMessages([]rawrecord.MessageRecord{
+		validMessage("C06RESTO", "1775347200.000200", "post-restore content", "2026-04-05T10:01:00Z"),
+	}); err != nil {
+		t.Fatalf("write the post-restore batch: %v", err)
+	}
+
+	for _, suffix := range []string{"-wal", "-shm"} {
+		sidecar := sidecarPath(path, suffix)
+		info, err := os.Stat(sidecar)
+		if err != nil {
+			t.Fatalf("stat %s after the batch commit: %v", sidecar, err)
+		}
+		if got := info.Mode().Perm(); got != dbPerm {
+			t.Errorf("sidecar %s mode after the batch commit = %o, want %o: the write path must re-tighten what the write leaves permissive", sidecar, got, dbPerm)
+		}
+	}
+}
+
+// TestPutMethods_EmptyBatchesAreNoOps pins the no-op rule all three Put
+// methods document (write.go), plus the fixture generator's matching rule:
+// nil and empty batches store nothing and error nothing, and a non-positive
+// GenerateTermMessages n likewise stores nothing — the seeded row counts
+// are unchanged after all of them.
+func TestPutMethods_EmptyBatchesAreNoOps(t *testing.T) {
+	f := SeedFixture(t)
+	s := f.Store
+
+	calls := []struct {
+		name string
+		call func() error
+	}{
+		{"PutMessages nil", func() error { return s.PutMessages(nil) }},
+		{"PutMessages empty", func() error { return s.PutMessages([]rawrecord.MessageRecord{}) }},
+		{"PutConversations nil", func() error { return s.PutConversations(nil) }},
+		{"PutConversations empty", func() error { return s.PutConversations([]Conversation{}) }},
+		{"PutUsers nil", func() error { return s.PutUsers(nil) }},
+		{"PutUsers empty", func() error { return s.PutUsers([]User{}) }},
+	}
+	for _, call := range calls {
+		if err := call.call(); err != nil {
+			t.Errorf("%s: want no error, got %v", call.name, err)
+		}
+	}
+	f.GenerateTermMessages(t, f.ConvC, "noop", 0)
+
+	if got := messageCount(t, s); got != 15 {
+		t.Errorf("messages rows after the no-op calls = %d, want the seeded 15", got)
+	}
+	var conversationRows, userRows int
+	if err := s.db.QueryRow(`SELECT count(*) FROM conversations`).Scan(&conversationRows); err != nil {
+		t.Fatalf("count conversations rows: %v", err)
+	}
+	if conversationRows != len(f.Conversations) {
+		t.Errorf("conversations rows after the no-op calls = %d, want the seeded %d", conversationRows, len(f.Conversations))
+	}
+	if err := s.db.QueryRow(`SELECT count(*) FROM users`).Scan(&userRows); err != nil {
+		t.Fatalf("count users rows: %v", err)
+	}
+	if userRows != len(f.Users) {
+		t.Errorf("users rows after the no-op calls = %d, want the seeded %d", userRows, len(f.Users))
 	}
 }

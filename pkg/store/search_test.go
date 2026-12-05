@@ -177,8 +177,10 @@ func TestSearch_LimitClampsAt200(t *testing.T) {
 
 // TestSearch_OperatorsAndQuotesAreInertText covers FR-002: the literal
 // string NEAR(a b) OR * — FTS5 operators and a wildcard — searches as
-// plain text and matches its message, and unbalanced double quotes in the
-// query succeed as literal text rather than raising syntax errors.
+// plain text and matches its message, unbalanced double quotes in the
+// query succeed as literal text rather than raising syntax errors, and a
+// pure-punctuation query — every term tokenless — matches nothing without
+// ever raising a syntax error.
 func TestSearch_OperatorsAndQuotesAreInertText(t *testing.T) {
 	f := SeedFixture(t)
 	const (
@@ -204,6 +206,14 @@ func TestSearch_OperatorsAndQuotesAreInertText(t *testing.T) {
 	results = mustSearch(t, v, `says "hello`, SearchOptions{})
 	if len(results) != 1 || results[0].TS != quotedTS {
 		t.Errorf("search %q returned %v, want exactly ts %s", `says "hello`, searchResultTSs(results), quotedTS)
+	}
+
+	// A pure-punctuation query contributes no tokens to the rendered
+	// phrase, so it matches nothing — never a syntax error (mustSearch
+	// fails the test on any error).
+	results = mustSearch(t, v, `*`, SearchOptions{})
+	if len(results) != 0 {
+		t.Errorf("search %q returned %v, want no results: a query whose terms are all tokenless matches nothing", `*`, searchResultTSs(results))
 	}
 }
 
@@ -390,7 +400,10 @@ func TestSearch_RevisionResolvedTextIsSearchable(t *testing.T) {
 
 // TestSearch_MalformedFiltersAreRejected covers the search half of
 // store-access FR-004: filter identifiers that miss the rawrecord-safe
-// charset fail as validation errors before any SQL runs.
+// charset fail as validation errors before any SQL runs, and so do
+// non-canonical time bounds — an RFC 3339 timestamp or a fractionless ts
+// would compare lexicographically against canonical ts text and silently
+// empty (Since) or unbound (Until) the result.
 func TestSearch_MalformedFiltersAreRejected(t *testing.T) {
 	f := SeedFixture(t)
 	v := mustSearchView(t, f, f.ConvA)
@@ -402,6 +415,10 @@ func TestSearch_MalformedFiltersAreRejected(t *testing.T) {
 		{"conversation", SearchOptions{ConversationID: "../raw"}},
 		{"conversation", SearchOptions{ConversationID: `C06'; DROP TABLE messages; --`}},
 		{"user", SearchOptions{UserID: "x' OR '1'='1"}},
+		{"since", SearchOptions{Since: "2026-04-06T00:00:00Z"}},
+		{"since", SearchOptions{Since: "1775383200"}},
+		{"until", SearchOptions{Until: "2026-04-06T00:00:00Z"}},
+		{"until", SearchOptions{Until: "not-a-ts"}},
 	} {
 		results, err := v.Search(f.TermPlain, tc.opts)
 		if err == nil {

@@ -51,15 +51,17 @@ LIMIT ? OFFSET ?`
 // match-everything query. opts carries the optional filters —
 // ConversationID and UserID, validated against the rawrecord-safe charset
 // before any SQL runs, and Since as the inclusive and Until as the
-// exclusive ts bound in canonical seconds.microseconds text compared
-// lexicographically, which is chronological order (design decision 5) —
-// and the paging window, resolved through the shared paging contract: a
-// zero or negative limit to 50, a limit above 200 clamped to 200, a
-// negative offset to 0, and an offset above 10,000 returning no rows.
-// Results order by descending bm25 relevance with ts and id tie-breaks.
-// Deleted messages never appear (FR-008), and every result carries its
-// redaction state (FR-009). A store closed since the view was constructed
-// fails loudly.
+// exclusive ts bound in canonical seconds.microseconds text — validated
+// against that canonical shape like the identifiers, so a non-canonical
+// bound fails the query rather than silently emptying (Since) or
+// unbounding (Until) the result — and compared lexicographically, which
+// is chronological order (design decision 5) — and the paging window,
+// resolved through the shared paging contract: a zero or negative limit
+// to 50, a limit above 200 clamped to 200, a negative offset to 0, and an
+// offset above 10,000 returning no rows. Results order by descending bm25
+// relevance with ts and id tie-breaks. Deleted messages never appear
+// (FR-008), and every result carries its redaction state (FR-009). A
+// store closed since the view was constructed fails loudly.
 func (v *View) Search(query string, opts SearchOptions) ([]Message, error) {
 	matchExpr, err := fts5PhraseQuery(query)
 	if err != nil {
@@ -69,6 +71,12 @@ func (v *View) Search(query string, opts SearchOptions) ([]Message, error) {
 		return nil, fmt.Errorf("search: %w", err)
 	}
 	if err := validateFilterID("user", opts.UserID); err != nil {
+		return nil, fmt.Errorf("search: %w", err)
+	}
+	if err := validateTimeBound("since", opts.Since); err != nil {
+		return nil, fmt.Errorf("search: %w", err)
+	}
+	if err := validateTimeBound("until", opts.Until); err != nil {
 		return nil, fmt.Errorf("search: %w", err)
 	}
 	limit, offset, runnable := normalizePaging(opts.Limit, opts.Offset)
@@ -92,6 +100,26 @@ func (v *View) Search(query string, opts SearchOptions) ([]Message, error) {
 		return nil, fmt.Errorf("search: %w", err)
 	}
 	return results, nil
+}
+
+// validateTimeBound checks an optional ts bound — SearchOptions.Since or
+// SearchOptions.Until — against the canonical seconds.microseconds shape
+// the write path enforces on every stored ts (store-access FR-004). An
+// empty value is valid and means "no bound": the calling query treats it
+// as absent, mirroring the write path's optional thread_ts. A non-canonical
+// value — an RFC 3339 timestamp, for example — would compare
+// lexicographically against canonical ts text and silently empty (Since)
+// or unbound (Until) the result, so it fails the query with a validation
+// error naming it before any SQL runs. kind names the bound in the error,
+// for example "since" or "until".
+func validateTimeBound(kind, bound string) error {
+	if bound == "" {
+		return nil
+	}
+	if !tsPattern.MatchString(bound) {
+		return fmt.Errorf("%s bound %q does not match %s", kind, bound, canonicalTSShape)
+	}
+	return nil
 }
 
 // searchSQL renders the full search statement for matchExpr and opts:

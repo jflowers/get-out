@@ -454,3 +454,92 @@ func TestOpenReadOnly_RefusesVersionMismatchInBothDirections(t *testing.T) {
 		})
 	}
 }
+
+// TestClose_ReturnsBusyCheckpointError pins store-schema FR-008's
+// "checkpoint failure is returned, not swallowed" scenario: with a read
+// transaction open on a second connection — a snapshot spanning the frames
+// the seeded commits left in the write-ahead log — Close's TRUNCATE
+// checkpoint cannot reset the log, and the busy outcome surfaces as an
+// error naming the busy checkpoint rather than being silently dropped.
+func TestClose_ReturnsBusyCheckpointError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "store.db")
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open writable store: %v", err)
+	}
+	seedMessage(t, s.db)
+
+	// The second connection holds a read transaction whose snapshot spans
+	// the seeded WAL frames, pinning them against a truncating checkpoint.
+	reader, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open the reader connection: %v", err)
+	}
+	readTx, err := reader.Begin()
+	if err != nil {
+		t.Fatalf("begin the reader's transaction: %v", err)
+	}
+	var count int
+	if err := readTx.QueryRow(`SELECT count(*) FROM messages`).Scan(&count); err != nil {
+		t.Fatalf("take the reader's snapshot: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := readTx.Rollback(); err != nil {
+			t.Errorf("roll back the reader's transaction: %v", err)
+		}
+		if err := reader.Close(); err != nil {
+			t.Errorf("close the reader connection: %v", err)
+		}
+	})
+
+	err = s.Close()
+	if err == nil {
+		t.Fatalf("Close with a concurrent reader: want the busy checkpoint error, got nil")
+	}
+	if !strings.Contains(err.Error(), "busy") || !strings.Contains(err.Error(), "checkpoint") {
+		t.Errorf("Close error must name the busy checkpoint, got: %v", err)
+	}
+}
+
+// TestOpen_DirectoryPathsAreRejected pins the directory guard on both open
+// modes: a path that names a directory fails the writable open through
+// prepareDatabaseFile's tightenFileMode check and the read-only open
+// through its own stat check, each with an error naming the directory, and
+// neither returns a store.
+func TestOpen_DirectoryPathsAreRejected(t *testing.T) {
+	dir := t.TempDir()
+	dbDir := filepath.Join(dir, "store.db")
+	if err := os.Mkdir(dbDir, dbDirPerm); err != nil {
+		t.Fatalf("create the directory at the database path: %v", err)
+	}
+
+	t.Run("writable open", func(t *testing.T) {
+		s, err := Open(dbDir)
+		if err == nil {
+			s.Close()
+			t.Fatalf("writable Open of a directory: want an error, got nil")
+		}
+		if !strings.Contains(err.Error(), "is a directory") {
+			t.Errorf("error must name the directory, got: %v", err)
+		}
+		if s != nil {
+			t.Errorf("failed writable open must return a nil store")
+		}
+	})
+
+	t.Run("read-only open", func(t *testing.T) {
+		ro, err := OpenReadOnly(dbDir)
+		if err == nil {
+			ro.Close()
+			t.Fatalf("read-only Open of a directory: want an error, got nil")
+		}
+		if !strings.Contains(err.Error(), "is a directory") {
+			t.Errorf("error must name the directory, got: %v", err)
+		}
+		if ro != nil {
+			t.Errorf("failed read-only open must return a nil store")
+		}
+	})
+}
