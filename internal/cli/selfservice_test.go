@@ -1729,6 +1729,232 @@ func TestRunInit_AddServerToExistingCollectorMergesSections(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// T011 (specs/007-v2-cli-roles): US1 idempotent re-run — keep-or-change via
+// flags, inactive section preserved, invalid merge blocked
+// ---------------------------------------------------------------------------
+
+// TestRunInit_IdempotentReRunKeepsOrChangesAndBlocksInvalidMerge covers the
+// US1 idempotent re-run contract (spec.md US1 scenario 5, FR-005,
+// contracts/cli.md §1.4/§1.5 and §5.3): given a dual-role settings.json
+// produced by the two-invocation flow (a collector run, then the server add),
+// a non-interactive `get-out init --role collector` re-run MUST keep the
+// existing collector values when the role's flags are omitted — or passed
+// explicitly empty, which §1.4 defines as the same keep semantics — change
+// only the fields whose flags carry a new value (endpoint B replacing
+// endpoint A), preserve the inactive server section byte-equal in every
+// case, and, when the re-run's new value would make the merged settings
+// invalid, fail with the §1.6 field-prefixed validation error leaving the
+// existing file byte-identical (FR-004/FR-006: the merged Settings is
+// validated before any write, so a blocked re-run never damages the config
+// it was merging into).
+//
+// TDD red phase (research.md Decision 8): these cases define the contract
+// the T013-T022 implementation must satisfy. They are EXPECTED TO FAIL until
+// the init flags and role-aware merge path land — the failure is the red
+// signal, and the cases must never be weakened, skipped, or deleted to force
+// green.
+func TestRunInit_IdempotentReRunKeepsOrChangesAndBlocksInvalidMerge(t *testing.T) {
+	// Seed values shared by every case. Each collector value is non-default
+	// so a keep that silently fell back to the contracts/cli.md §1.2
+	// fresh-run defaults (or clobbered the field to empty) fails the value
+	// assertion instead of passing by coincidence.
+	const (
+		workspaceURL = "https://myteam.slack.com"
+		endpointA    = "https://ingest.example.invalid"
+		endpointB    = "https://ingest-b.example.invalid/push"
+		sshTarget    = "jay@lap1:2222"
+		serverBind   = "127.0.0.1:8080"
+	)
+
+	tests := []struct {
+		// name identifies the case in test output.
+		name string
+		// rerunArgs is run 3's argv beyond `--role collector`, exactly as
+		// the re-run is invoked: the keep cases carry no endpoint flag (or
+		// an explicit empty one — §1.4 treats both as keep), the change
+		// case carries endpoint B, and the blocked case carries the
+		// invalid candidate.
+		rerunArgs []string
+		// wantEndpoint is the expected collector.ingestEndpoint after the
+		// re-run (success cases only).
+		wantEndpoint string
+		// wantErrPart is the substring the re-run error must carry — the
+		// contracts/cli.md §1.6 field prefix; empty expects success.
+		wantErrPart string
+	}{
+		{
+			name:         "omitted endpoint flag keeps endpoint A",
+			wantEndpoint: endpointA,
+		},
+		{
+			name:         "explicit empty endpoint flag keeps endpoint A",
+			rerunArgs:    []string{"--ingest-endpoint", ""},
+			wantEndpoint: endpointA,
+		},
+		{
+			name:         "endpoint B change overwrites only the collector section",
+			rerunArgs:    []string{"--ingest-endpoint", endpointB},
+			wantEndpoint: endpointB,
+		},
+		{
+			name:        "non-https endpoint blocks the merge and leaves the file untouched",
+			rerunArgs:   []string{"--ingest-endpoint", "http://ingest.example.invalid"},
+			wantErrPart: "collector.ingestEndpoint",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// No t.Parallel: the case drives package-level cobra/flag state
+			// (configDir, noKeyring, rootCmd args) restored via t.Cleanup —
+			// the same sequential discipline withConfigDir follows.
+			dir := t.TempDir()
+			settingsPath := filepath.Join(dir, "settings.json")
+			stateDir := filepath.Join(dir, "state")
+			dataDir := filepath.Join(dir, "data")
+
+			// Run 1 seeds the collector role — quickstart §1's
+			// non-interactive invocation — so the collector section under
+			// re-run is precisely the file init itself writes.
+			collectorArgs := []string{
+				"--role", "collector",
+				"--slack-workspace-url", workspaceURL,
+				"--ingest-endpoint", endpointA,
+				"--ssh-target", sshTarget,
+				"--state-dir", stateDir,
+			}
+			if err := executeInitCommand(t, dir, collectorArgs...); err != nil {
+				t.Fatalf("run 1 (init --role collector) failed: %v", err)
+			}
+
+			// Run 2 adds the server role — quickstart §2's dual-role flow —
+			// so the collector re-run has an inactive section whose
+			// byte-equal preservation FR-004/FR-005 demand.
+			serverArgs := []string{
+				"--role", "server",
+				"--data-dir", dataDir,
+				"--ingest-bind", serverBind,
+			}
+			if err := executeInitCommand(t, dir, serverArgs...); err != nil {
+				t.Fatalf("run 2 (init --role server) failed to add the server role: %v", err)
+			}
+
+			// The re-run baseline: a dual-role file with both sections.
+			before, err := os.ReadFile(settingsPath)
+			if err != nil {
+				t.Fatalf("run 2 did not create settings.json: %v", err)
+			}
+			if sectionRaw(t, before, "collector") == nil {
+				t.Fatalf("seeded settings.json has no collector section:\n%s", before)
+			}
+			serverBefore := sectionRaw(t, before, "server")
+			if serverBefore == nil {
+				t.Fatalf("seeded settings.json has no server section:\n%s", before)
+			}
+
+			// Run 3 — the idempotent re-run under test.
+			rerunArgs := append([]string{"--role", "collector"}, tt.rerunArgs...)
+			err = executeInitCommand(t, dir, rerunArgs...)
+			if tt.wantErrPart != "" {
+				// Invalid merge blocked (FR-004/FR-006): the merged
+				// Settings fails validation before any write, so the error
+				// names the field and the existing dual-role file survives
+				// byte-identical.
+				if err == nil {
+					t.Fatalf("re-run with an invalid endpoint succeeded; the merged settings must fail Settings.Validate before any write (FR-006):\n%s", before)
+				}
+				if !strings.Contains(err.Error(), tt.wantErrPart) {
+					t.Errorf("re-run error = %q, want it to name %q (contracts/cli.md §1.6 field prefix)", err.Error(), tt.wantErrPart)
+				}
+				after, readErr := os.ReadFile(settingsPath)
+				if readErr != nil {
+					t.Fatalf("os.ReadFile(settings.json) after the blocked re-run: %v", readErr)
+				}
+				if string(after) != string(before) {
+					t.Errorf("settings.json changed across the blocked re-run — a failed merge must leave the existing file untouched (FR-006):\nbefore: %s\nafter:  %s", before, after)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("idempotent re-run (init --role collector) failed: %v", err)
+			}
+
+			// Write contract (§1.7): the re-run file exists with mode 0600.
+			info, err := os.Stat(settingsPath)
+			if err != nil {
+				t.Fatalf("settings.json disappeared across the re-run: %v", err)
+			}
+			if got := info.Mode().Perm(); got != 0600 {
+				t.Errorf("settings.json mode = %04o, want 0600 (contracts/cli.md §1.7)", got)
+			}
+
+			after, err := os.ReadFile(settingsPath)
+			if err != nil {
+				t.Fatalf("os.ReadFile(settings.json) error: %v", err)
+			}
+
+			// FR-005 inactive-section preservation: the re-run overwrites
+			// only the collector section; the server section stays
+			// byte-equal to what run 2 wrote (§1.5).
+			if sectionRaw(t, after, "collector") == nil {
+				t.Fatalf("re-run dropped the collector section:\n%s", after)
+			}
+			serverAfter := sectionRaw(t, after, "server")
+			if serverAfter == nil {
+				t.Fatalf("re-run dropped the server section — an idempotent re-run must overwrite only the chosen role's section (FR-005):\n%s", after)
+			}
+			if string(serverBefore) != string(serverAfter) {
+				t.Errorf("server section changed across the collector re-run — the inactive section must be preserved byte-equal (FR-004/FR-005, contracts/cli.md §1.5):\nbefore: %s\nafter:  %s", serverBefore, serverAfter)
+			}
+
+			// Round-trip contract: the re-run file reloads through the same
+			// loader the rest of the CLI uses and the merged Settings still
+			// validates (FR-004 — init validates the merged Settings before
+			// writing).
+			result, err := config.LoadSettings(settingsPath)
+			if err != nil {
+				t.Fatalf("LoadSettings round-trip after the re-run failed: %v", err)
+			}
+			if err := result.Settings.Validate(); err != nil {
+				t.Errorf("re-run settings failed Settings.Validate: %v", err)
+			}
+			if result.Collector == nil {
+				t.Fatal("round-tripped settings have no collector section after the re-run")
+			}
+			if result.Server == nil {
+				t.Fatal("round-tripped settings have no server section after the re-run")
+			}
+
+			// Collector values: the endpoint kept or changed per the case;
+			// every unflagged field keeps its seeded value — the §1.4 keep
+			// semantics fall back to the existing value, never to the §1.2
+			// fresh-run defaults.
+			if got := result.Collector.IngestEndpoint; got != tt.wantEndpoint {
+				t.Errorf("collector.ingestEndpoint = %q after the re-run, want %q", got, tt.wantEndpoint)
+			}
+			if got := result.Collector.SSHTarget; got != sshTarget {
+				t.Errorf("collector.sshTarget = %q after the re-run, want the kept value %q (falling back to the fresh-run default %q would lose the operator's value, not keep it)", got, sshTarget, config.DefaultCollectorSSHTarget)
+			}
+			if got := result.Collector.StateDir; got != stateDir {
+				t.Errorf("collector.stateDir = %q after the re-run, want the kept value %q", got, stateDir)
+			}
+			if got := result.SlackWorkspaceURL; got != workspaceURL {
+				t.Errorf("slackWorkspaceUrl = %q after the re-run, want the kept value %q", got, workspaceURL)
+			}
+
+			// Server values intact — the value-level view of the byte-equal
+			// check, with per-field diagnostics.
+			if got := result.Server.DataDir; got != dataDir {
+				t.Errorf("server.dataDir = %q after the collector re-run, want %q", got, dataDir)
+			}
+			if got := result.Server.IngestBind; got != serverBind {
+				t.Errorf("server.ingestBind = %q after the collector re-run, want %q", got, serverBind)
+			}
+		})
+	}
+}
+
 // TestCheckChrome_Reachable covers checkChrome's passing path: a live HTTP
 // server on 127.0.0.1 counts as a reachable Chrome debug port.
 func TestCheckChrome_Reachable(t *testing.T) {
