@@ -173,6 +173,53 @@ get-out collect
 get-out status
 ```
 
+### Ingest Receiver (`get-out ingest`, #24)
+
+Run the append-only ingest receiver on the archive machine (lap1): an HTTP
+server bound to `127.0.0.1` that accepts batches of raw records and appends
+them durably to the local archive's `raw/` tree — one JSONL line per record,
+fsync'd, under a per-day-file lock. It is the sole writer to `raw/`.
+
+```bash
+# Start with defaults: listens on 127.0.0.1:8765, archive at ~/.get-out
+get-out ingest
+
+# Custom archive root, address, larger batches, with metrics
+get-out ingest --archive-root /data/archive --addr 127.0.0.1:9090 \
+  --max-request-bytes 20971520 --metrics
+```
+
+The collector reaches the receiver through an SSH tunnel — no port is
+exposed on the LAN. The host component of `--addr` must be `127.0.0.1`
+(anything else fails at startup).
+
+Posting a batch (schema from `pkg/rawrecord`):
+
+```bash
+# Health check
+curl -s http://127.0.0.1:8765/healthz
+# {"status":"ok"}
+
+# Post a batch of records (one JSON object per array element)
+curl -s -X POST http://127.0.0.1:8765/ingest \
+  -H 'Content-Type: application/json' \
+  --data '[<record>, <record>, ...]'
+# {"accepted":2,"duplicate":0,"rejected":0,"errors":[]}
+
+# Replaying the same batch writes nothing the second time
+# {"accepted":0,"duplicate":2,"rejected":0,"errors":[{"index":0,...,"code":"duplicate"},...]}
+```
+
+Flags: `--addr` (loopback only), `--archive-root` (default `~/.get-out`),
+`--max-request-bytes` (default 10 MiB; larger bodies get `413`), `--metrics`
+(optional Prometheus counters at `GET /metrics`). Records rejected by
+schema validation, the classifier guard (unredacted records without
+classifier proof), or path checks are counted in `rejected` with per-record
+`errors` entries — the batch still answers `200`. Malformed envelopes
+answer `400`, oversized bodies `413`, and durable-write failures `500` with
+per-file durable progress. `SIGINT`/`SIGTERM` drain in-flight requests and
+exit 0.
+
 ### Discover People (removed in #19 — to be reintroduced via `collect` pipeline)
 
 Populate `people.json` with users from your configured conversations:
