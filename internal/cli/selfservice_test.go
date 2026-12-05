@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/huh"
 	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/secrets"
@@ -3621,6 +3623,267 @@ func TestCheckCollectorState_TraversalConfigDir(t *testing.T) {
 	for _, sub := range []string{"collector-state.json", "traversal", `--config`} {
 		if !strings.Contains(out, sub) {
 			t.Errorf("output missing %q\noutput: %s", sub, out)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// T020 (specs/007-v2-cli-roles): US1 Ctrl-C classification and idempotent
+// re-run byte-equality — unit level; the command-path cases in T009-T012
+// stay the end-to-end contract that turns green when the T021 runInit
+// wiring lands
+// ---------------------------------------------------------------------------
+
+// TestInitPromptError_MatchesHuhAbortViaErrorsIs covers T020's Ctrl-C
+// contract (spec Edge Case 9, contracts/cli.md §1.3 and §1.8) at the unit
+// level: initPromptError MUST recognize a huh user abort through the
+// errors.Is chain — huh's form.Run returns ErrUserAborted raw, and the
+// wraps it travels through must not hide it — and render it as the clean
+// "canceled, nothing written" error the command returns for exit code 1,
+// while a non-abort huh failure keeps the T019 stage context without the
+// abort clause.
+func TestInitPromptError_MatchesHuhAbortViaErrorsIs(t *testing.T) {
+	tests := []struct {
+		// name identifies the case in test output.
+		name string
+		// stage is the initInteractive stage label under test.
+		stage string
+		// err is the huh form error initPromptError classifies.
+		err error
+		// wantAbort selects the expected branch: true for the Edge Case 9
+		// abort clause, false for the plain stage wrap.
+		wantAbort bool
+	}{
+		{
+			name:      "raw huh abort at role selection",
+			stage:     "role selection",
+			err:       huh.ErrUserAborted,
+			wantAbort: true,
+		},
+		{
+			name:      "wrapped huh abort at collector fields",
+			stage:     "collector fields",
+			err:       fmt.Errorf("form run: %w", huh.ErrUserAborted),
+			wantAbort: true,
+		},
+		{
+			name:  "non-abort huh failure keeps stage context",
+			stage: "server fields",
+			err:   fmt.Errorf("terminal setup failed"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := initPromptError(tt.stage, tt.err)
+			if got == nil {
+				t.Fatal("initPromptError returned nil for a non-nil error")
+			}
+			// The abort sentinel MUST stay reachable through the wrap so
+			// the command boundary (and any further wrapping there) can
+			// still match huh.ErrUserAborted via errors.Is.
+			if isAbort := errors.Is(got, huh.ErrUserAborted); isAbort != tt.wantAbort {
+				t.Errorf("errors.Is(got, huh.ErrUserAborted) = %v, want %v (got: %v)", isAbort, tt.wantAbort, got)
+			}
+			// Both branches name the stage so the operator can tell which
+			// form they escaped.
+			if !strings.Contains(got.Error(), tt.stage) {
+				t.Errorf("initPromptError error = %q, want it to name the stage %q", got.Error(), tt.stage)
+			}
+			if tt.wantAbort && !strings.Contains(got.Error(), "no settings were written") {
+				t.Errorf("abort error = %q, want the Edge Case 9 no-write clause", got.Error())
+			}
+			if !tt.wantAbort && strings.Contains(got.Error(), "no settings were written") {
+				t.Errorf("non-abort error = %q, must not claim the abort no-write clause", got.Error())
+			}
+			// The original error stays in the chain (CS-006: %w wraps).
+			if !strings.Contains(got.Error(), tt.err.Error()) {
+				t.Errorf("initPromptError error = %q, want it to carry the original %q", got.Error(), tt.err.Error())
+			}
+		})
+	}
+}
+
+// TestInitChain_IdenticalReRunValuesRenderByteEqualFile covers T020's
+// idempotency invariant (FR-005, contracts/cli.md §1.5: "Re-running for
+// the same role with identical values is a logical no-op (byte-equal when
+// formatting stable)"): the chain the T021 runInit wiring will drive —
+// LoadSettings → buildCollectorConfig/buildServerConfig → mergeSettings →
+// atomicWriteSettings — MUST be a fixed point. A re-run that supplies the
+// same values (explicitly, or by omitting every flag so the builders fall
+// back to the file the previous run wrote) rebuilds the same merged
+// Settings and re-renders byte-equal settings.json bytes through the
+// single stable two-space MarshalIndent rendering.
+//
+// The huh forms never run here — the cases exercise the deterministic
+// merge/render chain directly, the same level TestBuild*/TestMerge*/
+// TestAtomicWrite* pin — because a huh form cannot run headlessly under
+// go test (T019's seam rationale).
+func TestInitChain_IdenticalReRunValuesRenderByteEqualFile(t *testing.T) {
+	// runInitChain simulates one non-interactive init invocation for role
+	// at settingsPath with flags — exactly the builder → merge → atomic
+	// write sequence T021's runInit wires, seeded by LoadSettings the way
+	// the orchestration loads before branching.
+	runInitChain := func(t *testing.T, settingsPath, role string, flags initFlags) {
+		t.Helper()
+		result, err := config.LoadSettings(settingsPath)
+		if err != nil {
+			t.Fatalf("LoadSettings(%s) failed: %v", settingsPath, err)
+		}
+		var merged *config.Settings
+		switch role {
+		case "collector":
+			var built *config.CollectorConfig
+			built, err = buildCollectorConfig(flags, result.Settings)
+			if err != nil {
+				t.Fatalf("buildCollectorConfig failed: %v", err)
+			}
+			merged, err = mergeSettings(result.Settings, role, built)
+		case "server":
+			var built *config.ServerConfig
+			built, err = buildServerConfig(flags, result.Settings)
+			if err != nil {
+				t.Fatalf("buildServerConfig failed: %v", err)
+			}
+			merged, err = mergeSettings(result.Settings, role, built)
+		default:
+			t.Fatalf("unknown role %q", role)
+		}
+		if err != nil {
+			t.Fatalf("mergeSettings(%s) failed: %v", role, err)
+		}
+		if err := atomicWriteSettings(settingsPath, merged); err != nil {
+			t.Fatalf("atomicWriteSettings(%s) failed: %v", settingsPath, err)
+		}
+	}
+	readSettings := func(t *testing.T, path string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("os.ReadFile(%s) failed: %v", path, err)
+		}
+		return data
+	}
+
+	t.Run("identical explicit collector flags re-render byte-equal", func(t *testing.T) {
+		dir := t.TempDir()
+		settingsPath := filepath.Join(dir, "settings.json")
+		flags := initFlags{
+			Role:           "collector",
+			IngestEndpoint: "https://ingest.example.invalid",
+			SSHTarget:      "jay@lap1:2222",
+			StateDir:       filepath.Join(dir, "state"),
+		}
+		runInitChain(t, settingsPath, "collector", flags)
+		first := readSettings(t, settingsPath)
+		runInitChain(t, settingsPath, "collector", flags)
+		second := readSettings(t, settingsPath)
+		if !bytes.Equal(first, second) {
+			t.Errorf("identical collector re-run changed settings.json bytes (FR-005 byte-equality):\nfirst:  %s\nsecond: %s", first, second)
+		}
+	})
+
+	t.Run("omitted collector flags keep existing values byte-equal", func(t *testing.T) {
+		dir := t.TempDir()
+		settingsPath := filepath.Join(dir, "settings.json")
+		seed := initFlags{
+			Role:           "collector",
+			IngestEndpoint: "https://ingest.example.invalid",
+			SSHTarget:      "archive-1.example.com",
+			StateDir:       filepath.Join(dir, "state"),
+		}
+		runInitChain(t, settingsPath, "collector", seed)
+		first := readSettings(t, settingsPath)
+		// The re-run carries only the role: every field flag is omitted,
+		// so the builders fall back to the values the seed run wrote —
+		// the contracts/cli.md §1.4 keep semantics. The seed values are
+		// non-default so a silent fallback to the §1.2 fresh-run defaults
+		// fails the value checks below instead of passing by coincidence.
+		runInitChain(t, settingsPath, "collector", initFlags{Role: "collector"})
+		second := readSettings(t, settingsPath)
+		if !bytes.Equal(first, second) {
+			t.Errorf("keep-everything collector re-run changed settings.json bytes (FR-005 byte-equality):\nfirst:  %s\nsecond: %s", first, second)
+		}
+		result, err := config.LoadSettings(settingsPath)
+		if err != nil {
+			t.Fatalf("LoadSettings round-trip after the re-run failed: %v", err)
+		}
+		if result.Collector == nil {
+			t.Fatal("round-tripped settings have no collector section after the re-run")
+		}
+		if got := result.Collector.IngestEndpoint; got != seed.IngestEndpoint {
+			t.Errorf("collector.ingestEndpoint = %q after the omitted-flag re-run, want the kept value %q", got, seed.IngestEndpoint)
+		}
+		if got := result.Collector.SSHTarget; got != seed.SSHTarget {
+			t.Errorf("collector.sshTarget = %q after the omitted-flag re-run, want the kept value %q", got, seed.SSHTarget)
+		}
+		if got := result.Collector.StateDir; got != seed.StateDir {
+			t.Errorf("collector.stateDir = %q after the omitted-flag re-run, want the kept value %q", got, seed.StateDir)
+		}
+	})
+
+	t.Run("server add then identical server re-run renders byte-equal", func(t *testing.T) {
+		dir := t.TempDir()
+		settingsPath := filepath.Join(dir, "settings.json")
+		collectorFlags := initFlags{
+			Role:           "collector",
+			IngestEndpoint: "https://ingest.example.invalid",
+			SSHTarget:      "lap1",
+			StateDir:       filepath.Join(dir, "state"),
+		}
+		serverFlags := initFlags{
+			Role:            "server",
+			DataDir:         filepath.Join(dir, "data"),
+			IngestBind:      "localhost:8765",
+			MCPAccessConfig: filepath.Join(dir, "mcp.json"),
+		}
+		runInitChain(t, settingsPath, "collector", collectorFlags)
+		runInitChain(t, settingsPath, "server", serverFlags)
+		dual := readSettings(t, settingsPath)
+		runInitChain(t, settingsPath, "server", serverFlags)
+		after := readSettings(t, settingsPath)
+		if !bytes.Equal(dual, after) {
+			t.Errorf("identical server re-run changed the dual-role settings.json bytes (FR-005 byte-equality):\nbefore: %s\nafter:  %s", dual, after)
+		}
+		// The dual-role file still round-trips and validates with both
+		// sections (FR-004: the re-run overwrote only the server section).
+		result, err := config.LoadSettings(settingsPath)
+		if err != nil {
+			t.Fatalf("LoadSettings round-trip after the server re-run failed: %v", err)
+		}
+		if err := result.Settings.Validate(); err != nil {
+			t.Errorf("dual-role settings failed Settings.Validate after the re-run: %v", err)
+		}
+		if result.Collector == nil || result.Server == nil {
+			t.Errorf("dual-role settings lost a section across the server re-run (FR-004): collector=%v server=%v\n%s",
+				result.Collector != nil, result.Server != nil, after)
+		}
+	})
+}
+
+// TestInitCmd_LongDocumentsRoleProvisioning covers T020's initCmd.Long
+// contract: the help text MUST document the role flags, the per-role
+// interactive prompts with their Ctrl-C behavior, the merge semantics with
+// byte-equal idempotent re-runs, and validation through pkg/config's
+// reused validators (HTTPS, allow-list, loopback, ".." traversal) — the
+// operator-facing half of FR-001..FR-006 that quickstart §1-2 walks
+// through.
+func TestInitCmd_LongDocumentsRoleProvisioning(t *testing.T) {
+	for _, want := range []string{
+		// Role flags (FR-001, contracts/cli.md §1.2 flag table).
+		"--role", "--slack-workspace-url", "--ingest-endpoint", "--ssh-target",
+		"--state-dir", "--data-dir", "--ingest-bind", "--mcp-config",
+		// Per-role prompts and Ctrl-C (spec Edge Case 9, §1.3).
+		"collector", "server", "Ctrl-C",
+		// Merge and idempotency (FR-004/FR-005, §1.5).
+		"byte-equal",
+		// Validation via the reused pkg/config validators (FR-006, §1.6).
+		"Settings.Validate", "HTTPS", "allow-list", "loopback", `".."`,
+		// The atomic 0600 write (§1.7).
+		"0600",
+	} {
+		if !strings.Contains(initCmd.Long, want) {
+			t.Errorf("initCmd.Long does not document %q — T020 requires the flag/prompt/merge/validation surface in the command help:\n%s", want, initCmd.Long)
 		}
 	}
 }

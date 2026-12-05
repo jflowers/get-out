@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -103,13 +104,65 @@ var initCmd = &cobra.Command{
 	Use:          "init",
 	Short:        "Initialize the get-out configuration directory",
 	SilenceUsage: true,
-	Long: `Initialize the get-out configuration directory (~/.get-out/).
+	Long: `Initialize the get-out configuration directory (~/.get-out/) and
+provision this host's v2 role (collector or server) in settings.json.
 
 This command will:
   1. Create ~/.get-out/ if it doesn't exist
   2. Migrate existing files from ~/.config/get-out/ (if present)
   3. Create starter templates for missing config files
-  4. Print next steps
+  4. Provision the host's role into settings.json (see below)
+  5. Print next steps
+
+Role provisioning:
+
+  Interactive (stdin is a TTY): a prompt asks which role this host fills —
+  collector (the M1 workstation) or server (the lap1 archive host) — then
+  prompts for that role's fields. Each prompt is pre-filled with the
+  current settings.json value; submitting the pre-filled value or clearing
+  it keeps the current value. Canceling a prompt with Ctrl-C exits
+  non-zero without writing settings.json.
+
+  Non-interactive: pass --role collector or --role server (required when
+  stdin is not a TTY) plus any of:
+
+    --slack-workspace-url <url>   slackWorkspaceUrl (common to both roles)
+    --ingest-endpoint <https-url> collector.ingestEndpoint — HTTPS URL of
+                                   the ingest receiver (empty = not yet
+                                   configured)
+    --ssh-target <target>         collector.sshTarget — [user@]host[:port]
+                                   (default lap1)
+    --state-dir <path>            collector.stateDir (default
+                                   ~/.get-out/collector-state)
+    --data-dir <path>             server.dataDir (default ~/.get-out/data)
+    --ingest-bind <host:port>     server.ingestBind — loopback only
+                                   (default 127.0.0.1:8080)
+    --mcp-config <path>           server.mcpAccessConfig (empty = MCP
+                                   access not configured)
+
+  A flag scoped to the other role is rejected. An omitted flag keeps the
+  existing settings.json value (an explicitly empty flag behaves the
+  same); on a fresh host the defaults above apply.
+
+Validation reuses pkg/config's Settings.Validate — the same rules the
+loader enforces, never a re-implementation: collector.ingestEndpoint
+must be HTTPS with a non-empty host and no userinfo; collector.sshTarget
+must match the [user@]host[:port] allow-list; server.ingestBind must be
+a loopback host with a port in 1-65535; and stateDir, dataDir, and
+mcpAccessConfig must not contain ".." path segments. An invalid value
+fails with the field named (for example collector.ingestEndpoint: ...)
+before anything is written.
+
+Merge and idempotency:
+
+  init overwrites only the chosen role's section; the other role's
+  section is preserved byte-equal, so a dual-role host provisions each
+  role with its own invocation (init --role collector, then init --role
+  server). Re-running init for an already-configured role offers the
+  current values as defaults and overwrites only that role's section;
+  identical re-run values rewrite a byte-equal file. The merged settings
+  are validated before the write, and settings.json is written atomically
+  with mode 0600 — a failed run never leaves a partial or truncated file.
 
 Orphaned Drive credentials (~/.get-out/credentials.json, token.json) and
 keychain entries from v1 SHOULD be deleted manually. This command does not
@@ -520,6 +573,16 @@ func mergeSettings(existing *config.Settings, role string, newSection any) (*con
 // not-writable directory surfaces at the temp-file write, naming the path,
 // with the existing settings.json left untouched.
 //
+// Idempotent re-runs render byte-equal files (T020, FR-005,
+// contracts/cli.md §1.5): the merged Settings is the product of one
+// deterministic chain — LoadSettings' typed load, the T015/T016 builders'
+// flag→existing→default fallback, mergeSettings' preserve-and-replace —
+// and this function is its single rendering step (json.MarshalIndent with
+// a two-space indent over map-free structs, no timestamps or other
+// run-varying input). Re-running init with identical values therefore
+// rebuilds the same struct and re-renders the same bytes; a
+// keep-everything re-run rewrites the file it just read, byte for byte.
+//
 // Only the struct-constructed s is marshaled — never bytes copied from an
 // existing settings.json. config.Settings carries no slackBotToken field
 // (the typed field was removed in #20; the loader reports the raw key as
@@ -823,9 +886,10 @@ func promptRolePreselect(role string, existing *config.Settings) string {
 // flag (contracts/cli.md §1.4). A non-empty submission is validated inline
 // through pkg/config (research.md Decision 2 — the rules are consumed,
 // never duplicated) and an invalid entry re-prompts via huh's error
-// display. An aborted form (Ctrl-C) returns the huh error wrapped with %w
-// — the T020 wiring can still match huh.ErrUserAborted through errors.Is —
-// and nothing is written.
+// display. An aborted form (Ctrl-C) is classified by initPromptError
+// (T020): huh.ErrUserAborted is matched via errors.Is through the %w wrap
+// and surfaces as a clean non-zero exit with nothing written (spec Edge
+// Case 9).
 func initInteractive(existing *config.Settings, role *string) (initFlags, error) {
 	if role == nil {
 		return initFlags{}, fmt.Errorf("initInteractive requires a non-nil role pointer — pass the --role flag's binding target so the select can record the chosen role")
@@ -847,7 +911,7 @@ func initInteractive(existing *config.Settings, role *string) (initFlags, error)
 		),
 	)
 	if err := roleForm.Run(); err != nil {
-		return initFlags{}, fmt.Errorf("init canceled at role selection: %w", err)
+		return initFlags{}, initPromptError("role selection", err)
 	}
 
 	// Second form: the chosen role's fields only — a collector operator
@@ -873,7 +937,7 @@ func initInteractive(existing *config.Settings, role *string) (initFlags, error)
 			Validate(field.validate))
 	}
 	if err := huh.NewForm(huh.NewGroup(inputs...)).Run(); err != nil {
-		return initFlags{}, fmt.Errorf("init canceled at %s fields: %w", *role, err)
+		return initFlags{}, initPromptError(*role+" fields", err)
 	}
 
 	// Harvest the submitted values into the flag-shaped result. Untouched
@@ -884,6 +948,39 @@ func initInteractive(existing *config.Settings, role *string) (initFlags, error)
 		field.apply(&flags, values[i])
 	}
 	return flags, nil
+}
+
+// ---------------------------------------------------------------------------
+// T020: Ctrl-C (huh abort) classification
+// ---------------------------------------------------------------------------
+
+// initPromptError converts a huh form error from initInteractive (T019)
+// into the error the command returns (T020, spec Edge Case 9,
+// contracts/cli.md §1.3 and §1.8): a user abort — the operator pressed
+// Ctrl-C — is matched through the wrap chain with
+// errors.Is(err, huh.ErrUserAborted) and surfaces as a clean "canceled,
+// nothing written" error, while any other huh failure keeps T019's stage
+// context. Both branches wrap the original error with %w, so the abort
+// sentinel stays reachable at the command boundary (errors.Is keeps
+// matching through any further wrapping there), and main.go's Execute
+// error path turns the returned error into exit code 1 — the non-zero
+// exit Edge Case 9 demands.
+//
+// The no-write half of Edge Case 9 holds by construction rather than by
+// compensation: initInteractive completes before the merge/atomic-write
+// chain runs, so an abort leaves settings.json exactly as it was — no
+// role section is merged, no temp file is created, and an existing file
+// stays byte-identical. There is deliberately no cleanup step here that
+// could imply a write ever happened.
+//
+// stage names where the flow stopped ("role selection" or "<role>
+// fields") so the operator can tell which form they escaped; err MUST be
+// non-nil — both call sites guard on it.
+func initPromptError(stage string, err error) error {
+	if errors.Is(err, huh.ErrUserAborted) {
+		return fmt.Errorf("init canceled at %s: no settings were written: %w", stage, err)
+	}
+	return fmt.Errorf("init canceled at %s: %w", stage, err)
 }
 
 func runInit(cmd *cobra.Command, args []string) error {
