@@ -2,6 +2,7 @@ package store
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -39,6 +40,8 @@ const (
 	fixtureTermLinkURL    = "queue"      // the labeled link's URL token (queue-depth)
 	fixtureTermCode       = "deploy"     // the fenced code block's identifier
 	fixtureTermCase       = "whiskey"    // its own lower-, title-, and uppercase variants
+	fixtureTermMetadata   = "sierra"     // the metadata message, the only one carrying real JSON payloads
+	fixtureTermBot        = "tango"      // the bot-posted reply, the only message carrying no user
 )
 
 // The fixture's message timestamps and UTC days. Timestamps are canonical
@@ -59,6 +62,9 @@ const (
 	fixtureThreadReplyNextDayTS   = "1775552400.001000" // 2026-04-07 09:00:00Z, ConvA
 	fixturePlainFollowUpTS        = "1775638800.001100" // 2026-04-08 09:00:00Z, ConvA
 	fixtureThreadReplyDaysLaterTS = "1775725200.001200" // 2026-04-09 09:00:00Z, ConvA
+	fixtureMetadataTS             = "1775811600.001300" // 2026-04-10 09:00:00Z, ConvA
+	fixtureBotTS                  = "1775815200.001400" // 2026-04-10 10:00:00Z, ConvA
+	fixtureMetadataEditedTS       = "1775811605.000000" // the metadata message's edit, five seconds later
 
 	fixturePlainConvBTS    = "1775383200.000100" // 2026-04-05 10:00:00Z, ConvB
 	fixtureBoundaryLateTS  = "1775519999.000200" // 2026-04-06 23:59:59Z, ConvB
@@ -66,6 +72,18 @@ const (
 
 	fixtureDayContextDay    = "2026-04-06" // ConvA's trio day; ConvB's boundary-late day
 	fixtureBoundaryEarlyDay = "2026-04-07"
+	fixtureMetadataDay      = "2026-04-10" // the metadata thread's day; no other seeded message shares it
+
+	// fixtureBotSubtype is the Slack subtype a bot post carries. The row
+	// keeps it as the bot-post marker: bot_id itself never enters the
+	// store (design decision 4 keeps it in the raw JSONL), so the schema's
+	// bot_id-only shape is a NULL user_id plus this subtype, and the read
+	// surface's contract for it is Message.UserID nil.
+	fixtureBotSubtype = "bot_message"
+
+	// fixtureBotText is the bot reply's body; its search token is
+	// fixtureTermBot.
+	fixtureBotText = "tango: the rotation schedule is posted"
 
 	// fixtureGenerateBaseTS predates every seeded timestamp, so generated
 	// messages never collide with seeded ones even if a test points the
@@ -80,8 +98,10 @@ const (
 // users, and the messages every query scenario needs — plain text, an
 // edited message's superseded and winning revisions, a tombstoned message,
 // a redacted thread parent, a thread whose replies span UTC days, a deleted
-// reply, Slack-ish text, and case variants of a search term — plus the
-// identifiers and anchor values those tests reference. SeedFixture builds
+// reply, Slack-ish text, case variants of a search term, a metadata thread
+// whose parent carries real reaction, file, and attachment payloads plus
+// full edit metadata with a bot_id-only reply, and the identifiers and
+// anchor values those tests reference. SeedFixture builds
 // one on a t.TempDir database per test (TC-004, TC-010), so tests share no
 // rows and no ordering.
 type Fixture struct {
@@ -206,6 +226,35 @@ type Fixture struct {
 	BoundaryLateTS   string
 	BoundaryEarlyDay string
 	BoundaryEarlyTS  string
+
+	// TermMetadata matches only the metadata message.
+	TermMetadata string
+
+	// TermBot matches only the bot-posted reply.
+	TermBot string
+
+	// MetadataTS is the metadata thread's parent: the message carrying
+	// real reaction, file, and attachment payloads and full edit metadata,
+	// so the JSON columns' decode is exercised beyond the empty array.
+	MetadataTS string
+
+	// BotTS is the bot-posted reply's timestamp — a bot_id-only message
+	// with no user.
+	BotTS string
+
+	// MetadataDay is the UTC day the metadata thread lives on, alone.
+	MetadataDay string
+
+	// MetadataReactions, MetadataFiles, and MetadataAttachments are the
+	// exact payloads the metadata message carries; every read that
+	// returns the message must decode them back to these values (TC-009).
+	MetadataReactions   []Reaction
+	MetadataFiles       []File
+	MetadataAttachments []Attachment
+
+	// MetadataEdited is the metadata message's edit metadata, carrying
+	// both the editing user and the edit timestamp.
+	MetadataEdited *Edited
 }
 
 // SeedFixture opens a fresh writable store on a t.TempDir database, seeds it
@@ -245,6 +294,12 @@ func SeedFixture(t *testing.T) *Fixture {
 		DayContextDay: fixtureDayContextDay, DayFirstTS: fixtureDayFirstTS, DaySecondTS: fixtureDaySecondTS,
 		BoundaryLateDay: fixtureDayContextDay, BoundaryLateTS: fixtureBoundaryLateTS,
 		BoundaryEarlyDay: fixtureBoundaryEarlyDay, BoundaryEarlyTS: fixtureBoundaryEarlyTS,
+		TermMetadata: fixtureTermMetadata, TermBot: fixtureTermBot,
+		MetadataTS: fixtureMetadataTS, BotTS: fixtureBotTS, MetadataDay: fixtureMetadataDay,
+		MetadataReactions:   fixtureMetadataReactions(),
+		MetadataFiles:       fixtureMetadataFiles(),
+		MetadataAttachments: fixtureMetadataAttachments(),
+		MetadataEdited:      &rawrecord.Edited{User: fixtureUserBob, TS: fixtureMetadataEditedTS},
 	}
 
 	// Conversations and users first; the messages reference their IDs.
@@ -261,7 +316,8 @@ func SeedFixture(t *testing.T) *Fixture {
 // seedFixtureMessages seeds the fixture's messages through the write API as
 // a sequence of collection passes: day-one top-level messages, the edited
 // message's two revisions, the tombstone pair, the day-context trio with its
-// thread, the deleted reply's tombstone, and ConvB's messages. The body is
+// thread, the deleted reply's tombstone, ConvB's messages, and the metadata
+// thread with its bot reply. The body is
 // a declarative calendar rather than extracted helpers (CS-010's ~50-line
 // guidance yields to a dataset whose value is reading as one table); the
 // order is fixed so row content and rowids stay deterministic.
@@ -337,6 +393,24 @@ func seedFixtureMessages(t *testing.T, s *Store) {
 		fixtureRecord(fixtureConvB, fixtureBoundaryLateTS, fixtureUserBob, "kilo at the day boundary", "2026-04-06T23:59:59Z"),
 		fixtureRecord(fixtureConvB, fixtureBoundaryEarlyTS, fixtureUserBob, "lima just past midnight", "2026-04-07T00:00:02Z"),
 	)
+
+	// The metadata thread, on a day no other seeded message touches: a
+	// parent carrying real reaction, file, and attachment payloads plus
+	// full edit metadata — the JSON columns' non-empty round trip — and a
+	// bot_id-only reply with no user. The parent is top-level so every
+	// message query (search, thread, day context) can return it with its
+	// payloads decoded.
+	metadata := fixtureRecord(fixtureConvA, fixtureMetadataTS, fixtureUserBob, "sierra summary: the standup digest", "2026-04-10T09:00:30Z")
+	metadata.Edited = &rawrecord.Edited{User: fixtureUserBob, TS: fixtureMetadataEditedTS}
+	metadata.Reactions = fixtureMetadataReactions()
+	metadata.Files = fixtureMetadataFiles()
+	metadata.Attachments = fixtureMetadataAttachments()
+	metadataTS := fixtureMetadataTS
+	botReply := fixtureRecord(fixtureConvA, fixtureBotTS, fixtureUserAlice, fixtureBotText, "2026-04-10T10:00:30Z")
+	botReply.User = nil // bot_id-only: the row stores a NULL user_id
+	botReply.Subtype = stringPtr(fixtureBotSubtype)
+	botReply.ThreadTS = &metadataTS
+	put("the metadata thread", metadata, botReply)
 }
 
 // GenerateTermMessages stores n generated messages into conversationID —
@@ -397,6 +471,59 @@ func fixtureSlackishText() string {
 	)
 }
 
+// fixtureMetadataReactions builds the metadata message's reaction payload:
+// one emoji with two reacting users, exercising the nested Users array a
+// nil slice never reaches through jsonArrayValue. A fresh literal per call
+// keeps the value deterministic while never sharing mutable state between
+// seeds (CS-007).
+func fixtureMetadataReactions() []Reaction {
+	return []Reaction{{
+		Name:  "eyes",
+		Users: []string{fixtureUserAlice, fixtureUserBob},
+		Count: 2,
+	}}
+}
+
+// fixtureMetadataFiles builds the metadata message's file payload: one
+// uploaded file's metadata, with string, integer, and boolean fields set so
+// JSON-tag drift on any of the three kinds decodes to a value this fixture
+// can see. File bodies are never part of the contract, only metadata.
+func fixtureMetadataFiles() []File {
+	return []File{{
+		ID:                 "F06DIGEST",
+		Created:            1775811000,
+		Name:               "standup-digest.txt",
+		Title:              "Standup digest",
+		Mimetype:           "text/plain",
+		Filetype:           "text",
+		PrettyType:         "Plain Text",
+		User:               fixtureUserBob,
+		Size:               2048,
+		Mode:               "hosted",
+		IsExternal:         false,
+		IsPublic:           true,
+		URLPrivate:         "https://example.com/files/F06DIGEST/download",
+		URLPrivateDownload: "https://example.com/files/F06DIGEST/download",
+		Permalink:          "https://example.com/archives/D06META/standup-digest",
+	}}
+}
+
+// fixtureMetadataAttachments builds the metadata message's attachment
+// payload: one rich attachment, again mixing string, integer, and boolean
+// fields so drift on any field kind surfaces in the decoded value.
+func fixtureMetadataAttachments() []Attachment {
+	return []Attachment{{
+		ID:          1,
+		Fallback:    "sierra digest: three items shipped",
+		Color:       "36a64f",
+		Title:       "Standup digest",
+		TitleLink:   "https://example.com/digest/2026-04-10",
+		Text:        "sierra digest: three items shipped, one open question",
+		ServiceName: "get-out",
+		MsgUnfurl:   true,
+	}}
+}
+
 // countTopLevelOnDay counts the non-deleted top-level messages of
 // conversationID whose ts falls in the UTC day — the row-level shape
 // View.GetDayContext will list once task 5.4 lands. It pins the fixture's
@@ -425,15 +552,16 @@ func countTopLevelOnDay(t *testing.T, s *Store, conversationID, day string) int 
 
 // TestSeedFixture_SeedsTheQuerySurface pins the fixture contract itself:
 // the row counts, revision resolutions, redaction state, FTS reachability
-// of every exposed term, the day-context trio, and the day-boundary pair
-// the phase-5 query tests build on. A failure here means the shared
-// dataset is wrong, not a query.
+// of every exposed term, the day-context trio, the day-boundary pair, the
+// metadata thread's stored JSON payloads, and the bot reply's bot_id-only
+// row shape — the phase-5 query tests build on all of it. A failure here
+// means the shared dataset is wrong, not a query.
 func TestSeedFixture_SeedsTheQuerySurface(t *testing.T) {
 	f := SeedFixture(t)
 	s := f.Store
 
-	if got := messageCount(t, s); got != 15 {
-		t.Errorf("seeded messages rows = %d, want 15: twelve ConvA rows plus three ConvB rows, with revisions collapsed", got)
+	if got := messageCount(t, s); got != 17 {
+		t.Errorf("seeded messages rows = %d, want 17: fourteen ConvA rows plus three ConvB rows, with revisions collapsed", got)
 	}
 	var conversationRows, userRows int
 	if err := s.db.QueryRow(`SELECT count(*) FROM conversations`).Scan(&conversationRows); err != nil {
@@ -465,6 +593,8 @@ func TestSeedFixture_SeedsTheQuerySurface(t *testing.T) {
 		{f.TermLinkURL, 1},
 		{f.TermCode, 1},
 		{f.TermCase, 1},
+		{f.TermMetadata, 1},
+		{f.TermBot, 1},
 		{f.UserAlice, 1},
 	}
 	for _, tc := range termHits {
@@ -505,6 +635,53 @@ func TestSeedFixture_SeedsTheQuerySurface(t *testing.T) {
 		t.Errorf("thread parent redaction_categories = %v, want %v", categories, f.RedactionCategories)
 	}
 
+	// The metadata message's JSON columns hold their real payloads — not
+	// the [] every nil slice normalizes to — pinned byte-exactly against
+	// the expected values, so the write encoding cannot drift from the
+	// fixture's declared contract.
+	pinJSONColumn := func(column string, want any) {
+		t.Helper()
+		// column is a fixed literal at every call site below, never test
+		// data, so the formatted statement carries no untrusted text.
+		var got string
+		if err := s.db.QueryRow(
+			fmt.Sprintf(`SELECT %s FROM messages WHERE conversation_id = ? AND ts = ?`, column),
+			f.ConvA, f.MetadataTS,
+		).Scan(&got); err != nil {
+			t.Fatalf("read the metadata message's %s: %v", column, err)
+		}
+		wantJSON, err := json.Marshal(want)
+		if err != nil {
+			t.Fatalf("marshal the expected %s value: %v", column, err)
+		}
+		if got != string(wantJSON) {
+			t.Errorf("metadata message %s = %s, want %s", column, got, wantJSON)
+		}
+	}
+	pinJSONColumn("reactions", f.MetadataReactions)
+	pinJSONColumn("files", f.MetadataFiles)
+	pinJSONColumn("attachments", f.MetadataAttachments)
+	pinJSONColumn("edited", f.MetadataEdited)
+
+	// The bot reply's row: user_id is NULL — the schema's documented
+	// shape for bot_id-only messages — with the bot_message subtype
+	// marking the post. bot_id itself stays in the raw JSONL (design
+	// decision 4), so this row shape plus a nil Message.UserID is the
+	// store's whole contract for a bot post.
+	var botUser, botSubtype sql.NullString
+	if err := s.db.QueryRow(
+		`SELECT user_id, subtype FROM messages WHERE conversation_id = ? AND ts = ?`,
+		f.ConvA, f.BotTS,
+	).Scan(&botUser, &botSubtype); err != nil {
+		t.Fatalf("read the bot reply's user_id and subtype: %v", err)
+	}
+	if botUser.Valid {
+		t.Errorf("bot reply user_id = %q, want NULL: a bot_id-only message carries no user", botUser.String)
+	}
+	if !botSubtype.Valid || botSubtype.String != fixtureBotSubtype {
+		t.Errorf("bot reply subtype = %v, want %q", botSubtype, fixtureBotSubtype)
+	}
+
 	// The day-context trio: exactly three top-level ConvA messages on
 	// DayContextDay, and the parent's non-deleted replies number exactly
 	// two, spanning days.
@@ -542,8 +719,8 @@ func TestFixtureGenerateTermMessages_ProducesMatchingRows(t *testing.T) {
 		n    = 7
 	)
 	f.GenerateTermMessages(t, f.ConvC, term, n)
-	if got := messageCount(t, f.Store); got != 15+n {
-		t.Errorf("messages rows after generating %d = %d, want %d", n, got, 15+n)
+	if got := messageCount(t, f.Store); got != 17+n {
+		t.Errorf("messages rows after generating %d = %d, want %d", n, got, 17+n)
 	}
 	if got := ftsMatches(t, f.Store, term); got != n {
 		t.Errorf("MATCH %q after generating %d = %d, want %d", term, n, got, n)

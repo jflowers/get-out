@@ -2,7 +2,9 @@ package store
 
 import (
 	"database/sql"
+	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -273,5 +275,55 @@ func TestMigrate_FailsLoudlyWhenAVirtualTableModuleIsMissing(t *testing.T) {
 	}
 	if version != 0 {
 		t.Errorf("user_version after a failed migration = %d, want 0: the stamp must commit only with the script", version)
+	}
+}
+
+// TestMigrate_RefusesASchemaNewerThanTheEmbeddedMigrations pins the
+// downgraded-binary guard of the writable path: a database hand-stamped
+// with a future user_version — the state a database migrated by a newer
+// binary carries — must refuse a writable Open with an error naming the
+// stored and expected versions, mirroring OpenReadOnly's newer-version
+// refusal, instead of opening and writing against a schema this binary
+// does not understand.
+func TestMigrate_RefusesASchemaNewerThanTheEmbeddedMigrations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "future.db")
+
+	// A store created and closed cleanly, carrying the current version.
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open store to build a current database: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close the current database: %v", err)
+	}
+	expected, err := currentSchemaVersion()
+	if err != nil {
+		t.Fatalf("load the expected schema version: %v", err)
+	}
+
+	// Hand-stamp a future version straight through PRAGMA — the state a
+	// newer binary's migrator leaves behind. PRAGMA takes no bound
+	// parameters, so the const version is formatted into the statement,
+	// exactly as applyMigration stamps it.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open the database to stamp a future version: %v", err)
+	}
+	const futureVersion = 9999
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", futureVersion)); err != nil {
+		t.Fatalf("stamp user_version = %d: %v", futureVersion, err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close the database after stamping: %v", err)
+	}
+
+	_, err = Open(path)
+	if err == nil {
+		t.Fatalf("open a database stamped %d writable, with highest embedded migration %d: want a refusal, got success", futureVersion, expected)
+	}
+	for _, version := range []string{strconv.Itoa(futureVersion), strconv.Itoa(expected)} {
+		if !strings.Contains(err.Error(), version) {
+			t.Errorf("writable-open error %q must name version %s so the skew is actionable", err, version)
+		}
 	}
 }

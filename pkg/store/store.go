@@ -60,7 +60,10 @@ type Store struct {
 // journal_mode = WAL so builds write while readers query, pending
 // migrations are applied before Open returns, and Close checkpoints the WAL
 // so a later read-only open needs no write access and no recovery (design
-// decision 13). An empty path, or one whose filepath.Clean form still
+// decision 13). A database whose stored schema version is newer than the
+// binary's highest embedded migration — a downgraded binary — is refused
+// with an error naming both versions rather than opened writable against an
+// unknown schema. An empty path, or one whose filepath.Clean form still
 // contains a .. element, is rejected before anything is created on disk
 // (store-schema FR-009, SC-003/SC-004).
 func Open(path string) (*Store, error) {
