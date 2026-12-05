@@ -46,10 +46,10 @@
 
 ### Tests for User Story 1
 
-- [ ] T010 [US1] Unit test for `batchingEmitter` buffer and flush triggers in `pkg/batch/emitter_test.go` (fill → flush, conversation boundary → flush, `Flush()` at end) — no [P]: same file as T011–T013, run sequentially
-- [ ] T011 [US1] Unit test for `batchingEmitter` ack-gated state promotion and per-batch durable persistence in `pkg/batch/emitter_test.go` (staged `map[convID]batchStaging` promoted only on ack, `StateStore.Save` called per acked batch so the on-disk state file reflects each ack immediately, discarded on failure — including `Save` failure after an ack: run aborts, promotion discarded, checkpoint not advanced, re-run re-collects per spec Edge Cases — byte-equal on empty)
-- [ ] T012 [US1] Unit test for `batchingEmitter` fail-closed redaction in `pkg/batch/emitter_test.go` (`RedactBatch` error → no POST, exit 6, no state advance)
-- [ ] T013 [US1] Unit test for `batchingEmitter` classifier call count in `pkg/batch/emitter_test.go` (200 records at chunkSize 100 → ≤2 Classify calls)
+- [x] T010 [US1] Unit test for `batchingEmitter` buffer and flush triggers in `pkg/batch/emitter_test.go` (fill → flush, conversation boundary → flush, `Flush()` at end) — no [P]: same file as T011–T013, run sequentially
+- [x] T011 [US1] Unit test for `batchingEmitter` ack-gated state promotion and per-batch durable persistence in `pkg/batch/emitter_test.go` (staged `map[convID]batchStaging` promoted only on ack, `StateStore.Save` called per acked batch so the on-disk state file reflects each ack immediately, discarded on failure — including `Save` failure after an ack: run aborts, promotion discarded, checkpoint not advanced, re-run re-collects per spec Edge Cases — byte-equal on empty)
+- [x] T012 [US1] Unit test for `batchingEmitter` fail-closed redaction in `pkg/batch/emitter_test.go` (`RedactBatch` error → no POST, exit 6, no state advance)
+- [x] T013 [US1] Unit test for `batchingEmitter` classifier call count in `pkg/batch/emitter_test.go` (200 records at chunkSize 100 → ≤2 Classify calls)
 - [ ] T014 [P] [US1] Integration test for `collect --full` with batch flags wiring in `internal/cli/collect_test.go` (new flags validated before Slack/tunnel, defaults logged, exit 2 on zero/negative)
 
 ### Implementation for User Story 1
