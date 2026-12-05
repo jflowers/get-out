@@ -186,8 +186,11 @@ python3 -c 'import json,os; p=os.path.join(os.environ["SERVER_DIR"],"settings.js
 d=json.load(open(p)); d["server"]["dataDir"]="../escape"; json.dump(d,open(p,"w"),indent=2)'
 ./get-out doctor --config "$SERVER_DIR" 2>&1 | grep -q -i 'traversal\|contains.*\.\.'
 # → must not attempt to Stat the traversing path.
-# Restore:
-./get-out init --config "$SERVER_DIR" --role server --data-dir "$SERVER_DIR/data" --ingest-bind 127.0.0.1:8080
+# Restore: init deliberately refuses to load an invalid settings.json (FR-004 —
+# it aborts naming the file and load error rather than merging from defaults),
+# so restore by fixing the file directly:
+python3 -c 'import json,os; p=os.path.join(os.environ["SERVER_DIR"],"settings.json");
+d=json.load(open(p)); d["server"]["dataDir"]=os.environ["SERVER_DIR"]+"/data"; json.dump(d,open(p,"w"),indent=2)'
 ```
 
 ---
@@ -203,7 +206,7 @@ d=json.load(open(p)); d["server"]["dataDir"]="../escape"; json.dump(d,open(p,"w"
 
 # Baseline-only (no role configured):
 BASELINE="$(mktemp -d)"; mkdir -p "$BASELINE"; echo '{}' > "$BASELINE/settings.json"
-./get-out doctor --config "$BASELINE" 2>&1 | grep -q "no role configured.*get-out init --role"
+./get-out doctor --config "$BASELINE" 2>&1 | grep -q -i "no role configured.*get-out init --role"
 # → baseline checks still run (config dir, conversations.json, collector-state health, etc.),
 #    plus the "no role" hint. Must not run 6 collector or 4 server checks.
 rm -rf "$BASELINE"
@@ -217,7 +220,7 @@ rm -rf "$BASELINE"
 # Seed a conversations.json visible to status's display-name resolution:
 cat > "$COLLECTOR_DIR/conversations.json" <<'JSON'
 { "conversations": [
-  { "id": "C012ABC34", "name": "DM Jane Doe", "type": "im", "export": true },
+  { "id": "C012ABC34", "name": "DM Jane Doe", "type": "dm", "export": true },
   { "id": "G098WXYZ1", "name": "private ops", "type": "private_channel", "export": true }
 ]}
 JSON

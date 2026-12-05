@@ -6,6 +6,7 @@ A CLI tool to export Slack messages (DMs, groups, channels) to a local archive (
 
 > **Breaking Change (2026-12-03, #19 Drive removal Phase 0):** `get-out export`, `auth login`, `list`, `discover`, `service install/uninstall` and Google Drive/OAuth integration have been removed. Existing Docs in Drive are untouched (owner's decision). Replacement `collect`/`status`/MCP pipeline lands in #20-#27 under epic #18. Orphaned credentials (`~/.get-out/credentials.json`, `token.json` 0600, OS keychain entries) and the v1 checkpoint (`~/.get-out/export-index.json`, replaced by `collector-state.json`) should be manually deleted — `doctor` warns and `init` shows migration notes. If you installed the v1 background service, remove it manually (its hourly job now fails): on macOS run `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.jflowers.get-out.plist`, then delete that plist and `~/.local/bin/get-out-wrapper.sh`; on Linux run `systemctl --user disable --now get-out.timer`, delete `~/.config/systemd/user/get-out.service`, `get-out.timer`, and the wrapper, then run `systemctl --user daemon-reload`. `doctor` detects the leftovers and prints these commands.
 
+- **Role-aware v2 CLI**: `init` selects each host's role (collector/server) and writes validated settings; `doctor` runs role-specific health suites; `status` reports per-conversation freshness from the collector checkpoint or `slack.db`
 - **Browser-based extraction**: Access DMs and private group messages via Chrome DevTools Protocol
 - **API-based extraction**: Access public/private channels via Slack bot token
 - **Pre-export validation**: Verifies Slack session before starting exports
@@ -55,15 +56,30 @@ go build -o get-out ./cmd/get-out
 
 ### 1. Initialize Configuration
 
-Run `init` to scaffold the config directory (`~/.get-out/`):
+Run `init` to scaffold the config directory (`~/.get-out/`) and pick this host's role:
 
 ```bash
 get-out init
 ```
 
-This creates `~/.get-out/` and migrates any existing `~/.config/get-out/` files.
+The wizard asks **which role this host fills — `collector` or `server`** (a host can hold both by running `init` once per role), then prompts for that role's fields seeded with current values. Ctrl-C aborts with no write. This also migrates any existing `~/.config/get-out/` files.
 
-Or use a local config directory with `--config ./config`.
+Non-interactive use requires `--role` when stdin is not a TTY (`get-out init --role collector|server`); every field is also flag-settable, and validation reuses `pkg/config`'s rules — `collector.ingestEndpoint` must be HTTPS with no userinfo, `collector.sshTarget` must match the `[user@]host[:port]` allow-list, `server.ingestBind` must be loopback-only, and no path field may contain `..` segments:
+
+```bash
+# Collector host (M1): where Chrome + collect run
+get-out init --role collector \
+  --ingest-endpoint https://lap1.example.com/ingest \
+  --ssh-target lap1
+
+# Server host (lap1): where ingest + the archive live
+get-out init --role server --data-dir ~/.get-out/data
+
+# Common flag for either role
+get-out init --role collector --slack-workspace-url https://mycompany.slack.com
+```
+
+Role flags: `--slack-workspace-url` (both roles), `--ingest-endpoint`, `--ssh-target`, `--state-dir` (collector), `--data-dir`, `--ingest-bind`, `--mcp-config` (server). Re-running `init` for a role you already configured merges: only the chosen role's section is replaced, the other role's section stays byte-equal, and the merged settings must validate before anything is written (an invalid merge writes nothing). The file is written atomically with `0600` permissions inside a `0700` config directory. An empty `--ingest-endpoint` is valid — it means "not yet configured". Or use a local config directory with `--config ./config`.
 
 ### 2. conversations.json
 
@@ -336,6 +352,21 @@ The wizard will:
 
 On subsequent runs, Chrome reuses the dedicated profile so you're already signed in.
 
+### Health Checks (`get-out doctor`)
+
+`doctor` is role-aware: it always runs the baseline checks (config dir, conversations.json, people.json, collector-state health, and hygiene warnings such as a plaintext `slackBotToken` or orphaned v1 Drive files), then runs the suite for each role configured in `settings.json`.
+
+**Collector suite (6 checks)** — Chrome debug port reachable, Slack tab open, Slack token valid (via the `setup-browser` credential path), Ollama reachable with the model present (only when `ollama.enabled` is true), SSH reach to `collector.sshTarget` (default `lap1`), and ingest health at the endpoint's `/healthz`.
+
+**Server suite (4 checks)** — data dir present and writable, ingest listening on `server.ingestBind`, `slack.db` present and fresh (mtime within 24h), and MCP config parseable when configured.
+
+```bash
+get-out doctor                    # runs the suites for whatever roles settings.json carries
+get-out doctor --config ./config
+```
+
+On a dual-role host both suites run, labeled `── Collector ──` and `── Server ──`, with independent results — one role's failure never suppresses the other's checks. With no role configured, only the baseline runs and the output hints at `get-out init --role collector|server`. Every network probe is bounded (2–5s); diagnostics echo endpoints with userinfo stripped and never log tokens, cookies, or database rows. Exit code is 1 only when a check failed (warnings alone exit 0) — safe to script against.
+
 ### Collect Messages
 
 Run one incremental collection pass over every conversation `conversations.json` marks `"export": true`:
@@ -415,21 +446,30 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.get-out.collector.pl
 
 `StartInterval: 900` runs the pass every 15 minutes. Logs go to launchd's stdout/stderr capture; the per-conversation `collect:` summary lines above are the human-readable log.
 
-### Check Collector Status
+### Check Status (`get-out status`)
 
 ```bash
+get-out status                          # role-aware: whatever sources settings.json carries
+get-out status --source collector       # dual-role host: only the collector-state block
+get-out status --source server          # dual-role host: only the slack.db block
 ./get-out status --config ./config
 ```
 
-Reports the collector checkpoint summary read-only — tracked conversation count and each conversation's `last_seen_ts` — with zero filesystem writes and exit 0:
+`status` is read-only — zero filesystem writes, mtimes untouched — and always exits 0 (the only non-zero exit is an invalid `--source` value, which fails fast naming the allowed values). On a dual-role host both blocks print, labeled `── collector state ──` and `── server database ──`; `--source` restricts the report to one block. With a single role the flag is ignored; with no role configured it prints the `get-out init --role` hint.
+
+The collector block reads `collector-state.json` (the same checkpoint `collect` writes, resolved from the `--config` root); the server block reads `slack.db` under the server `dataDir` (default `~/.get-out/data`), opened strictly read-only:
 
 ```text
-checkpoint: 2 conversation(s) tracked in collector-state.json
-  C012ABC34 last_seen 1712150400.000100
-  G098WXYZ1 last_seen 1712150400.000400
+collector state (~/.get-out/collector-state.json): 2 conversation(s), 2 in scope
+  C012ABC34 [team-engineering] last_seen 1712150400.000100
+  G098WXYZ1 [DM Jane Doe] last_seen 1712150400.000400 (3 thread checkpoints)
+── server database ──
+server database (~/.get-out/data/slack.db — 1048576 bytes, fresh 0.4h ago): 2 conversation(s)
+  C012ABC34 [team-engineering] last 1712150400.000200 — 3421 messages
+  G098WXYZ1 [DM Jane Doe] last 1712150400.000400 — 87 messages
 ```
 
-A missing state file is the healthy pre-collect state; a corrupt one is a warning (`collect` is the hard gate that fails fast).
+Rows are sorted by conversation ID, display names come from `conversations.json` (falling back to the database's `conversations.name` on the server path), and conversations outside the current scope are marked `(not in current scope)`. The collector path reports `last_seen` and thread-checkpoint counts (it stores no cumulative message count); the server path reports the exact per-conversation message count and greatest `ts`. Degraded states are diagnostics, never errors: a missing checkpoint or database is the healthy first-run state (reported with the scope listing), and a corrupt file names its path, the underlying error, and a recovery hint — the hard gates live in `collect` and `ingest`.
 
 ### Global Flags
 

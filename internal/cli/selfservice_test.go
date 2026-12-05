@@ -5515,3 +5515,30 @@ func TestInitCmd_LongDocumentsRoleProvisioning(t *testing.T) {
 		}
 	}
 }
+
+// TestSetupBrowserCmd_RetainedAndDocumented is the FR-017 smoke assertion
+// (T049): setup-browser stays in the command set unchanged — it is the M1
+// Chrome-profile bootstrap doctor's token check hints at — registered on
+// rootCmd, with a Short that still names the dedicated profile so operators
+// can tell it apart from their everyday browser.
+func TestSetupBrowserCmd_RetainedAndDocumented(t *testing.T) {
+	if setupBrowserCmd == nil {
+		t.Fatal("setupBrowserCmd must exist (FR-017: setup-browser stays)")
+	}
+	registered := false
+	for _, cmd := range rootCmd.Commands() {
+		if cmd.Name() == "setup-browser" {
+			registered = true
+			break
+		}
+	}
+	if !registered {
+		t.Error("setup-browser must be registered on rootCmd (rootCmd.AddCommand(setupBrowserCmd))")
+	}
+	if !strings.Contains(setupBrowserCmd.Short, "chrome-data") {
+		t.Errorf("setupBrowserCmd.Short must reference the dedicated ~/.get-out/chrome-data profile, got %q", setupBrowserCmd.Short)
+	}
+	if !strings.Contains(setupBrowserCmd.Long, "5-step") {
+		t.Error("setupBrowserCmd.Long must still describe the 5-step wizard")
+	}
+}

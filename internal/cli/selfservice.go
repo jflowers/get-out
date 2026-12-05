@@ -2622,8 +2622,8 @@ func launchChrome(profilePath string, port int, slackURL string) (*exec.Cmd, err
 // ---------------------------------------------------------------------------
 
 var setupBrowserCmd = &cobra.Command{
-	Use:          "setup-browser",
-	Short:        "Launch Chrome and verify Slack setup for export",
+	Use:   "setup-browser",
+	Short: "Launch Chrome with the dedicated ~/.get-out/chrome-data profile and verify Slack setup",
 	SilenceUsage: true,
 	Long: `Run a 5-step wizard to launch Chrome and verify your Slack session is ready for export.
 
