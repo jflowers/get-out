@@ -577,6 +577,315 @@ func atomicWriteSettings(path string, s *config.Settings) error {
 	return nil
 }
 
+// ---------------------------------------------------------------------------
+// T019: interactive init prompt flow
+// ---------------------------------------------------------------------------
+
+// initPromptField describes one huh.Input in initInteractive's second form:
+// everything the flow needs to render, seed, validate, and harvest one
+// per-role field. It is a plain data record — deliberately free of huh
+// types — because an interactive huh form cannot run headlessly under go
+// test: the flow functions stay small and the testable logic (prompt
+// seeding and validation wiring) lives in this record's constructors and
+// the validate*PromptValue helpers, which tests reach directly.
+type initPromptField struct {
+	// title is the huh Input title shown above the field.
+	title string
+	// description is the huh Input help line naming the settings.json
+	// field and the empty-submit-keeps-current semantics.
+	description string
+	// seed is the value the Input is pre-filled with (FR-005): the
+	// existing settings.json value when set, else the contracts/cli.md
+	// §1.2 contract default. An untouched submit returns the seed and a
+	// cleared submit returns ""; both mean keep the current value — the
+	// downstream resolution (the T015/T016 builders for role fields, the
+	// runInit wiring for the common slackWorkspaceUrl) treats an empty
+	// submission like an omitted flag (contracts/cli.md §1.4).
+	seed string
+	// validate is huh's Validate callback for the field: it checks a
+	// submitted value through the pkg/config validator chain (research.md
+	// Decision 2 — consumed, never duplicated); an error re-prompts
+	// inline via huh's error display.
+	validate func(string) error
+	// apply stores a submitted value into the initFlags the flow returns
+	// — the same struct the non-interactive flag path fills — so both
+	// paths resolve through the T015/T016 builders and the T017 merge
+	// unchanged.
+	apply func(*initFlags, string)
+}
+
+// validateSlackWorkspacePromptValue is the common slackWorkspaceUrl prompt's
+// Validate callback (research.md Decision 2): the value is checked by
+// config.ValidateSlackURL — the same exported validator LoadSettings applies
+// at load time — never by a re-implemented copy of the rule. Settings.Validate
+// deliberately omits the slackWorkspaceUrl shape check (its doc pins that
+// check in LoadSettings), so that exported validator is this field's
+// pkg/config surface. An empty value passes: an empty submit keeps the
+// current value, and what persists is resolved downstream and re-validated
+// by the merge.
+func validateSlackWorkspacePromptValue(value string) error {
+	if value == "" {
+		return nil
+	}
+	return config.ValidateSlackURL(value)
+}
+
+// validateCollectorPromptValue is the collector prompts' Validate callback
+// (research.md Decision 2 — consume pkg/config's rules, never duplicate
+// them): it wraps the submitted value in a one-field config.Settings and
+// calls Settings.Validate, the exact surface the T015 builder and the T017
+// merge validate through, so a value the prompt accepts can never diverge
+// from what the loader would later reject. An empty value passes: an empty
+// submit keeps the current value, and the builder's fallback chain plus the
+// merge's Validate resolve what actually persists.
+func validateCollectorPromptValue(field, value string) error {
+	if value == "" {
+		return nil
+	}
+	probe := &config.CollectorConfig{}
+	switch field {
+	case "ingestEndpoint":
+		probe.IngestEndpoint = value
+	case "sshTarget":
+		probe.SSHTarget = value
+	case "stateDir":
+		probe.StateDir = value
+	default:
+		return fmt.Errorf("internal error: unknown collector prompt field %q", field)
+	}
+	return (&config.Settings{Collector: probe}).Validate()
+}
+
+// validateServerPromptValue is the server prompts' Validate callback. It
+// follows validateCollectorPromptValue's one-field Settings.Validate wiring
+// with one structural accommodation: ServerConfig.Validate checks ingestBind
+// unconditionally (CC-FR-002 — an empty bind is a missing address, not an
+// unset option), so a probe carrying only dataDir or mcpAccessConfig would
+// fail on its own empty bind. The probe therefore carries
+// config.DefaultServerIngestBind as a companion: a constant, always-valid
+// bind that only keeps the probe's unrelated fields from failing this
+// field's check. The bind the user actually submits is validated by its own
+// prompt, and both values are re-validated by the builder and the merge —
+// the companion is wiring, not a second rule.
+func validateServerPromptValue(field, value string) error {
+	if value == "" {
+		return nil
+	}
+	probe := &config.ServerConfig{IngestBind: config.DefaultServerIngestBind}
+	switch field {
+	case "dataDir":
+		probe.DataDir = value
+	case "ingestBind":
+		probe.IngestBind = value
+	case "mcpAccessConfig":
+		probe.MCPAccessConfig = value
+	default:
+		return fmt.Errorf("internal error: unknown server prompt field %q", field)
+	}
+	return (&config.Settings{Server: probe}).Validate()
+}
+
+// slackWorkspacePromptField builds the slackWorkspaceUrl prompt field,
+// common to both roles (FR-002). The seed is the existing value — which
+// LoadSettings never leaves empty, it re-defaults "" to the default
+// workspace URL — falling back to config.DefaultSettings for a
+// hand-constructed existing, so the default literal stays owned by
+// pkg/config.
+func slackWorkspacePromptField(existing *config.Settings) initPromptField {
+	seed := config.DefaultSettings().SlackWorkspaceURL
+	if existing != nil && existing.SlackWorkspaceURL != "" {
+		seed = existing.SlackWorkspaceURL
+	}
+	return initPromptField{
+		title:       "Slack workspace URL",
+		description: "slackWorkspaceUrl — common to both roles; https://*.slack.com (empty keeps current)",
+		seed:        seed,
+		validate:    validateSlackWorkspacePromptValue,
+		apply:       func(f *initFlags, v string) { f.SlackWorkspaceURL = v },
+	}
+}
+
+// collectorPromptFields builds the collector role's second-form prompts in
+// research.md Decision 1's order: slackWorkspaceUrl, then the three
+// collector fields. Each seed is the existing section's value, else the
+// contracts/cli.md §1.2 contract default — the same fallback chain
+// buildCollectorConfig (T015) resolves through — and existing is read,
+// never mutated (the section is snapshotted by value). IngestEndpoint has
+// no non-empty default: "" means the collector is not yet configured and
+// is valid at init (FR-002).
+func collectorPromptFields(existing *config.Settings) []initPromptField {
+	var prev config.CollectorConfig
+	if existing != nil && existing.Collector != nil {
+		prev = *existing.Collector
+	}
+	return []initPromptField{
+		slackWorkspacePromptField(existing),
+		{
+			title:       "Ingest endpoint",
+			description: "collector.ingestEndpoint — HTTPS URL of the ingest receiver (empty keeps current)",
+			seed:        prev.IngestEndpoint,
+			validate:    func(v string) error { return validateCollectorPromptValue("ingestEndpoint", v) },
+			apply:       func(f *initFlags, v string) { f.IngestEndpoint = v },
+		},
+		{
+			title:       "SSH tunnel target",
+			description: "collector.sshTarget — [user@]host[:port], allow-list characters only (empty keeps current)",
+			seed:        firstNonEmpty(prev.SSHTarget, config.DefaultCollectorSSHTarget),
+			validate:    func(v string) error { return validateCollectorPromptValue("sshTarget", v) },
+			apply:       func(f *initFlags, v string) { f.SSHTarget = v },
+		},
+		{
+			title:       "Collector state directory",
+			description: "collector.stateDir — checkpoint directory, no \"..\" segments (empty keeps current)",
+			seed:        firstNonEmpty(prev.StateDir, config.DefaultCollectorStateDir),
+			validate:    func(v string) error { return validateCollectorPromptValue("stateDir", v) },
+			apply:       func(f *initFlags, v string) { f.StateDir = v },
+		},
+	}
+}
+
+// serverPromptFields builds the server role's second-form prompts in
+// research.md Decision 1's order: slackWorkspaceUrl, then the three server
+// fields. Seeds follow the same existing-then-default chain
+// buildServerConfig (T016) resolves through, and existing is read, never
+// mutated. MCPAccessConfig has no non-empty default: "" means MCP access
+// is not configured and is valid at init (FR-003).
+func serverPromptFields(existing *config.Settings) []initPromptField {
+	var prev config.ServerConfig
+	if existing != nil && existing.Server != nil {
+		prev = *existing.Server
+	}
+	return []initPromptField{
+		slackWorkspacePromptField(existing),
+		{
+			title:       "Server data directory",
+			description: "server.dataDir — storage root for raw/ and slack.db, no \"..\" segments (empty keeps current)",
+			seed:        firstNonEmpty(prev.DataDir, config.DefaultServerDataDir),
+			validate:    func(v string) error { return validateServerPromptValue("dataDir", v) },
+			apply:       func(f *initFlags, v string) { f.DataDir = v },
+		},
+		{
+			title:       "Ingest bind address",
+			description: "server.ingestBind — loopback host:port for the ingest receiver (empty keeps current)",
+			seed:        firstNonEmpty(prev.IngestBind, config.DefaultServerIngestBind),
+			validate:    func(v string) error { return validateServerPromptValue("ingestBind", v) },
+			apply:       func(f *initFlags, v string) { f.IngestBind = v },
+		},
+		{
+			title:       "MCP access config",
+			description: "server.mcpAccessConfig — path to the MCP access config (empty keeps current)",
+			seed:        prev.MCPAccessConfig,
+			validate:    func(v string) error { return validateServerPromptValue("mcpAccessConfig", v) },
+			apply:       func(f *initFlags, v string) { f.MCPAccessConfig = v },
+		},
+	}
+}
+
+// promptRolePreselect resolves the role initInteractive's huh Select
+// preselects (research.md Decision 1): a --role carried by the invocation
+// wins when it names a real role, then an existing section in settings.json
+// — a re-run defaults to the role the host already fills — else "" for a
+// fresh host, where huh highlights the first option and the user chooses.
+// On a dual-role host collector wins for determinism; either way the
+// operator can navigate to the other option before submitting.
+func promptRolePreselect(role string, existing *config.Settings) string {
+	if role == initRoleCollector || role == initRoleServer {
+		return role
+	}
+	if existing != nil {
+		if existing.Collector != nil {
+			return initRoleCollector
+		}
+		if existing.Server != nil {
+			return initRoleServer
+		}
+	}
+	return ""
+}
+
+// initInteractive runs init's interactive prompt flow (T019, FR-001/FR-005,
+// research.md Decision 1): a first huh form asks which role this host
+// fills, and a second form of per-role huh.Input prompts collects the
+// chosen role's fields. It returns the submitted values as an initFlags —
+// the same struct the non-interactive flag path fills — so the T021
+// orchestration can run both paths through the identical builder, merge,
+// and atomic-write chain. role, the --role flag's binding target, is
+// updated in place with the chosen role and echoed in flags.Role.
+//
+// Prompt seeding and per-field validation are deliberately not inline: the
+// field specs come from collectorPromptFields/serverPromptFields and the
+// Validate callbacks from the validate*PromptValue helpers, because a huh
+// form cannot run headlessly under go test — this function only wires them
+// together. Per field, the Input is pre-filled with the seed (existing
+// value, else the contracts/cli.md §1.2 default); submitting the seed
+// unchanged or clearing it to empty both keep the current value, because
+// the downstream resolution treats an empty submission like an omitted
+// flag (contracts/cli.md §1.4). A non-empty submission is validated inline
+// through pkg/config (research.md Decision 2 — the rules are consumed,
+// never duplicated) and an invalid entry re-prompts via huh's error
+// display. An aborted form (Ctrl-C) returns the huh error wrapped with %w
+// — the T020 wiring can still match huh.ErrUserAborted through errors.Is —
+// and nothing is written.
+func initInteractive(existing *config.Settings, role *string) (initFlags, error) {
+	if role == nil {
+		return initFlags{}, fmt.Errorf("initInteractive requires a non-nil role pointer — pass the --role flag's binding target so the select can record the chosen role")
+	}
+
+	// First form: role selection. Binding .Value(role) preselects the
+	// option matching the incoming role (a valid --role, else an existing
+	// section) and records the chosen role back through the same pointer.
+	*role = promptRolePreselect(*role, existing)
+	roleForm := huh.NewForm(
+		huh.NewGroup(
+			huh.NewSelect[string]().
+				Title("Which role does this host fill?").
+				Options(
+					huh.NewOption("collector", initRoleCollector),
+					huh.NewOption("server", initRoleServer),
+				).
+				Value(role),
+		),
+	)
+	if err := roleForm.Run(); err != nil {
+		return initFlags{}, fmt.Errorf("init canceled at role selection: %w", err)
+	}
+
+	// Second form: the chosen role's fields only — a collector operator
+	// never sees server.* prompts and vice versa (research.md Decision 1).
+	var fields []initPromptField
+	switch *role {
+	case initRoleCollector:
+		fields = collectorPromptFields(existing)
+	case initRoleServer:
+		fields = serverPromptFields(existing)
+	default:
+		return initFlags{}, fmt.Errorf("internal error: role select returned unknown role %q", *role)
+	}
+
+	inputs := make([]huh.Field, 0, len(fields))
+	values := make([]string, len(fields))
+	for i, field := range fields {
+		values[i] = field.seed
+		inputs = append(inputs, huh.NewInput().
+			Title(field.title).
+			Description(field.description).
+			Value(&values[i]).
+			Validate(field.validate))
+	}
+	if err := huh.NewForm(huh.NewGroup(inputs...)).Run(); err != nil {
+		return initFlags{}, fmt.Errorf("init canceled at %s fields: %w", *role, err)
+	}
+
+	// Harvest the submitted values into the flag-shaped result. Untouched
+	// fields carry their seed and cleared fields carry "" — both resolve
+	// to the kept current value downstream.
+	flags := initFlags{Role: *role}
+	for i, field := range fields {
+		field.apply(&flags, values[i])
+	}
+	return flags, nil
+}
+
 func runInit(cmd *cobra.Command, args []string) error {
 	newDir := configDir
 
