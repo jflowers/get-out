@@ -45,7 +45,7 @@ dual-role valid (FR-004).
 
 **⚠️ CRITICAL**: No user story work can begin until this phase is complete
 
-- [ ] T004 Add or centralize `hasTraversalSegments` helper for `--config`/`stateDir`/`dataDir` traversal guard in `internal/cli/helpers.go` (currently in `internal/cli/collect.go`; expose for reuse by `init`/`doctor`/`status` without stat'ing traversing paths) — preserves SC-003/FR-003 boundary
+- [x] T004 Add or centralize `hasTraversalSegments` helper for `--config`/`stateDir`/`dataDir` traversal guard in `internal/cli/helpers.go` (currently in `internal/cli/collect.go`; expose for reuse by `init`/`doctor`/`status` without stat'ing traversing paths) — preserves SC-003/FR-003 boundary
 - [ ] T005 Add injectable seams and interface types for hermetic doctor/status tests in `internal/cli/selfservice.go` (declare `dialFunc = net.DialTimeout` var, `httpClient` interface var, `chromeConnector` interface for `chrome.Connect`/`ListTargets`/`ExtractCredentials`, `ollamaClient` seam) and document seam usage per research.md Decisions 4-5
 - [ ] T006 Extend `doctor` struct with `section(title string)` labeled header helper in `internal/cli/selfservice.go` — prints `── <Title> ──` separator when dual-role detected, no-op when single-role; keep existing `pass`/`warn`/`fail`/`hint` counters and `formatDoctorSummary` behavior unchanged
 - [ ] T007 Add `StatusRow` shared model and `resolveDisplayName` + sorted-ID helper in `internal/cli/status.go` per data-model.md StatusRow — `ConversationID`, `DisplayName` resolved via `collector.CollectionScope.ByID[id].Name` or DB `conversations.name` with fallback to ID-only, `Source`, `LastSeenTS`, `MessageCount *int`, `InScope` bool, sorted by `ConversationID`
