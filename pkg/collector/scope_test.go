@@ -1,14 +1,19 @@
 package collector
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/models"
+	"github.com/jflowers/get-out/pkg/slackapi"
 )
 
 // convEntry builds one conversations.json entry for the scope tests. The
@@ -136,6 +141,49 @@ func TestNewCollectionScope_FiltersDeduplicatesAndOrders(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNewCollectionScope_DedupIsIdempotent(t *testing.T) {
+	// US-5 duplicate-ID edge case: deduplication is idempotent — a built
+	// scope's own entries fed back through the constructor yield the
+	// identical scope, so rebuilding a scope (a re-run's reload, or a
+	// caller round-tripping scope output) can never re-introduce a
+	// duplicate or re-order anything. Feeding the entries back in reverse
+	// order also proves the output is a function of the entry set, not
+	// input order: the ordering is the constructor's canonical sort
+	// (research.md Decision 8), and with duplicates already collapsed,
+	// first-occurrence selection has nothing left to decide.
+	entries := []config.ConversationConfig{
+		convEntry("C012ABC34D", "engineering", models.ConversationTypeChannel, true),
+		convEntry("C045DEF67E", "platform", models.ConversationTypeChannel, true),
+		convEntry("D068GHI90K", "design-team", models.ConversationTypeDM, true),
+		convEntry("C045DEF67E", "platform-renamed", models.ConversationTypeChannel, true),
+	}
+	scope, err := NewCollectionScope(entries)
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+	}
+	// Positive control: the duplicate collapsed to its first occurrence
+	// before the round-trip, so the fixed-point assertion below is about
+	// dedup output, not dedup input.
+	if len(scope.IDs) != 3 || scope.ByID["C045DEF67E"].Name != "platform" {
+		t.Fatalf("NewCollectionScope() = IDs %v, ByID[C045DEF67E] = %+v; want 3 IDs with the duplicate collapsed to its first occurrence", scope.IDs, scope.ByID["C045DEF67E"])
+	}
+
+	roundTrip := make([]config.ConversationConfig, 0, len(scope.ByID))
+	for i := len(scope.IDs) - 1; i >= 0; i-- {
+		roundTrip = append(roundTrip, scope.ByID[scope.IDs[i]])
+	}
+	rebuilt, err := NewCollectionScope(roundTrip)
+	if err != nil {
+		t.Fatalf("NewCollectionScope() round-trip error = %v, want nil", err)
+	}
+	if !slices.Equal(rebuilt.IDs, scope.IDs) {
+		t.Errorf("round-trip IDs = %v, want %v (the canonical sort is order-insensitive)", rebuilt.IDs, scope.IDs)
+	}
+	if !reflect.DeepEqual(rebuilt.ByID, scope.ByID) {
+		t.Errorf("round-trip ByID = %+v, want %+v (dedup is idempotent: the same entries survive)", rebuilt.ByID, scope.ByID)
 	}
 }
 
@@ -394,11 +442,12 @@ func TestLoadCollectionScope_MissingFileFailsFastNamingScope(t *testing.T) {
 }
 
 func TestLoadCollectionScope_EmptyOrUnexportedScopeFailsFast(t *testing.T) {
-	// An empty or all-unexported conversations.json reaches
-	// NewCollectionScope's empty-scope fail-fast unchanged — the loader
-	// adds no wrapping, so the message naming conversations.json surfaces
-	// verbatim (FR-003, US-5).
-	const wantErr = "collection scope is empty: conversations.json contains no conversations with export enabled"
+	// An empty or all-unexported conversations.json is the second US-5
+	// scenario-3 fail-fast case, and the loader names the missing scope by
+	// its path exactly as the missing-file case does — the same
+	// "no conversations in scope: <path>" shape — so the operator learns
+	// which file to fix rather than the constructor's scope-agnostic
+	// empty-scope story (FR-003, US-5).
 	tests := []struct {
 		name    string
 		content string
@@ -413,6 +462,8 @@ func TestLoadCollectionScope_EmptyOrUnexportedScopeFailsFast(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writeScopeFile(t, dir, tt.content)
+			path := filepath.Join(dir, ConversationsFileName)
+			wantErr := "no conversations in scope: " + path + " contains no conversations with export enabled"
 			scope, err := LoadCollectionScope(dir)
 			if err == nil {
 				t.Fatalf("LoadCollectionScope() = %+v, want error %q", scope, wantErr)
@@ -552,5 +603,415 @@ func TestLoadCollectionScope_EmptyConfigDirUsesDefault(t *testing.T) {
 		if scope.IDs[i] != want {
 			t.Errorf(`LoadCollectionScope("").IDs[%d] = %q, want %q`, i, scope.IDs[i], want)
 		}
+	}
+}
+
+// newCollectorOverScopeFile mirrors the scope wiring the collect command
+// will use (T041): it loads the scope from <dir>/conversations.json and
+// constructs the collector New validates from it, so the US-5 scope
+// enforcement tests below drive the whole chain — file, loader,
+// constructor — rather than a hand-built lookalike scope. The load error
+// propagates unwrapped: a missing or empty scope is the fail-fast under
+// test, and the caller must see the loader's path-naming error, not one
+// this helper invented.
+func newCollectorOverScopeFile(t *testing.T, dir string, client *FakeSlackClient, emitter *FakeRecordEmitter) (*Collector, error) {
+	t.Helper()
+	scope, err := LoadCollectionScope(dir)
+	if err != nil {
+		return nil, err
+	}
+	return New(Options{
+		Client:  client,
+		Scope:   *scope,
+		Emitter: emitter,
+		TeamID:  "T012ABCD9",
+	})
+}
+
+// runCollectorOverScopeFile runs one collection pass over the scope
+// <dir>/conversations.json curates, with store injected through the
+// unexported field the way runCollectorWithStore does — the file-driven
+// face of that helper. It returns the summary and error Run produced (or
+// the loader's fail-fast error, propagated by newCollectorOverScopeFile)
+// so each test asserts the outcome that matters to it: the happy-path
+// tests fail on any error, while the fail-fast test asserts the error
+// itself.
+func runCollectorOverScopeFile(t *testing.T, dir string, client *FakeSlackClient, emitter *FakeRecordEmitter, store StateStore) (*RunSummary, error) {
+	t.Helper()
+	c, err := newCollectorOverScopeFile(t, dir, client, emitter)
+	if err != nil {
+		return nil, err
+	}
+	c.store = store
+	return c.Run(context.Background())
+}
+
+func TestRun_ScopeEnforcement_TwoIDScopeCollectsOnlyThoseTwoIDs(t *testing.T) {
+	// US-5 acceptance scenario 1 as the spec's independent test states it:
+	// a conversations.json listing two IDs, a fake Slack client seeded with
+	// three conversations, one run — only the two listed IDs are
+	// collected. collector_test.go proves the same boundary with an
+	// in-memory scope (TestRun_ScopeBoundary_OnlyInScopeConversations-
+	// AreFetched); this test drives the whole chain the collect command
+	// will — file, LoadCollectionScope, New, Run — so the scope
+	// authorizing the run is provably the one conversations.json curated.
+	// The file lists the DM before the channel so the run's visiting
+	// order is visibly the scope's canonical sorted order, not the file's.
+	dir := t.TempDir()
+	writeScopeFile(t, dir, `{
+		"conversations": [
+			{"id": "D056QRS12F", "name": "jane", "type": "dm", "export": true},
+			{"id": "C012ABC34D", "name": "engineering", "type": "channel", "export": true}
+		]
+	}`)
+	const unlisted = "C034PQRT56X"
+	client := NewFakeSlackClient()
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712345678.000100", "engineering message")}, false, ""),
+	}
+	client.History["D056QRS12F"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712345679.000200", "dm message")}, false, ""),
+	}
+	// The third conversation exists on the workspace side — the fake
+	// serves it — but conversations.json never lists it. Its page is
+	// seeded so a boundary violation surfaces as a recorded call or an
+	// emission rather than the fake's loud unseeded-page error.
+	client.History[unlisted] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712345680.000300", "never listed, never collected")}, false, ""),
+	}
+	client.Users[cannedUser().ID] = cannedUser()
+	emitter := &FakeRecordEmitter{}
+
+	summary, err := runCollectorOverScopeFile(t, dir, client, emitter, &MemoryStateStore{})
+	if err != nil {
+		t.Fatalf("run over the two-ID scope file error = %v, want nil", err)
+	}
+	if summary.Err != nil {
+		t.Fatalf("summary.Err = %v, want nil (a clean two-conversation run)", summary.Err)
+	}
+
+	// Exactly the two listed IDs, in the scope's sorted order — the file
+	// listed the DM first, and the run still visited channel-then-DM.
+	wantIDs := []string{"C012ABC34D", "D056QRS12F"}
+	if len(summary.Conversations) != len(wantIDs) {
+		t.Fatalf("len(summary.Conversations) = %d, want %d — the run covers exactly the scope", len(summary.Conversations), len(wantIDs))
+	}
+	for i, want := range wantIDs {
+		if summary.Conversations[i].ConversationID != want {
+			t.Errorf("summary.Conversations[%d].ConversationID = %q, want %q", i, summary.Conversations[i].ConversationID, want)
+		}
+		// Positive control: the listed conversations were actually
+		// collected, so the zero-activity assertions below cannot pass
+		// vacuously.
+		if summary.Conversations[i].MessagesEmitted == 0 {
+			t.Errorf("conversation %q emitted no records; the two listed conversations are the positive control", want)
+		}
+	}
+
+	// No fetch of any kind named the never-listed conversation, and the
+	// run issued exactly one history call per listed conversation — the
+	// user refresh adds users.info calls, never history calls.
+	for _, call := range client.HistoryCalls {
+		if call.ChannelID == unlisted {
+			t.Errorf("GetConversationHistory was called for unlisted conversation %q; the scope is the only source of conversation IDs (FR-003, US-5)", call.ChannelID)
+		}
+	}
+	for _, call := range client.RepliesCalls {
+		if call.ChannelID == unlisted {
+			t.Errorf("GetConversationReplies was called for unlisted conversation %q; the scope is the only source of conversation IDs (FR-003, US-5)", call.ChannelID)
+		}
+	}
+	if got, want := len(client.HistoryCalls), len(wantIDs); got != want {
+		t.Errorf("len(client.HistoryCalls) = %d, want %d (one page per listed conversation, no other fetches)", got, want)
+	}
+
+	// Every emission belongs to a listed conversation — checked per
+	// record so a stray emission cannot hide behind a missing one.
+	for _, r := range emitter.Records {
+		if r.ConversationID != "C012ABC34D" && r.ConversationID != "D056QRS12F" {
+			t.Errorf("a record was emitted for unlisted conversation %q (ts %s); messages from unlisted conversations are never emitted (FR-003, US-5)", r.ConversationID, r.TS)
+		}
+	}
+	if got, want := len(emitter.Records), len(wantIDs); got != want {
+		t.Errorf("len(emitter.Records) = %d, want %d (one per listed conversation)", got, want)
+	}
+}
+
+func TestRun_ScopeEnforcement_UnlistedIDNotEmittedEvenIfObserved(t *testing.T) {
+	// US-5 acceptance scenario 2 with the file's strongest unlisted case:
+	// C098ZYX76E appears in conversations.json — an operator curating the
+	// file and any workspace-aware surface can observe it — but its
+	// export flag is false, so the loaded scope does not authorize it.
+	// The fake serves its messages, so a missing boundary would fetch and
+	// emit them visibly. Both levels are exercised on one collector built
+	// from the file: the run must never request or emit the unlisted ID,
+	// and when the walk itself is handed the ID — the way a future API
+	// surface would surface a conversation Run's scope iteration never
+	// names, the same simulation collector_test.go's
+	// TestCollect_ScopeBoundary_* tests drive with an in-memory scope —
+	// the file-loaded scope must de-drop it there too. Together that is
+	// what "even if observed" promises: however the ID arrives, it
+	// collects nothing.
+	const unlisted = "C098ZYX76E"
+	dir := t.TempDir()
+	writeScopeFile(t, dir, `{
+		"conversations": [
+			{"id": "C012ABC34D", "name": "engineering", "type": "channel", "export": true},
+			{"id": "C098ZYX76E", "name": "lurker", "type": "channel", "export": false}
+		]
+	}`)
+	client := NewFakeSlackClient()
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712345678.000100", "engineering message")}, false, ""),
+	}
+	// The unlisted conversation's messages are observable: seeded and
+	// served, waiting behind the boundary.
+	client.History[unlisted] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712345679.000200", "observable but unauthorized")}, false, ""),
+	}
+	client.Users[cannedUser().ID] = cannedUser()
+	emitter := &FakeRecordEmitter{}
+
+	c, err := newCollectorOverScopeFile(t, dir, client, emitter)
+	if err != nil {
+		t.Fatalf("newCollectorOverScopeFile() error = %v, want nil", err)
+	}
+	c.store = &MemoryStateStore{}
+	summary, err := c.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if summary.Err != nil {
+		t.Fatalf("summary.Err = %v, want nil (a clean one-conversation run)", summary.Err)
+	}
+	// Run level: the export:false entry never reached the run — the
+	// loaded scope holds only the authorized conversation.
+	if len(summary.Conversations) != 1 || summary.Conversations[0].ConversationID != "C012ABC34D" {
+		t.Fatalf("summary.Conversations = %+v, want exactly [C012ABC34D] — the export:false entry is not in scope", summary.Conversations)
+	}
+
+	// Walk level, the "even if observed" half: hand the walk the
+	// unlisted ID directly. collectConversation takes state as a
+	// parameter, so the run's loaded checkpoint does not interfere.
+	encountered := make(map[string]struct{})
+	result := c.collectConversation(context.Background(), unlisted, &CollectorState{}, time.Now().UTC(), "scope-enforcement-test", encountered)
+
+	if result.Err != nil {
+		t.Errorf("collectConversation(unlisted) Err = %v, want nil — an unlisted conversation is de-dropped, not failed", result.Err)
+	}
+	if result.MessagesEmitted != 0 || result.PagesStreamed != 0 || result.ThreadsFetched != 0 {
+		t.Errorf("collectConversation(unlisted) counters = emitted %d, pages %d, threads %d; want all zero — nothing was fetched or emitted", result.MessagesEmitted, result.PagesStreamed, result.ThreadsFetched)
+	}
+	if result.NewLastSeenTS != "" {
+		t.Errorf("collectConversation(unlisted) NewLastSeenTS = %q, want empty — a de-dropped walk reports no advancement", result.NewLastSeenTS)
+	}
+	if len(encountered) != 0 {
+		t.Errorf("len(encountered) = %d, want 0 — a de-dropped walk observes no authors", len(encountered))
+	}
+
+	// Cumulative boundary across run and probe: no call or emission ever
+	// named the unlisted conversation, and the one authorized
+	// conversation's message is the only record — the positive control
+	// that makes the zero-activity assertions meaningful.
+	for _, call := range client.HistoryCalls {
+		if call.ChannelID == unlisted {
+			t.Errorf("GetConversationHistory was called for unlisted conversation %q (run or probe); the walk de-drops before fetching", call.ChannelID)
+		}
+	}
+	for _, call := range client.RepliesCalls {
+		if call.ChannelID == unlisted {
+			t.Errorf("GetConversationReplies was called for unlisted conversation %q (run or probe)", call.ChannelID)
+		}
+	}
+	for _, r := range emitter.Records {
+		if r.ConversationID == unlisted {
+			t.Errorf("a record was emitted for unlisted conversation %q (ts %s, run or probe); messages from unlisted conversations are never emitted (FR-003, US-5)", r.ConversationID, r.TS)
+		}
+	}
+	if got, want := len(emitter.Records), 1; got != want {
+		t.Errorf("len(emitter.Records) = %d, want %d (only the authorized conversation's message)", got, want)
+	}
+}
+
+func TestRun_ScopeEnforcement_DuplicateIDsCollapseToOneCollectionPass(t *testing.T) {
+	// US-5's duplicate-ID edge case at the collection level: a
+	// conversations.json listing the same ID twice authorizes ONE
+	// collection pass, not two. The loader's dedup is proven structurally
+	// in TestLoadCollectionScope_ReadsFileAndAppliesScopeRules; this test
+	// proves the run-level consequence — the duplicated conversation is
+	// fetched through its full page chain, emitted, and checkpointed
+	// exactly once. The duplicate entries bracket the second conversation
+	// so the collapse is non-adjacent, and the fake's serving model makes
+	// a second pass loud: pages are consumed in order from a
+	// per-conversation queue, so re-collecting C012ABC34D would exhaust
+	// its two-page seed and fail. The positive assertions below — one
+	// result entry per distinct ID, the full page chain fetched exactly
+	// once, each message emitted exactly once — name the collapse
+	// directly rather than relying on that loud failure.
+	dir := t.TempDir()
+	writeScopeFile(t, dir, `{
+		"conversations": [
+			{"id": "C012ABC34D", "name": "engineering", "type": "channel", "export": true},
+			{"id": "C045DEF67E", "name": "platform", "type": "channel", "export": true},
+			{"id": "C012ABC34D", "name": "engineering-renamed-later", "type": "channel", "export": true}
+		]
+	}`)
+	client := NewFakeSlackClient()
+	// The duplicated conversation carries a two-page cursor chain: one
+	// complete pass consumes both pages in order.
+	client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712345678.000100", "first page message")}, true, "cursor-1"),
+		historyPage([]slackapi.Message{pageMessage("1712345679.000200", "second page message")}, false, ""),
+	}
+	client.History["C045DEF67E"] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage("1712345680.000300", "platform message")}, false, ""),
+	}
+	client.Users[cannedUser().ID] = cannedUser()
+	emitter := &FakeRecordEmitter{}
+	store := &MemoryStateStore{}
+
+	summary, err := runCollectorOverScopeFile(t, dir, client, emitter, store)
+	if err != nil {
+		t.Fatalf("run over the duplicate-ID scope file error = %v, want nil", err)
+	}
+	if summary.Err != nil {
+		t.Fatalf("summary.Err = %v, want nil (a clean two-conversation run)", summary.Err)
+	}
+
+	// The duplicate collapsed before the run: two distinct conversations,
+	// not three, one result entry per distinct ID in sorted order.
+	wantIDs := []string{"C012ABC34D", "C045DEF67E"}
+	if len(summary.Conversations) != len(wantIDs) {
+		t.Fatalf("len(summary.Conversations) = %d, want %d — the duplicated ID collapsed to one entry", len(summary.Conversations), len(wantIDs))
+	}
+	for i, want := range wantIDs {
+		if summary.Conversations[i].ConversationID != want {
+			t.Errorf("summary.Conversations[%d].ConversationID = %q, want %q", i, summary.Conversations[i].ConversationID, want)
+		}
+	}
+
+	// One collection pass: the duplicated conversation's full two-page
+	// chain was fetched exactly once — a second pass would need a third
+	// and fourth page — and the other conversation once.
+	historyCalls := map[string]int{}
+	for _, call := range client.HistoryCalls {
+		historyCalls[call.ChannelID]++
+	}
+	if got, want := historyCalls["C012ABC34D"], 2; got != want {
+		t.Errorf("history calls for the duplicated C012ABC34D = %d, want %d (its full page chain, once)", got, want)
+	}
+	if got, want := historyCalls["C045DEF67E"], 1; got != want {
+		t.Errorf("history calls for C045DEF67E = %d, want %d", got, want)
+	}
+	if got, want := len(client.HistoryCalls), 3; got != want {
+		t.Errorf("len(client.HistoryCalls) = %d, want %d (no fetch beyond the two distinct conversations' pages)", got, want)
+	}
+
+	// Each message emitted exactly once: two for the duplicated
+	// conversation (one per page), one for the other — a second pass
+	// would double them.
+	emitted := map[string]int{}
+	for _, r := range emitter.Records {
+		emitted[r.ConversationID]++
+	}
+	if got, want := emitted["C012ABC34D"], 2; got != want {
+		t.Errorf("records emitted for the duplicated C012ABC34D = %d, want %d (each message once)", got, want)
+	}
+	if got, want := emitted["C045DEF67E"], 1; got != want {
+		t.Errorf("records emitted for C045DEF67E = %d, want %d", got, want)
+	}
+
+	// The duplicated conversation was checkpointed once: its stored
+	// last_seen_ts is the greatest ts of its single pass, and the run
+	// saved exactly once.
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("store.Load() after the run error = %v, want nil", err)
+	}
+	if cs := loaded.Conversations["C012ABC34D"]; cs == nil || cs.LastSeenTS != "1712345679.000200" {
+		t.Errorf("stored checkpoint for the duplicated C012ABC34D = %+v, want LastSeenTS %q (the greatest ts of its one pass)", cs, "1712345679.000200")
+	}
+	if cs := loaded.Conversations["C045DEF67E"]; cs == nil || cs.LastSeenTS != "1712345680.000300" {
+		t.Errorf("stored checkpoint for C045DEF67E = %+v, want LastSeenTS %q", cs, "1712345680.000300")
+	}
+	if got, want := store.Writes, 1; got != want {
+		t.Errorf("store.Writes = %d, want %d (the run's single save-if-advanced write)", got, want)
+	}
+}
+
+func TestRun_ScopeEnforcement_MissingOrEmptyScopeFailsFastNamingScope(t *testing.T) {
+	// US-5 acceptance scenario 3 at the enforcement-chain level: a
+	// missing or empty scope fails the run fast — before any fetch —
+	// with an error naming the missing scope by its path. The loader
+	// tests prove that error in isolation
+	// (TestLoadCollectionScope_MissingFileFailsFastNamingScope,
+	// TestLoadCollectionScope_EmptyOrUnexportedScopeFailsFast); this
+	// test proves the wiring half: the collect command's load-then-run
+	// order (T041's contract, mirrored by runCollectorOverScopeFile)
+	// surfaces the loader's path-naming error verbatim — not New's
+	// empty-scope story — and the fail-fast precedes every fetch, so the
+	// seeded fake records nothing. A wiring bug that swallowed the load
+	// error and handed New an empty scope would fail the error assertion
+	// with the constructor's message instead.
+	tests := []struct {
+		name       string
+		content    string // scope-file content; empty means no file at all
+		wantSuffix string // the fail-fast error's suffix after "no conversations in scope: <path> "
+	}{
+		{
+			name:       "MissingFile",
+			content:    "",
+			wantSuffix: "is missing",
+		},
+		{
+			name:       "NoEntries",
+			content:    `{"conversations": []}`,
+			wantSuffix: "contains no conversations with export enabled",
+		},
+		{
+			name:       "NoExportedEntries",
+			content:    `{"conversations": [{"id": "C012ABC34D", "name": "engineering", "type": "channel", "export": false}]}`,
+			wantSuffix: "contains no conversations with export enabled",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tt.content != "" {
+				writeScopeFile(t, dir, tt.content)
+			}
+			path := filepath.Join(dir, ConversationsFileName)
+			wantErr := "no conversations in scope: " + path + " " + tt.wantSuffix
+
+			// The fake is seeded — and handed to the wiring — so a run
+			// that did start would leave calls behind; zero calls after
+			// the failed load is the fail-fast made visible.
+			client := NewFakeSlackClient()
+			client.History["C012ABC34D"] = []*slackapi.HistoryResponse{
+				historyPage([]slackapi.Message{pageMessage("1712345678.000100", "must never be fetched")}, false, ""),
+			}
+			client.Users[cannedUser().ID] = cannedUser()
+			emitter := &FakeRecordEmitter{}
+
+			summary, err := runCollectorOverScopeFile(t, dir, client, emitter, &MemoryStateStore{})
+			if err == nil {
+				t.Fatalf("run over the %s scope = %+v, want the fail-fast error %q", tt.name, summary, wantErr)
+			}
+			if summary != nil {
+				t.Errorf("run over the %s scope = %+v alongside error, want nil summary — no run happened", tt.name, summary)
+			}
+			if err.Error() != wantErr {
+				t.Errorf("run over the %s scope error = %q, want %q (the loader's path-naming fail-fast, propagated verbatim)", tt.name, err.Error(), wantErr)
+			}
+			if len(client.HistoryCalls) != 0 {
+				t.Errorf("len(client.HistoryCalls) = %d, want 0 — the fail-fast precedes every fetch", len(client.HistoryCalls))
+			}
+			if len(client.UserCalls) != 0 {
+				t.Errorf("len(client.UserCalls) = %d, want 0 — the fail-fast precedes the user refresh too", len(client.UserCalls))
+			}
+			if len(emitter.Records) != 0 {
+				t.Errorf("len(emitter.Records) = %d, want 0 — nothing was emitted", len(emitter.Records))
+			}
+		})
 	}
 }
