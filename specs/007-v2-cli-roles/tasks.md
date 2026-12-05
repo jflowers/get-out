@@ -35,7 +35,7 @@ dual-role valid (FR-004).
 
 - [x] T001 Verify build and prerequisites per plan Technical Context in repo root — run `go build -o get-out ./cmd/get-out && go vet ./...` and confirm Go 1.25.0, cobra v1.10.2, charmbracelet/huh+lipgloss, `pkg/config` CollectorConfig/ServerConfig types are present in `pkg/config/types.go`
 - [x] T002 Review feature design inputs in `specs/007-v2-cli-roles/` — confirm spec.md FR-001..FR-018, plan.md Project Structure, data-model.md entities, contracts/cli.md §§1-5, quickstart.md §0 build + clean-dir steps, and research.md Decisions 1-8 are loaded and consistent
-- [ ] T003 [P] Record active tech constraints in `specs/007-v2-cli-roles/tasks.md` scope — note `settings.json` 0600/0700, secrets via `pkg/secrets` only (never plaintext `slackBotToken`), HTTPS/allow-list/loopback/traversal enforced by `pkg/config` reuse, timeouts bounded (Chrome 2s/Slack 5s/Ollama 5s/SSH 2s/ingest 2s), dual-role valid
+- [x] T003 [P] Record active tech constraints in `specs/007-v2-cli-roles/tasks.md` scope — note `settings.json` 0600/0700, secrets via `pkg/secrets` only (never plaintext `slackBotToken`), HTTPS/allow-list/loopback/traversal enforced by `pkg/config` reuse, timeouts bounded (Chrome 2s/Slack 5s/Ollama 5s/SSH 2s/ingest 2s), dual-role valid
 
 ---
 
