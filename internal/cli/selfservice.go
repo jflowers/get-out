@@ -342,6 +342,72 @@ func buildCollectorConfig(flags initFlags, existing *config.Settings) (*config.C
 	return built, nil
 }
 
+// ---------------------------------------------------------------------------
+// T016: init flag-to-config builder (server role)
+// ---------------------------------------------------------------------------
+
+// buildServerConfig is init's server flag-to-config builder (T016, FR-003,
+// contracts/cli.md §1.4): it resolves the server section's fields from the
+// invocation's flags and the existing settings and returns the built section
+// for mergeSettings (T017) to splice into the merged Settings as the new
+// server pointer.
+//
+// Per-field resolution mirrors buildCollectorConfig (T015): flag value,
+// then existing settings.json value, then the contracts/cli.md §1.2
+// contract default:
+//
+//   - DataDir falls back to config.DefaultServerDataDir only when neither
+//     the flag nor the existing section supplies a value.
+//   - IngestBind falls back to config.DefaultServerIngestBind the same way.
+//     The fallback is load-bearing: ServerConfig.Validate checks the bind
+//     unconditionally (CC-FR-002 gives it no when-non-empty carve-out — an
+//     empty bind is a missing address, not an unset option), so the chain
+//     is what lets a fresh or legacy-empty section validate.
+//   - MCPAccessConfig has no non-empty default: "" means MCP access is
+//     not configured and is valid at init (FR-003) because
+//     ServerConfig.Validate checks the traversal rule only when the field
+//     is non-empty.
+//
+// existing is read, never mutated: the section is snapshotted by value and
+// the returned section is freshly allocated, so the caller's role pointers
+// stay intact for the merge's preserve-or-replace semantics (FR-004). A nil
+// existing (fresh host) or a nil Server section simply contributes no
+// fallback values.
+//
+// Validation (FR-006, research.md Decision 2) runs through a temporary
+// Settings{Server: built} before any merge or write can consume the
+// section: pkg/config's Settings.Validate owns the loopback, port, and
+// traversal rules (this builder never re-implements them), and the
+// temporary Settings is the exact surface the merged file will be validated
+// through — so init cannot build a section the loader would later reject.
+// The wrapped error keeps the validator's field prefix
+// (server.ingestBind: ...) for the contracts/cli.md §1.6 error shape.
+func buildServerConfig(flags initFlags, existing *config.Settings) (*config.ServerConfig, error) {
+	// Snapshot the existing server section by value: the merge (T017)
+	// replaces the Server pointer wholesale, and a build that wrote
+	// through the existing pointer would leak partial values into the
+	// settings being merged even when this build is rejected.
+	var prev config.ServerConfig
+	if existing != nil && existing.Server != nil {
+		prev = *existing.Server
+	}
+
+	built := &config.ServerConfig{
+		// DataDir and IngestBind fall back to the contracts/cli.md §1.2
+		// defaults when neither the flag nor the existing value supplies
+		// one; MCPAccessConfig's "" (not configured) is itself the
+		// contract default and is valid per FR-003.
+		DataDir:         firstNonEmpty(flags.DataDir, prev.DataDir, config.DefaultServerDataDir),
+		IngestBind:      firstNonEmpty(flags.IngestBind, prev.IngestBind, config.DefaultServerIngestBind),
+		MCPAccessConfig: firstNonEmpty(flags.MCPAccessConfig, prev.MCPAccessConfig),
+	}
+
+	if err := (&config.Settings{Server: built}).Validate(); err != nil {
+		return nil, fmt.Errorf("invalid server config: %w", err)
+	}
+	return built, nil
+}
+
 func runInit(cmd *cobra.Command, args []string) error {
 	newDir := configDir
 
