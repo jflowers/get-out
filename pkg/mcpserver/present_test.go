@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/jflowers/get-out/pkg/store"
 )
@@ -136,8 +137,11 @@ func TestPresenter_PresentMessage_RedactionMarking(t *testing.T) {
 		redacted.RedactionCategories[0] != "hr" || redacted.RedactionCategories[1] != "legal" {
 		t.Errorf("RedactionCategories = %v, want [hr legal]", redacted.RedactionCategories)
 	}
-	if redacted.Text != fixtureRedactedPlaceholder {
-		t.Errorf("Text = %q, want the store placeholder %q", redacted.Text, fixtureRedactedPlaceholder)
+	// The placeholder is untrusted-content like any other text
+	// (mcp-presentation FR-002's modification): sanitized and delimited,
+	// so redaction markers cannot be forged by message content.
+	if redacted.Text != untrustedFramed(fixtureRedactedPlaceholder) {
+		t.Errorf("Text = %q, want the store placeholder %q framed", redacted.Text, fixtureRedactedPlaceholder)
 	}
 
 	plain := p.PresentMessage(searchOne(t, v, f.TermPlain, f.ConvA, f.PlainTS), names)
@@ -150,6 +154,115 @@ func TestPresenter_PresentMessage_RedactionMarking(t *testing.T) {
 	if !strings.Contains(plain.Text, "alpha kickoff") {
 		t.Errorf("Text = %q, want the stored post-redaction text", plain.Text)
 	}
+}
+
+// TestPresenter_PresentMessage_UntrustedPayloads covers
+// mcp-untrusted-content FR-001 through FR-004 through the presenter over
+// DB-seeded hostile payloads (task 3.1): every payload message — a
+// prompt-injection imperative, every blocklisted bidi/zero-width/control
+// codepoint, invalid UTF-8, and embedded delimiter strings — renders as
+// its exact sanitized body between the delimiters, the presented text is
+// valid UTF-8, and the outer framing stays the sole parseable boundary
+// with exactly one unescaped closing delimiter, so payload text never
+// appears outside the framing.
+func TestPresenter_PresentMessage_UntrustedPayloads(t *testing.T) {
+	f := SeedFixtureDB(t)
+	seedUntrustedPayloads(t, f)
+	_, v := f.OpenView(t, fixtureConvU)
+	p, err := NewPresenter("")
+	if err != nil {
+		t.Fatalf("NewPresenter(\"\") error = %v, want nil", err)
+	}
+	names := p.ResolveUserNames(v, []string{f.UserAda})
+
+	for _, tc := range untrustedPayloadCases() {
+		t.Run(tc.term, func(t *testing.T) {
+			results, err := v.Search(tc.term, store.SearchOptions{ConversationID: fixtureConvU})
+			if err != nil {
+				t.Fatalf("search %q: %v", tc.term, err)
+			}
+			if len(results) != 1 || results[0].TS != tc.ts {
+				t.Fatalf("search %q = %d results, want exactly the payload message at %s", tc.term, len(results), tc.ts)
+			}
+			presented := p.PresentMessage(results[0], names)
+			if want := untrustedFramed(tc.body); presented.Text != want {
+				t.Errorf("text = %q, want the exact sanitized body framed:\n%q", presented.Text, want)
+			}
+			if !utf8.ValidString(presented.Text) {
+				t.Error("presented text is not valid UTF-8")
+			}
+			if n := strings.Count(presented.Text, "<<< end untrusted Slack content >>>"); n != 1 {
+				t.Errorf("unescaped closing delimiter appears %d times, want exactly the outer 1", n)
+			}
+		})
+	}
+}
+
+// TestPresenter_PresentMessage_PerMessageCap covers
+// mcp-untrusted-content FR-004 through the presenter (task 3.2): an
+// oversized message truncates to 8,192 content bytes with the truncation
+// marker inside the delimiters, truncation never splits a multi-byte
+// emoji — kept whole when it fits, dropped whole when it does not — and
+// a within-limit message carries no marker.
+func TestPresenter_PresentMessage_PerMessageCap(t *testing.T) {
+	f, v := presenterFixture(t)
+	p, err := NewPresenter("")
+	if err != nil {
+		t.Fatalf("NewPresenter(\"\") error = %v, want nil", err)
+	}
+	names := p.ResolveUserNames(v, []string{f.UserAda})
+
+	present := func(text string) string {
+		t.Helper()
+		return p.PresentMessage(store.Message{
+			ConversationID: f.ConvA,
+			TS:             fixturePlainTS,
+			UserID:         &f.UserAda,
+			Text:           &text,
+		}, names).Text
+	}
+
+	t.Run("oversized message truncates with the marker inside the delimiters", func(t *testing.T) {
+		got := present(strings.Repeat("x", 20000))
+		want := untrustedFramed(strings.Repeat("x", maxMessageBytes) + " [truncated]")
+		if got != want {
+			t.Errorf("text = %d bytes, want the %d content bytes plus the truncation marker framed", len(got), maxMessageBytes)
+		}
+		if n := strings.Count(got, " [truncated]"); n != 1 {
+			t.Errorf("truncation marker appears %d times, want exactly 1", n)
+		}
+	})
+	t.Run("truncation keeps a fitting multi-byte emoji whole", func(t *testing.T) {
+		// 8,188 ASCII bytes plus one 4-byte emoji = exactly the
+		// 8,192-byte cap, so nothing is truncated.
+		got := present(strings.Repeat("x", 8188) + "\U0001F600")
+		want := untrustedFramed(strings.Repeat("x", 8188) + "\U0001F600")
+		if got != want {
+			t.Errorf("text = %d bytes, want the emoji kept whole with no marker", len(got))
+		}
+	})
+	t.Run("truncation drops a non-fitting multi-byte emoji whole", func(t *testing.T) {
+		// 8,190 ASCII bytes plus the 4-byte emoji would split the emoji
+		// at the byte cap; the rune boundary keeps the output valid
+		// UTF-8 by dropping the emoji whole.
+		got := present(strings.Repeat("x", 8190) + "\U0001F600")
+		want := untrustedFramed(strings.Repeat("x", 8190) + " [truncated]")
+		if got != want {
+			t.Errorf("text = %d bytes, want the 8190 whole ASCII bytes, the emoji dropped unsplit, and the marker", len(got))
+		}
+		if !utf8.ValidString(got) {
+			t.Error("truncated text is not valid UTF-8")
+		}
+	})
+	t.Run("within-limit message carries no marker", func(t *testing.T) {
+		got := present(strings.Repeat("x", 100))
+		if want := untrustedFramed(strings.Repeat("x", 100)); got != want {
+			t.Errorf("text = %q, want the 100 bytes untouched with no marker", got)
+		}
+		if strings.Contains(got, " [truncated]") {
+			t.Error("within-limit text carries the truncation marker, want none")
+		}
+	})
 }
 
 // TestPresenter_PresentMessage_AuthorBlock covers mcp-presentation
@@ -562,34 +675,147 @@ func TestPresenter_PresentSearch_TruncatesAtCap(t *testing.T) {
 	if len(over) <= maxResponseBytes {
 		t.Errorf("boundary response with one more message = %d bytes, want over %d", len(over), maxResponseBytes)
 	}
-	// Whole messages only: the last returned message's text is complete,
-	// never split.
-	if last := resp.Messages[len(resp.Messages)-1]; len(last.Text) != 8<<10 {
-		t.Errorf("last message text = %d bytes, want the whole %d", len(last.Text), 8<<10)
+	// Whole messages only: the last returned message's text is the
+	// complete at-cap presentation — 8 KiB of content untruncated by the
+	// per-message cap (it sits exactly at it), framed whole, never split.
+	if last := resp.Messages[len(resp.Messages)-1]; last.Text != untrustedFramed(strings.Repeat("x", 8<<10)) {
+		t.Errorf("last message text = %d bytes, want the whole 8 KiB payload framed", len(last.Text))
+	}
+}
+
+// TestPresenter_PresentSearch_DelimiterOverheadCountsTowardCap covers
+// mcp-untrusted-content FR-005: delimiter overhead counts toward the
+// 256 KiB per-response cap. Fifty messages whose payloads alone fit the
+// cap — the same page with the framing stripped marshals under it — are
+// truncated to whole messages because the delimiters (130 JSON bytes per
+// message: 68 raw plus the angle-bracket escaping) push the serialized
+// page over, and the paging metadata advances past exactly the returned
+// messages. The counterfactual is measured, not assumed: both sides of
+// the arithmetic fail loudly here if the fixture or the envelope drifts
+// out of the scenario's window.
+func TestPresenter_PresentSearch_DelimiterOverheadCountsTowardCap(t *testing.T) {
+	f, v := presenterFixture(t)
+	p, err := NewPresenter("")
+	if err != nil {
+		t.Fatalf("NewPresenter(\"\") error = %v, want nil", err)
+	}
+	names := p.ResolveUserNames(v, []string{f.UserAda})
+
+	// Fifty messages of ~5 KiB payloads: small enough that the
+	// undelimited page fits with room (the payloads total under 250 KiB),
+	// large enough that fifty frames push it past 256 KiB.
+	const count = 50
+	rows := make([]store.Message, 0, count)
+	presented := make([]PresentedMessage, 0, count)
+	for i := 1; i <= count; i++ {
+		row := synthMessage("C06SERVA", fmt.Sprintf("1796115600.%06d", i), f.UserAda, 5005)
+		rows = append(rows, row)
+		presented = append(presented, p.PresentMessage(row, names))
+	}
+	fullPage := Pagination{HasMore: true, NextOffset: count}
+
+	full, err := json.Marshal(&SearchResponse{Messages: presented, Pagination: fullPage})
+	if err != nil {
+		t.Fatalf("marshal the full delimited page: %v", err)
+	}
+	if len(full) <= maxResponseBytes {
+		t.Fatalf("full delimited page = %d bytes, want over the %d cap — the fixture no longer demonstrates delimiter overhead", len(full), maxResponseBytes)
+	}
+
+	// The counterfactual: the same page with the framing stripped —
+	// identical messages, envelope, and pagination, only the delimiters
+	// removed — must fit, or the truncation below would not be the
+	// delimiters' doing.
+	stripped := make([]PresentedMessage, count)
+	copy(stripped, presented)
+	for i := range stripped {
+		const prefix = "<<< untrusted Slack content >>>\n"
+		const suffix = "\n<<< end untrusted Slack content >>>"
+		if !strings.HasPrefix(stripped[i].Text, prefix) || !strings.HasSuffix(stripped[i].Text, suffix) {
+			t.Fatalf("presented text %d is not framed", i)
+		}
+		stripped[i].Text = stripped[i].Text[len(prefix) : len(stripped[i].Text)-len(suffix)]
+	}
+	plain, err := json.Marshal(&SearchResponse{Messages: stripped, Pagination: fullPage})
+	if err != nil {
+		t.Fatalf("marshal the undelimited counterfactual page: %v", err)
+	}
+	if len(plain) > maxResponseBytes {
+		t.Fatalf("undelimited counterfactual page = %d bytes, want at most %d — the payloads alone must fit", len(plain), maxResponseBytes)
+	}
+
+	resp, err := p.PresentSearch(v, rows, PageSpec{Limit: 200, Offset: 0})
+	if err != nil {
+		t.Fatalf("PresentSearch: %v", err)
+	}
+	if len(resp.Messages) == 0 || len(resp.Messages) == count {
+		t.Fatalf("response carries %d of %d messages, want a non-empty truncated page", len(resp.Messages), count)
+	}
+	if !resp.Pagination.HasMore || resp.Pagination.NextOffset != len(resp.Messages) {
+		t.Errorf("pagination = %+v, want has_more with next_offset advancing past the %d returned messages", resp.Pagination, len(resp.Messages))
+	}
+	body, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal response: %v", err)
+	}
+	if len(body) > maxResponseBytes {
+		t.Errorf("serialized response = %d bytes, want at most %d", len(body), maxResponseBytes)
+	}
+	// The truncated page is the leading prefix of whole presented
+	// messages, in order.
+	for i := range resp.Messages {
+		if resp.Messages[i].TS != presented[i].TS || resp.Messages[i].Text != presented[i].Text {
+			t.Errorf("returned message %d differs from its whole presented form", i)
+		}
 	}
 }
 
 // TestPresenter_PresentSearch_MinimumProgress covers mcp-presentation
-// FR-004's minimum-progress rule: when the first message of a page alone
-// exceeds the cap, the response carries exactly that one whole message —
-// the cap is exceeded rather than returning an empty page — with has_more
-// and a next_offset that advances past it. The final-row subtest pins the
-// terminal reading: an oversized row with nothing beyond it ends paging
-// (has_more false, next_offset zero) because there is no next page.
+// FR-004's minimum-progress rule and its modification by this change. The
+// rule still binds: when a single delimited message alone exceeds the
+// cap, the response carries exactly that one whole message — the cap is
+// exceeded rather than returning an empty page — with has_more and a
+// next_offset that advances past it, and an oversized final row ends
+// paging. The one real path left to it is an untrusted author display
+// name: message text is byte-capped to 8 KiB by mcp-untrusted-content
+// FR-004 before the response is measured, but the display name — sanitized
+// like any untrusted string, and equally uncapped by that contract — can
+// alone push a message's serialized form past the cap. And the modified
+// ordering invariant gets its own subtest: a message whose text alone
+// would overflow the cap is truncated per-message first, so the page fits
+// the response cap whole.
 func TestPresenter_PresentSearch_MinimumProgress(t *testing.T) {
-	f, v := presenterFixture(t)
+	f := SeedFixtureDB(t)
+
+	// The oversized-message author: a display name of 300 KiB of plain
+	// ASCII — untrusted presentation data (mcp-presentation FR-002's
+	// modification) that sanitization leaves intact and no byte cap
+	// bounds, unlike message text.
+	const hugeUser = "U06HUGE"
+	s, err := store.Open(f.DBPath)
+	if err != nil {
+		t.Fatalf("open fixture database writable: %v", err)
+	}
+	if err := s.PutUsers([]store.User{{ID: hugeUser, DisplayName: strings.Repeat("n", 300<<10)}}); err != nil {
+		t.Fatalf("store the giant-name user: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close fixture database: %v", err)
+	}
+
+	_, v := f.OpenView(t, f.ConvA)
 	p, err := NewPresenter("")
 	if err != nil {
 		t.Fatalf("NewPresenter(\"\") error = %v, want nil", err)
 	}
 
 	rows := []store.Message{
-		synthMessage("C06SERVP", "1796374800.000001", f.UserAda, 300<<10),
-		synthMessage("C06SERVP", "1796374800.000002", f.UserAda, 1<<10),
-		synthMessage("C06SERVP", "1796374800.000003", f.UserAda, 1<<10),
+		synthMessage("C06SERVA", "1796115600.000001", hugeUser, 1<<10),
+		synthMessage("C06SERVA", "1796115600.000002", f.UserAda, 1<<10),
+		synthMessage("C06SERVA", "1796115600.000003", f.UserAda, 1<<10),
 	}
 
-	t.Run("lone oversized first message still advances paging", func(t *testing.T) {
+	t.Run("lone oversized message still advances paging", func(t *testing.T) {
 		resp, err := p.PresentSearch(v, rows, PageSpec{Limit: 50, Offset: 7})
 		if err != nil {
 			t.Fatalf("PresentSearch: %v", err)
@@ -609,6 +835,11 @@ func TestPresenter_PresentSearch_MinimumProgress(t *testing.T) {
 		if len(body) <= maxResponseBytes {
 			t.Errorf("oversized-message response = %d bytes, want over the %d cap", len(body), maxResponseBytes)
 		}
+		// The oversized message rides whole and delimited: its text —
+		// capped per message — is framed, and its bulk is the name.
+		if resp.Messages[0].Text != untrustedFramed(strings.Repeat("x", 1<<10)) {
+			t.Errorf("oversized message text = %d bytes, want the 1 KiB payload framed", len(resp.Messages[0].Text))
+		}
 	})
 
 	t.Run("oversized final row ends paging", func(t *testing.T) {
@@ -621,6 +852,39 @@ func TestPresenter_PresentSearch_MinimumProgress(t *testing.T) {
 		}
 		if resp.Pagination.HasMore || resp.Pagination.NextOffset != 0 {
 			t.Errorf("pagination = %+v, want {has_more false, next_offset 0} — nothing lies beyond the final row", resp.Pagination)
+		}
+	})
+
+	t.Run("per-message truncation precedes the per-response cap", func(t *testing.T) {
+		// mcp-presentation FR-004's modified scenario: a message with
+		// 300 KiB of text is truncated to the 8 KiB per-message cap
+		// (mcp-untrusted-content FR-004) before the page is measured,
+		// so the page and its companions fit the response cap whole —
+		// no minimum progress needed, paging terminal.
+		textRows := []store.Message{
+			synthMessage("C06SERVA", "1796115600.000001", f.UserAda, 300<<10),
+			synthMessage("C06SERVA", "1796115600.000002", f.UserAda, 1<<10),
+			synthMessage("C06SERVA", "1796115600.000003", f.UserAda, 1<<10),
+		}
+		resp, err := p.PresentSearch(v, textRows, PageSpec{Limit: 50, Offset: 7})
+		if err != nil {
+			t.Fatalf("PresentSearch: %v", err)
+		}
+		if len(resp.Messages) != 3 {
+			t.Fatalf("response carries %d messages, want all 3 — per-message truncation fit the page under the cap", len(resp.Messages))
+		}
+		if want := untrustedFramed(strings.Repeat("x", maxMessageBytes) + " [truncated]"); resp.Messages[0].Text != want {
+			t.Errorf("first message text = %d bytes, want the per-message-capped payload with the marker framed", len(resp.Messages[0].Text))
+		}
+		if resp.Pagination.HasMore || resp.Pagination.NextOffset != 0 {
+			t.Errorf("pagination = %+v, want {has_more false, next_offset 0} — the whole page fit", resp.Pagination)
+		}
+		body, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatalf("marshal response: %v", err)
+		}
+		if len(body) > maxResponseBytes {
+			t.Errorf("serialized response = %d bytes, want at most %d", len(body), maxResponseBytes)
 		}
 	})
 }
@@ -794,11 +1058,13 @@ func TestPresenter_PresentContext_TruncatesAtCap(t *testing.T) {
 	if len(over) <= maxResponseBytes {
 		t.Errorf("boundary response with one more item = %d bytes, want over %d", len(over), maxResponseBytes)
 	}
-	// Whole items only: the last returned item's text is complete and
-	// its reply count is the one its position in the page carries.
+	// Whole items only: the last returned item's text is the complete
+	// at-cap presentation — 8 KiB of content, exactly the per-message
+	// cap, framed whole — and its reply count is the one its position in
+	// the page carries.
 	last := resp.Messages[len(resp.Messages)-1]
-	if len(last.Text) != 8<<10 {
-		t.Errorf("last item text = %d bytes, want the whole %d", len(last.Text), 8<<10)
+	if last.Text != untrustedFramed(strings.Repeat("x", 8<<10)) {
+		t.Errorf("last item text = %d bytes, want the whole 8 KiB payload framed", len(last.Text))
 	}
 	if last.ReplyCount == nil || *last.ReplyCount != len(resp.Messages)-1 {
 		t.Errorf("last item reply_count = %v, want %d (the last whole item's own count)", last.ReplyCount, len(resp.Messages)-1)
@@ -947,8 +1213,10 @@ func TestPresenter_PresentThread_ReplyPaging(t *testing.T) {
 
 // TestPresenter_PresentThread_CapAcrossParentAndReplies covers the 256 KiB
 // cap on the whole thread envelope (mcp-presentation FR-004): truncation
-// drops replies, never the parent, and the minimum-progress rule keeps
-// reply paging advancing when the parent alone crowds the cap.
+// drops replies, never the parent, and — per this change's modified
+// ordering invariant — per-message truncation runs before the response is
+// measured, so a would-be-oversized parent is capped to its 8 KiB first
+// and the reply page, parent included, may fit the cap whole.
 func TestPresenter_PresentThread_CapAcrossParentAndReplies(t *testing.T) {
 	f, v := presenterFixture(t)
 	p, err := NewPresenter("")
@@ -957,8 +1225,13 @@ func TestPresenter_PresentThread_CapAcrossParentAndReplies(t *testing.T) {
 	}
 
 	parent := synthMessage("C06SERVA", "1796115600.000001", f.UserAda, 1<<10)
-	replies := make([]store.Message, 0, 30)
-	for i := 1; i <= 30; i++ {
+	// Forty replies of 10 KiB text: per-message truncation caps each to
+	// 8,192 content bytes plus the marker (roughly 8.3 KiB framed), so
+	// the whole reply set still crosses the 256 KiB cap and the page
+	// truncates mid-replies, every reply small enough that the boundary
+	// lands between messages.
+	replies := make([]store.Message, 0, 40)
+	for i := 1; i <= 40; i++ {
 		replies = append(replies, synthMessage("C06SERVA", fmt.Sprintf("1796115601.%06d", i), f.UserGrace, 10<<10))
 	}
 
@@ -967,8 +1240,8 @@ func TestPresenter_PresentThread_CapAcrossParentAndReplies(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PresentThread: %v", err)
 		}
-		if len(resp.Replies) == 0 || len(resp.Replies) == 30 {
-			t.Fatalf("replies = %d, want a truncated page between 1 and 30", len(resp.Replies))
+		if len(resp.Replies) == 0 || len(resp.Replies) == 40 {
+			t.Fatalf("replies = %d, want a truncated page between 1 and 40", len(resp.Replies))
 		}
 		if resp.Parent.TS != parent.TS {
 			t.Errorf("parent ts = %s, want %s — truncation never drops the parent", resp.Parent.TS, parent.TS)
@@ -983,12 +1256,20 @@ func TestPresenter_PresentThread_CapAcrossParentAndReplies(t *testing.T) {
 		if len(body) > maxResponseBytes {
 			t.Errorf("serialized response = %d bytes, want at most %d", len(body), maxResponseBytes)
 		}
-		if last := resp.Replies[len(resp.Replies)-1]; len(last.Text) != 10<<10 {
-			t.Errorf("last reply text = %d bytes, want the whole %d", len(last.Text), 10<<10)
+		// Whole messages only: the last reply is the complete at-cap
+		// presentation — the 10 KiB payload truncated to 8,192 content
+		// bytes with the marker, framed.
+		if want := untrustedFramed(strings.Repeat("x", maxMessageBytes) + " [truncated]"); resp.Replies[len(resp.Replies)-1].Text != want {
+			t.Errorf("last reply text = %d bytes, want the per-message-capped payload with the marker framed", len(resp.Replies[len(resp.Replies)-1].Text))
 		}
 	})
 
-	t.Run("parent crowds the cap, one reply still advances", func(t *testing.T) {
+	t.Run("would-be-oversized parent truncates per-message and the replies page whole", func(t *testing.T) {
+		// mcp-presentation FR-004's modified ordering through the thread
+		// shape: a 260 KiB parent is truncated to the 8 KiB per-message
+		// cap before the response is measured, so the parent and both
+		// replies fit the cap — paging terminal, no minimum progress
+		// needed.
 		big := synthMessage("C06SERVA", "1796115600.000002", f.UserAda, 260<<10)
 		small := []store.Message{
 			synthMessage("C06SERVA", "1796115601.000001", f.UserGrace, 1<<10),
@@ -998,22 +1279,28 @@ func TestPresenter_PresentThread_CapAcrossParentAndReplies(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PresentThread: %v", err)
 		}
-		if len(resp.Replies) != 1 {
-			t.Fatalf("replies = %d, want exactly one — the minimum-progress page", len(resp.Replies))
+		if len(resp.Replies) != 2 {
+			t.Fatalf("replies = %d, want both — the per-message-capped parent fit the page under the cap", len(resp.Replies))
 		}
-		if !resp.Pagination.HasMore || resp.Pagination.NextOffset != 4 {
-			t.Errorf("pagination = %+v, want {has_more true, next_offset 4} (past the single reply from offset 3)", resp.Pagination)
+		if want := untrustedFramed(strings.Repeat("x", maxMessageBytes) + " [truncated]"); resp.Parent.Text != want {
+			t.Errorf("parent text = %d bytes, want the per-message-capped payload with the marker framed", len(resp.Parent.Text))
+		}
+		if resp.Pagination.HasMore || resp.Pagination.NextOffset != 0 {
+			t.Errorf("pagination = %+v, want {has_more false, next_offset 0} — the whole page fit", resp.Pagination)
 		}
 		body, err := json.Marshal(resp)
 		if err != nil {
 			t.Fatalf("marshal response: %v", err)
 		}
-		if len(body) <= maxResponseBytes {
-			t.Errorf("parent-crowded response = %d bytes, want over the %d cap — the consented trade-off", len(body), maxResponseBytes)
+		if len(body) > maxResponseBytes {
+			t.Errorf("serialized response = %d bytes, want at most %d — per-message truncation ran before the cap was measured", len(body), maxResponseBytes)
 		}
 	})
 
-	t.Run("parent alone over the cap with no replies ends paging", func(t *testing.T) {
+	t.Run("would-be-oversized parent alone truncates and fits the cap", func(t *testing.T) {
+		// A 300 KiB parent with no replies: the parent is mandatory
+		// (mcp-tools FR-003) and is truncated to its per-message cap
+		// first, so even the parent-only response fits the cap.
 		big := synthMessage("C06SERVA", "1796115600.000003", f.UserAda, 300<<10)
 		resp, err := p.PresentThread(v, big, nil, PageSpec{Limit: 50, Offset: 0})
 		if err != nil {
@@ -1021,6 +1308,9 @@ func TestPresenter_PresentThread_CapAcrossParentAndReplies(t *testing.T) {
 		}
 		if resp.Parent.TS != big.TS {
 			t.Errorf("parent ts = %s, want %s — the parent is mandatory (mcp-tools FR-03)", resp.Parent.TS, big.TS)
+		}
+		if want := untrustedFramed(strings.Repeat("x", maxMessageBytes) + " [truncated]"); resp.Parent.Text != want {
+			t.Errorf("parent text = %d bytes, want the per-message-capped payload with the marker framed", len(resp.Parent.Text))
 		}
 		if len(resp.Replies) != 0 {
 			t.Errorf("replies = %d, want 0", len(resp.Replies))
@@ -1032,10 +1322,8 @@ func TestPresenter_PresentThread_CapAcrossParentAndReplies(t *testing.T) {
 		if !strings.Contains(body, `"replies":[]`) {
 			t.Errorf("empty-replies response JSON %s lacks an empty replies array", body)
 		}
-		// The parent rides even over the cap: unavoidable, since the
-		// thread shape mandates it whole.
-		if len(body) <= maxResponseBytes {
-			t.Errorf("parent-only response = %d bytes, expected over the %d cap with the mandatory parent", len(body), maxResponseBytes)
+		if len(body) > maxResponseBytes {
+			t.Errorf("parent-only response = %d bytes, want at most %d — the truncated parent fits", len(body), maxResponseBytes)
 		}
 	})
 }

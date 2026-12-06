@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -74,8 +75,8 @@ func TestGetThread_ReturnsParentAndCrossDayReplies(t *testing.T) {
 	if out.Parent.ConversationID != f.ConvA || out.Parent.TS != f.ThreadParentTS {
 		t.Errorf("parent identity = (%s, %s), want (%s, %s)", out.Parent.ConversationID, out.Parent.TS, f.ConvA, f.ThreadParentTS)
 	}
-	if out.Parent.Text != "hotel: planning thread for the archive serve rollout" {
-		t.Errorf("parent text = %q, want the seeded parent text", out.Parent.Text)
+	if out.Parent.Text != untrustedFramed("hotel: planning thread for the archive serve rollout") {
+		t.Errorf("parent text = %q, want the seeded parent text framed", out.Parent.Text)
 	}
 	if out.Parent.ThreadTS != nil {
 		t.Errorf("parent thread_ts = %v, want nil (the parent is a top-level message)", *out.Parent.ThreadTS)
@@ -110,14 +111,60 @@ func TestGetThread_ReturnsParentAndCrossDayReplies(t *testing.T) {
 	// The redacted reply: placeholder text, the flag, and the categories
 	// that triggered the redaction.
 	redacted := out.Replies[1]
-	if !redacted.Redacted || redacted.Text != fixtureRedactedPlaceholder || !slices.Equal(redacted.RedactionCategories, f.ThreadReplyRedactionCategories) {
-		t.Errorf("redacted reply = (%t, %q, %v), want (true, %q, %v)", redacted.Redacted, redacted.Text, redacted.RedactionCategories, fixtureRedactedPlaceholder, f.ThreadReplyRedactionCategories)
+	if !redacted.Redacted || redacted.Text != untrustedFramed(fixtureRedactedPlaceholder) || !slices.Equal(redacted.RedactionCategories, f.ThreadReplyRedactionCategories) {
+		t.Errorf("redacted reply = (%t, %q, %v), want (true, the placeholder %q framed, %v)", redacted.Redacted, redacted.Text, redacted.RedactionCategories, fixtureRedactedPlaceholder, f.ThreadReplyRedactionCategories)
 	}
 
 	// Unredacted replies carry no categories (mcp-presentation FR-002).
 	for _, reply := range []PresentedMessage{ghost, out.Replies[2], out.Replies[3]} {
 		if reply.Redacted || reply.RedactionCategories != nil {
 			t.Errorf("unredacted reply (ts %s) = (%t, %v), want (false, no categories)", reply.TS, reply.Redacted, reply.RedactionCategories)
+		}
+	}
+}
+
+// TestGetThread_UntrustedContentPayloads covers mcp-untrusted-content
+// FR-001 through FR-004 through the get_thread tool over the payload
+// thread (task 3.1): the plain injection-flavored parent and the reply
+// that stacks every hostile shape — a bidi override, a control character,
+// an invalid UTF-8 byte, and an embedded closing delimiter — both return
+// as their exact sanitized bodies between the delimiters, the presented
+// text is valid UTF-8, the outer framing stays the sole parseable
+// boundary, and the reply still identifies its thread through thread_ts.
+func TestGetThread_UntrustedContentPayloads(t *testing.T) {
+	f := SeedFixtureDB(t)
+	seedUntrustedPayloads(t, f)
+	_, v := f.OpenView(t, fixtureConvU)
+
+	out, err := callGetThread(t, context.Background(), v, getThreadInput{Conversation: fixtureConvU, ThreadTS: fixtureUntrustedParentTS})
+	if err != nil {
+		t.Fatalf("get_thread %s at %s: %v", fixtureConvU, fixtureUntrustedParentTS, err)
+	}
+	if out.Parent == nil {
+		t.Fatalf("get_thread %s at %s parent = nil, want the seeded payload parent", fixtureConvU, fixtureUntrustedParentTS)
+	}
+	if out.Parent.Text != untrustedFramed(fixtureUntrustedParentText()) {
+		t.Errorf("parent text = %q, want the exact sanitized body framed", out.Parent.Text)
+	}
+	if got := threadReplyTSs(out); !slices.Equal(got, []string{fixtureUntrustedReplyTS}) {
+		t.Fatalf("reply ts = %v, want exactly the payload reply %s", got, fixtureUntrustedReplyTS)
+	}
+	reply := out.Replies[0]
+	if reply.Text != untrustedFramed(untrustedReplyBody) {
+		t.Errorf("reply text = %q, want the exact sanitized body framed", reply.Text)
+	}
+	if !utf8.ValidString(reply.Text) {
+		t.Error("reply text is not valid UTF-8")
+	}
+	if reply.ThreadTS == nil || *reply.ThreadTS != fixtureUntrustedParentTS {
+		t.Errorf("reply thread_ts = %v, want %s", reply.ThreadTS, fixtureUntrustedParentTS)
+	}
+	if reply.Author.ID != f.UserAda || reply.Author.DisplayName != "ada" {
+		t.Errorf("reply author = %+v, want %s resolved to ada", reply.Author, f.UserAda)
+	}
+	for _, m := range []PresentedMessage{*out.Parent, reply} {
+		if n := strings.Count(m.Text, "<<< end untrusted Slack content >>>"); n != 1 {
+			t.Errorf("unescaped closing delimiter appears %d times in ts %s, want exactly the outer 1", n, m.TS)
 		}
 	}
 }
@@ -435,14 +482,14 @@ func TestGetThread_ResponseShapeIsStableJSON(t *testing.T) {
 		t.Fatalf("marshal output: %v", err)
 	}
 	want := fmt.Sprintf(
-		`{"parent":{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"ada"},"text":"hotel: planning thread for the archive serve rollout","redacted":false},`+
+		`{"parent":{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"ada"},"text":%s,"redacted":false},`+
 			`"replies":[`+
-			`{"conversation_id":%q,"ts":%q,"thread_ts":%q,"author":{"id":%q,"display_name":%q},"text":"quebec reply from an unmapped author","redacted":false},`+
-			`{"conversation_id":%q,"ts":%q,"thread_ts":%q,"author":{"id":%q,"display_name":"ada"},"text":%q,"redacted":true,"redaction_categories":["security"]}`+
+			`{"conversation_id":%q,"ts":%q,"thread_ts":%q,"author":{"id":%q,"display_name":%q},"text":%s,"redacted":false},`+
+			`{"conversation_id":%q,"ts":%q,"thread_ts":%q,"author":{"id":%q,"display_name":"ada"},"text":%s,"redacted":true,"redaction_categories":["security"]}`+
 			`],"pagination":{"has_more":true,"next_offset":2}}`,
-		f.ConvA, f.ThreadParentTS, f.UserAda,
-		f.ConvA, f.ThreadGhostReplyTS, f.ThreadParentTS, f.UserGhost, f.UserGhost,
-		f.ConvA, f.ThreadRedactedReplyTS, f.ThreadParentTS, f.UserAda, fixtureRedactedPlaceholder,
+		f.ConvA, f.ThreadParentTS, f.UserAda, untrustedFramedJSON(t, "hotel: planning thread for the archive serve rollout"),
+		f.ConvA, f.ThreadGhostReplyTS, f.ThreadParentTS, f.UserGhost, f.UserGhost, untrustedFramedJSON(t, "quebec reply from an unmapped author"),
+		f.ConvA, f.ThreadRedactedReplyTS, f.ThreadParentTS, f.UserAda, untrustedFramedJSON(t, fixtureRedactedPlaceholder),
 	)
 	if string(blob) != want {
 		t.Errorf("thread output JSON =\n%s\nwant\n%s", blob, want)

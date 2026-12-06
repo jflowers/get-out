@@ -102,7 +102,7 @@ and delimiters
 ## 3. Presentation contract tests with
 injection payloads
 
-- [ ] 3.1 [P] Extend `pkg/mcpserver/
+- [x] 3.1 [P] Extend `pkg/mcpserver/
   present_test.go` and tool contract
   tests (`tools_search_test.go`,
   `tools_thread_test.go`,
@@ -120,7 +120,7 @@ injection payloads
   delimits, and never lets payload text
   appear outside framing per FR-001
   through FR-004
-- [ ] 3.2 [P] Add tests for size limits:
+- [x] 3.2 [P] Add tests for size limits:
   per-message cap enforcement (oversized
   message truncated on rune boundaries
   to 8,192 bytes UTF-8 with marker
@@ -134,7 +134,7 @@ injection payloads
   minimum-progress rule with delimited
   content (single oversized delimited
   message renders alone)
-- [ ] 3.3 Update existing presentation
+- [x] 3.3 Update existing presentation
   golden or shape tests that asserted
   exact `text` values to expect
   sanitized-and-delimited output,

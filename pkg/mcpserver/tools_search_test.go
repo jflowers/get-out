@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -342,8 +343,8 @@ func TestSearchMessages_RestrictsToAllowlist(t *testing.T) {
 	if dayTwo.Author.ID != f.UserGrace || dayTwo.Author.DisplayName != "grace" {
 		t.Errorf("message author = %+v, want %s resolved to grace", dayTwo.Author, f.UserGrace)
 	}
-	if dayTwo.Text != "alpha wrap-up: day-two notes from eng" {
-		t.Errorf("message text = %q, want the seeded day-two text", dayTwo.Text)
+	if dayTwo.Text != untrustedFramed("alpha wrap-up: day-two notes from eng") {
+		t.Errorf("message text = %q, want the seeded day-two text framed", dayTwo.Text)
 	}
 	if dayTwo.Redacted {
 		t.Errorf("unredacted message redacted = true, want false")
@@ -380,8 +381,8 @@ func TestSearchMessages_CarriesRedactionState(t *testing.T) {
 		t.Fatalf("redacted pair ts = %v, want exactly [%s %s]", searchResultTSs(out), f.RedactedTS, f.ThreadRedactedReplyTS)
 	}
 
-	if !top.Redacted || top.Text != fixtureRedactedPlaceholder || !slices.Equal(top.RedactionCategories, f.RedactionCategories) {
-		t.Errorf("redacted top-level = (%t, %q, %v), want (true, %q, %v)", top.Redacted, top.Text, top.RedactionCategories, fixtureRedactedPlaceholder, f.RedactionCategories)
+	if !top.Redacted || top.Text != untrustedFramed(fixtureRedactedPlaceholder) || !slices.Equal(top.RedactionCategories, f.RedactionCategories) {
+		t.Errorf("redacted top-level = (%t, %q, %v), want (true, the placeholder %q framed, %v)", top.Redacted, top.Text, top.RedactionCategories, fixtureRedactedPlaceholder, f.RedactionCategories)
 	}
 	if top.ThreadTS != nil {
 		t.Errorf("redacted top-level thread_ts = %v, want nil", *top.ThreadTS)
@@ -390,8 +391,8 @@ func TestSearchMessages_CarriesRedactionState(t *testing.T) {
 		t.Errorf("redacted top-level author = %s, want %s", top.Author.ID, f.UserGrace)
 	}
 
-	if !reply.Redacted || reply.Text != fixtureRedactedPlaceholder || !slices.Equal(reply.RedactionCategories, f.ThreadReplyRedactionCategories) {
-		t.Errorf("redacted reply = (%t, %q, %v), want (true, %q, %v)", reply.Redacted, reply.Text, reply.RedactionCategories, fixtureRedactedPlaceholder, f.ThreadReplyRedactionCategories)
+	if !reply.Redacted || reply.Text != untrustedFramed(fixtureRedactedPlaceholder) || !slices.Equal(reply.RedactionCategories, f.ThreadReplyRedactionCategories) {
+		t.Errorf("redacted reply = (%t, %q, %v), want (true, the placeholder %q framed, %v)", reply.Redacted, reply.Text, reply.RedactionCategories, fixtureRedactedPlaceholder, f.ThreadReplyRedactionCategories)
 	}
 	if reply.ThreadTS == nil || *reply.ThreadTS != f.ThreadParentTS {
 		t.Errorf("redacted reply thread_ts = %v, want %s", reply.ThreadTS, f.ThreadParentTS)
@@ -426,11 +427,65 @@ func TestSearchMessages_CarriesRedactionState(t *testing.T) {
 		t.Fatalf("marshal redacted output: %v", err)
 	}
 	want := fmt.Sprintf(
-		`{"messages":[{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"grace"},"text":%q,"redacted":true,"redaction_categories":["hr","legal"]}],"pagination":{"has_more":false,"next_offset":0}}`,
-		f.ConvA, f.RedactedTS, f.UserGrace, fixtureRedactedPlaceholder,
+		`{"messages":[{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"grace"},"text":%s,"redacted":true,"redaction_categories":["hr","legal"]}],"pagination":{"has_more":false,"next_offset":0}}`,
+		f.ConvA, f.RedactedTS, f.UserGrace, untrustedFramedJSON(t, fixtureRedactedPlaceholder),
 	)
 	if string(blob) != want {
 		t.Errorf("redacted output JSON =\n%s\nwant\n%s", blob, want)
+	}
+}
+
+// TestSearchMessages_UntrustedContentPayloads covers mcp-untrusted-content
+// FR-001 through FR-004 through the search_messages tool over DB-seeded
+// hostile payloads (task 3.1): each payload message — prompt injection,
+// every blocklisted bidi/zero-width/control codepoint, invalid UTF-8, and
+// embedded delimiter strings — returns as its exact sanitized body between
+// the delimiters, the returned text is valid UTF-8, the outer framing
+// stays the sole parseable boundary, and the delimiters travel inside the
+// text field on the wire — escaped by encoding/json, never as separate
+// structure, so plain display of the field still shows the boundary.
+func TestSearchMessages_UntrustedContentPayloads(t *testing.T) {
+	f := SeedFixtureDB(t)
+	seedUntrustedPayloads(t, f)
+	_, v := f.OpenView(t, fixtureConvU)
+
+	for _, tc := range untrustedPayloadCases() {
+		t.Run(tc.term, func(t *testing.T) {
+			out, err := callSearchMessages(t, context.Background(), v, searchMessagesInput{Query: tc.term})
+			if err != nil {
+				t.Fatalf("search %q: %v", tc.term, err)
+			}
+			if len(out.Messages) != 1 || out.Messages[0].TS != tc.ts {
+				t.Fatalf("search %q = %s, want exactly the payload message at %s", tc.term, searchResultTSs(out), tc.ts)
+			}
+			m := out.Messages[0]
+			if m.Text != untrustedFramed(tc.body) {
+				t.Errorf("text = %q, want the exact sanitized body framed", m.Text)
+			}
+			if !utf8.ValidString(m.Text) {
+				t.Error("returned text is not valid UTF-8")
+			}
+			if n := strings.Count(m.Text, "<<< end untrusted Slack content >>>"); n != 1 {
+				t.Errorf("unescaped closing delimiter appears %d times, want exactly the outer 1", n)
+			}
+			if m.Author.ID != f.UserAda || m.Author.DisplayName != "ada" {
+				t.Errorf("author = %+v, want %s resolved to ada", m.Author, f.UserAda)
+			}
+		})
+	}
+
+	// The delimiters ride in the text field on the wire (FR-001): the
+	// serialized response carries the escaped opening delimiter inside
+	// the text string of the injection payload's message.
+	out, err := callSearchMessages(t, context.Background(), v, searchMessagesInput{Query: "bravo"})
+	if err != nil {
+		t.Fatalf("search %q: %v", "bravo", err)
+	}
+	if len(out.Messages) != 1 {
+		t.Fatalf("search %q = %d messages, want 1", "bravo", len(out.Messages))
+	}
+	if blob := mustJSON(t, out); !strings.Contains(blob, `\u003c\u003c\u003c untrusted Slack content \u003e\u003e\u003e`) {
+		t.Errorf("response JSON %s lacks the escaped opening delimiter inside the text field", blob)
 	}
 }
 
@@ -656,8 +711,8 @@ func TestSearchMessages_ResponseShapeIsStableJSON(t *testing.T) {
 		t.Fatalf("marshal output: %v", err)
 	}
 	want := fmt.Sprintf(
-		`{"messages":[{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"ada"},"text":"final draft: the echo approach","redacted":false}],"pagination":{"has_more":false,"next_offset":0}}`,
-		f.ConvA, f.EditedTS, f.UserAda,
+		`{"messages":[{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"ada"},"text":%s,"redacted":false}],"pagination":{"has_more":false,"next_offset":0}}`,
+		f.ConvA, f.EditedTS, f.UserAda, untrustedFramedJSON(t, "final draft: the echo approach"),
 	)
 	if string(blob) != want {
 		t.Errorf("edited-message output JSON =\n%s\nwant\n%s", blob, want)
