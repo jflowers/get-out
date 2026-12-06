@@ -13,8 +13,8 @@ import (
 )
 
 // serveFlags holds `get-out serve`'s flag values (mcp-server FR-001 and
-// FR-003, task 5.1). The zero value is never used: newServeCmd binds every
-// flag default.
+// FR-003, task 5.1; mcp-profiles FR-002 for --profile, task 3.1). The
+// zero value is never used: newServeCmd binds every flag default.
 type serveFlags struct {
 	// db is the --db flag: an explicit archive database path that
 	// overrides the derived <server.dataDir>/slack.db path.
@@ -24,10 +24,19 @@ type serveFlags struct {
 	// IDs that override the access-config file named by
 	// server.mcpAccessConfig.
 	allowlist string
+
+	// profile is the --profile flag: the profile name whose
+	// conversations array, from the profile map the access-config file
+	// named by server.mcpAccessConfig declares, becomes the allowlist.
+	// Empty means no selection — the precedence falls through to the
+	// legacy flat file or the empty fail-closed allowlist — and a
+	// non-empty --allowlist overrides it (mcp-profiles FR-002).
+	profile string
 }
 
 // newServeCmd builds `get-out serve` (mcp-server FR-001 through FR-005,
-// task 5.1): a thin cobra command that collects flags, resolves the server
+// task 5.1; the --profile flag from mcp-profiles FR-002, task 3.1): a
+// thin cobra command that collects flags, resolves the server
 // role's configuration, and delegates the entire serving lifecycle to
 // pkg/mcpserver — the CLI layer owns argument parsing, config resolution,
 // and the startup signal window; the package owns validation, the
@@ -65,10 +74,21 @@ read-only. The command validates its configuration, opens the archive
 database (server.dataDir/slack.db, or --db) through the read-only
 discipline, and serves five MCP tools — list_conversations,
 search_messages, get_thread, get_context, and get_user — restricted to
-the allowlisted conversations: the --allowlist flag over the
-server.mcpAccessConfig file, and neither means no conversations are
-served (fail-closed). Message responses carry permalinks built from the
-configured slackWorkspaceUrl.
+the allowlisted conversations. The allowlist resolves once at startup,
+in this precedence order (mcp-profiles FR-002):
+
+  1. --allowlist flag (non-empty) — its comma-separated conversation
+     IDs are the allowlist, and the access-config file is not read.
+  2. --profile <name> — that profile's conversations array, selected
+     from the profile map the server.mcpAccessConfig file declares.
+  3. Legacy flat file — the conversations array in the same
+     access-config file, for a config that predates profiles.
+  4. Neither flag nor file — the empty fail-closed allowlist: every
+     content tool returns zero rows.
+
+The selected allowlist is immutable for the process's life — no tool
+argument can widen it. Message responses carry permalinks built from
+the configured slackWorkspaceUrl.
 
 stdout is the MCP wire: the command writes nothing else to it, and all
 diagnostics go to stderr.
@@ -87,7 +107,10 @@ Examples:
   get-out serve --db /data/archive/slack.db
 
   # Override the conversation allowlist
-  get-out serve --allowlist C06SERVA,C06SERVB`,
+  get-out serve --allowlist C06SERVA,C06SERVB
+
+  # Select a profile from the access-config profile map
+  get-out serve --profile researcher`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// SIGINT/SIGTERM (and Ctrl+C, which the terminal
 			// delivers as SIGINT) cancel the context; runServe
@@ -103,6 +126,7 @@ Examples:
 				configDir: configDir,
 				db:        flags.db,
 				allowlist: flags.allowlist,
+				profile:   flags.profile,
 			})
 		},
 	}
@@ -111,19 +135,22 @@ Examples:
 		"Path to the archive database (overrides server.dataDir)")
 	cmd.Flags().StringVar(&flags.allowlist, "allowlist", "",
 		"Comma-separated conversation IDs to serve (overrides server.mcpAccessConfig)")
+	cmd.Flags().StringVar(&flags.profile, "profile", "",
+		"Profile name selecting the allowlist from the access-config profile map (overrides the legacy flat allowlist; --allowlist overrides both)")
 
 	return cmd
 }
 
 // serveParams is runServe's input: the resolved --config directory plus
-// the --db and --allowlist flag values. The struct is the test seam —
-// tests drive runServe with a pre-cancelled context and a fixture database
-// instead of wiring signals — and it keeps runServe independent of the
-// package-level flag variables (CS-007).
+// the --db, --allowlist, and --profile flag values. The struct is the
+// test seam — tests drive runServe with a pre-cancelled context and a
+// fixture database instead of wiring signals — and it keeps runServe
+// independent of the package-level flag variables (CS-007).
 type serveParams struct {
 	configDir string
 	db        string
 	allowlist string
+	profile   string
 }
 
 // runServe resolves the server role's configuration and hands it to
@@ -136,7 +163,12 @@ type serveParams struct {
 // passed through so FR-002's credential-key rejection can fail startup
 // naming the key. The workspace URL threads from
 // Settings.SlackWorkspaceURL into the server's Presenter, turning on
-// response permalinks (mcp-presentation FR-003).
+// response permalinks (mcp-presentation FR-003). The --allowlist and
+// --profile flag values thread verbatim into mcpserver.Options — New
+// owns the mcp-profiles FR-002 precedence that resolves them (flag
+// over profile over legacy flat file over empty fail-closed) and pins
+// the result for the process's life — so this layer adds no precedence
+// logic of its own (design decision 2).
 //
 // The error paths: a settings load failure, New's startup validation, and
 // (after serving has begun) a database-close failure all return as errors
@@ -166,6 +198,7 @@ func runServe(ctx context.Context, p serveParams) error {
 		Config:              server,
 		DBPath:              p.db,
 		AllowlistFlag:       p.allowlist,
+		Profile:             p.profile,
 		WorkspaceURL:        res.Settings.SlackWorkspaceURL,
 		UnknownSettingsKeys: res.UnknownKeys,
 	})

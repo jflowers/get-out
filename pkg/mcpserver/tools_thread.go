@@ -114,7 +114,10 @@ type getThreadOutput struct {
 // can distinguish the causes and none names the conversation
 // (store-access FR-002). Validation failures, store-layer failures
 // (closed database, I/O), and context cancellation surface as tool errors
-// naming the operation (FR-006) — never a panic.
+// naming the operation (FR-006) — never a panic — each carrying the
+// sanitized audit classification its path owns (mcp-profiles FR-004): the
+// validator marks field rejections below, and this handler marks its
+// context, store, and presentation failures.
 //
 // The replies page is a presentation-layer slice, not a store query:
 // GetThread returns the whole thread, so the handler passes every reply
@@ -139,15 +142,17 @@ type getThreadOutput struct {
 // 5.1 wiring).
 func handleGetThread(ctx context.Context, view *store.View, presenter *Presenter, req *mcp.CallToolRequest, in getThreadInput) (*mcp.CallToolResult, getThreadOutput, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, getThreadOutput{}, fmt.Errorf("%s: %w", getThreadToolName, err)
+		return nil, getThreadOutput{}, withAuditClass(fmt.Errorf("%s: %w", getThreadToolName, err), auditClassContextCancelled)
 	}
 	if err := validateGetThreadInput(in); err != nil {
+		// The validator already attached the offending field's class; the
+		// tool-name wrap here preserves it through the chain.
 		return nil, getThreadOutput{}, fmt.Errorf("%s: %w", getThreadToolName, err)
 	}
 
 	thread, err := view.GetThread(in.Conversation, in.ThreadTS)
 	if err != nil {
-		return nil, getThreadOutput{}, fmt.Errorf("%s: %w", getThreadToolName, err)
+		return nil, getThreadOutput{}, withAuditClass(fmt.Errorf("%s: %w", getThreadToolName, err), auditClassStoreQuery)
 	}
 	if thread == nil {
 		// Not found (FR-003): the nil parent renders JSON null, and the
@@ -163,7 +168,7 @@ func handleGetThread(ctx context.Context, view *store.View, presenter *Presenter
 	}
 	response, err := presenter.PresentThread(view, thread.Parent, replies, PageSpec{Limit: limit, Offset: offset})
 	if err != nil {
-		return nil, getThreadOutput{}, fmt.Errorf("%s: %w", getThreadToolName, err)
+		return nil, getThreadOutput{}, withAuditClass(fmt.Errorf("%s: %w", getThreadToolName, err), auditClassPresentResponse)
 	}
 	return nil, getThreadOutput{
 		Parent:     &response.Parent,
@@ -182,13 +187,19 @@ func handleGetThread(ctx context.Context, view *store.View, presenter *Presenter
 // (store-access FR-004), so validation here merely keeps the rejection
 // ahead of any SQL. Every failure names the offending argument and the
 // pattern it must match, so a caller can correct the call without reading
-// this code.
+// this code, and each rejection carries its field's sanitized audit class
+// (mcp-profiles FR-004) so the audit line reports "validation: <field>"
+// instead of the fixed fallback.
 func validateGetThreadInput(in getThreadInput) error {
 	if !conversationIDPattern.MatchString(in.Conversation) {
-		return fmt.Errorf("conversation %q does not match %s", in.Conversation, conversationIDCharset)
+		return withAuditClass(
+			fmt.Errorf("conversation %q does not match %s", in.Conversation, conversationIDCharset),
+			auditClassValidationConversation)
 	}
 	if !threadTSPattern.MatchString(in.ThreadTS) {
-		return fmt.Errorf("thread_ts %q does not match %s", in.ThreadTS, threadTSShape)
+		return withAuditClass(
+			fmt.Errorf("thread_ts %q does not match %s", in.ThreadTS, threadTSShape),
+			auditClassValidationThreadTS)
 	}
 	return nil
 }

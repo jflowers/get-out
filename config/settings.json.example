@@ -14,7 +14,7 @@
     "server": {
         "dataDir": "~/.get-out/data",
         "ingestBind": "127.0.0.1:8080",
-        "mcpAccessConfig": "~/.get-out/mcp-access.json"
+        "mcpAccessConfig": "~/.get-out/mcp-profiles.json"
     },
     "build": {
         "debounceInterval": "30s",

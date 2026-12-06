@@ -115,7 +115,9 @@ type presentedUser struct {
 // id naming no users row renders the null-user envelope. Validation
 // failures, store-layer failures (closed database, I/O), and context
 // cancellation surface as tool errors naming the operation (FR-006) — never
-// a panic.
+// a panic — each carrying the sanitized audit classification its path owns
+// (mcp-profiles FR-004): the validator marks the id rejection below, and
+// this handler marks its context and store failures.
 //
 // No paging participates: get_user is not one of mcp-presentation FR-004's
 // paged tools (its result is one bounded record, orders of magnitude under
@@ -133,14 +135,16 @@ type presentedUser struct {
 // non-nil.
 func handleGetUser(ctx context.Context, view *store.View, presenter *Presenter, req *mcp.CallToolRequest, in getUserInput) (*mcp.CallToolResult, getUserOutput, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, getUserOutput{}, fmt.Errorf("%s: %w", getUserToolName, err)
+		return nil, getUserOutput{}, withAuditClass(fmt.Errorf("%s: %w", getUserToolName, err), auditClassContextCancelled)
 	}
 	if err := validateGetUserInput(in); err != nil {
+		// The validator already attached the offending field's class; the
+		// tool-name wrap here preserves it through the chain.
 		return nil, getUserOutput{}, fmt.Errorf("%s: %w", getUserToolName, err)
 	}
 	user, err := view.GetUser(in.ID)
 	if err != nil {
-		return nil, getUserOutput{}, fmt.Errorf("%s: %w", getUserToolName, err)
+		return nil, getUserOutput{}, withAuditClass(fmt.Errorf("%s: %w", getUserToolName, err), auditClassStoreQuery)
 	}
 	if user == nil {
 		// Not found (FR-005): the zero output renders the null user,
@@ -167,10 +171,14 @@ func handleGetUser(ctx context.Context, view *store.View, presenter *Presenter, 
 // rule. Because the id is required, the empty string fails the check rather
 // than meaning "no filter". The failure names the offending argument and
 // the pattern it must match, so a caller can correct the call without
-// reading this code.
+// reading this code, and the rejection carries the id's sanitized audit
+// class (mcp-profiles FR-004) so the audit line reports
+// "validation: id" instead of the fixed fallback.
 func validateGetUserInput(in getUserInput) error {
 	if !conversationIDPattern.MatchString(in.ID) {
-		return fmt.Errorf("id %q does not match %s", in.ID, conversationIDCharset)
+		return withAuditClass(
+			fmt.Errorf("id %q does not match %s", in.ID, conversationIDCharset),
+			auditClassValidationID)
 	}
 	return nil
 }

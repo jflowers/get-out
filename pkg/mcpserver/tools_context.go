@@ -138,8 +138,11 @@ type getContextInput struct {
 //
 // Validation failures, store-layer failures (closed database, I/O), and
 // context cancellation all surface as tool errors naming the operation
-// (mcp-tools FR-006) — never a panic. A zero-item result is success, not
-// an error: the empty allowlist, a scoped-out conversation, and a day
+// (mcp-tools FR-006) — never a panic — each carrying the sanitized audit
+// classification its path owns (mcp-profiles FR-004): the validator marks
+// field rejections below, and this handler marks its context, store, and
+// presentation failures. A zero-item result is success, not an
+// error: the empty allowlist, a scoped-out conversation, and a day
 // with no messages all render zero items without error (fail-closed,
 // store-access FR-002).
 //
@@ -151,10 +154,12 @@ type getContextInput struct {
 // value, so the pointer is safe on every path.
 func handleGetContext(ctx context.Context, view *store.View, presenter *Presenter, req *mcp.CallToolRequest, in getContextInput) (*mcp.CallToolResult, *ContextResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", getContextToolName, err)
+		return nil, nil, withAuditClass(fmt.Errorf("%s: %w", getContextToolName, err), auditClassContextCancelled)
 	}
 	mode, err := validateGetContextInput(in)
 	if err != nil {
+		// The validator already attached the offending field's class; the
+		// tool-name wrap here preserves it through the chain.
 		return nil, nil, fmt.Errorf("%s: %w", getContextToolName, err)
 	}
 
@@ -168,7 +173,7 @@ func handleGetContext(ctx context.Context, view *store.View, presenter *Presente
 	if servable {
 		items, err = fetchContextPage(view, in, mode, window, offset)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", getContextToolName, err)
+			return nil, nil, withAuditClass(fmt.Errorf("%s: %w", getContextToolName, err), auditClassStoreQuery)
 		}
 	}
 
@@ -176,13 +181,13 @@ func handleGetContext(ctx context.Context, view *store.View, presenter *Presente
 	if servable && len(items) == window {
 		more, err = contextMoreItems(view, in, mode, window, offset)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", getContextToolName, err)
+			return nil, nil, withAuditClass(fmt.Errorf("%s: %w", getContextToolName, err), auditClassStoreQuery)
 		}
 	}
 
 	response, err := presenter.PresentContext(view, items, PageSpec{Limit: window, Offset: offset, MoreRows: more})
 	if err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", getContextToolName, err)
+		return nil, nil, withAuditClass(fmt.Errorf("%s: %w", getContextToolName, err), auditClassPresentResponse)
 	}
 	return nil, response, nil
 }
@@ -197,31 +202,46 @@ func handleGetContext(ctx context.Context, view *store.View, presenter *Presente
 // accept 2026-02-30 — while an around_ts must match the canonical ts
 // shape. Every failure names the offending argument and, for the charset
 // and shape rules, the pattern it must match, so a caller can correct
-// the call without reading this code.
+// the call without reading this code, and each rejection carries its
+// field's sanitized audit class (mcp-profiles FR-004) so the audit line
+// reports "validation: <field>" — or "validation: anchor" for the
+// exactly-one-of rule — instead of the fixed fallback.
 func validateGetContextInput(in getContextInput) (contextMode, error) {
 	if !conversationIDPattern.MatchString(in.Conversation) {
-		return 0, fmt.Errorf("conversation %q does not match %s", in.Conversation, conversationIDCharset)
+		return 0, withAuditClass(
+			fmt.Errorf("conversation %q does not match %s", in.Conversation, conversationIDCharset),
+			auditClassValidationConversation)
 	}
 	switch {
 	case in.Date != "" && in.AroundTS != "":
-		return 0, fmt.Errorf("date %q and around_ts %q are both set; provide exactly one", in.Date, in.AroundTS)
+		return 0, withAuditClass(
+			fmt.Errorf("date %q and around_ts %q are both set; provide exactly one", in.Date, in.AroundTS),
+			auditClassValidationAnchor)
 	case in.Date == "" && in.AroundTS == "":
-		return 0, fmt.Errorf("exactly one of date or around_ts is required")
+		return 0, withAuditClass(
+			fmt.Errorf("exactly one of date or around_ts is required"),
+			auditClassValidationAnchor)
 	case in.Date != "":
 		if !contextDatePattern.MatchString(in.Date) {
-			return 0, fmt.Errorf("date %q does not match %s", in.Date, contextDateShape)
+			return 0, withAuditClass(
+				fmt.Errorf("date %q does not match %s", in.Date, contextDateShape),
+				auditClassValidationDate)
 		}
 		// The shape admits non-calendar values (2026-02-30); the parse
 		// rejects them, the same calendar check GetDayContext runs, so
 		// the tool never forwards a day the store would refuse — or
 		// worse, accept differently.
 		if _, err := time.Parse(time.DateOnly, in.Date); err != nil {
-			return 0, fmt.Errorf("date %q is not a UTC calendar date", in.Date)
+			return 0, withAuditClass(
+				fmt.Errorf("date %q is not a UTC calendar date", in.Date),
+				auditClassValidationDate)
 		}
 		return contextModeDay, nil
 	default:
 		if !contextTSPattern.MatchString(in.AroundTS) {
-			return 0, fmt.Errorf("around_ts %q does not match %s", in.AroundTS, contextTSShape)
+			return 0, withAuditClass(
+				fmt.Errorf("around_ts %q does not match %s", in.AroundTS, contextTSShape),
+				auditClassValidationAroundTS)
 		}
 		return contextModeAroundTS, nil
 	}

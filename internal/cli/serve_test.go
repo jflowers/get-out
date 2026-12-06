@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -233,5 +234,200 @@ func TestRunServe_ServerDataDirConfiguresTheDerivedPath(t *testing.T) {
 
 	if err := runServe(ctx, serveParams{configDir: dir}); err != nil {
 		t.Fatalf("runServe with a cancelled context error = %v, want nil (orderly startup cancellation, FR-005 exit-0)", err)
+	}
+}
+
+// serveProfileMap is the two-profile access-config fixture the --profile
+// tests share: herdr authorizes C06ALPHA, researcher authorizes C06BRAVO —
+// the same profile names and distribution pkg/mcpserver's server tests use,
+// so a CLI-layer failure and its package-level counterpart read as the same
+// scenario.
+const serveProfileMap = `{"profiles": {"herdr": {"conversations": ["C06ALPHA"]}, "researcher": {"conversations": ["C06BRAVO"]}}}`
+
+// writeServeAccessConfig writes an access-config fixture into dir with
+// owner-only permissions and returns its path. The 0o600 mode is required,
+// not stylistic: the loader's owner-only gate (mcp-profiles FR-001) rejects
+// a fixture carrying group or other permission bits, and umask can only
+// clear bits, never set them, so the mode survives file creation under any
+// umask — the same discipline pkg/mcpserver's fixture helper applies. The
+// CLI tests build their own fixture rather than importing that package's
+// test-internal helper (TC-004: per-test storage, no shared state).
+func writeServeAccessConfig(t *testing.T, dir string, content []byte) string {
+	t.Helper()
+	path := filepath.Join(dir, "mcp-access.json")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatalf("write access config fixture: %v", err)
+	}
+	return path
+}
+
+// serveProfileFixture builds the profile-selection fixture the --profile
+// tests share: a config dir holding settings.json (server.mcpAccessConfig
+// naming the two-profile map) and a valid archive database, returned as the
+// serveParams pair runServe and the command both consume.
+func serveProfileFixture(t *testing.T) (configDir, db string) {
+	t.Helper()
+	dir := t.TempDir()
+	access := writeServeAccessConfig(t, dir, []byte(serveProfileMap))
+	settings := filepath.Join(dir, "settings.json")
+	body := fmt.Sprintf(`{"server": {"mcpAccessConfig": %q}}`, access)
+	if err := os.WriteFile(settings, []byte(body), 0o600); err != nil {
+		t.Fatalf("write settings fixture: %v", err)
+	}
+	return dir, createServeTestDB(t, filepath.Join(dir, "slack.db"))
+}
+
+// TestServeCmd_ProfileFlagDefaults pins the --profile flag surface task 3.1
+// declares (mcp-profiles FR-002): default empty — no selection, the
+// precedence falls through to the access-config file or the empty
+// fail-closed allowlist — and named in the command's usage alongside --db
+// and --allowlist.
+func TestServeCmd_ProfileFlagDefaults(t *testing.T) {
+	cmd := newServeCmd()
+	flags := cmd.Flags()
+
+	if got, _ := flags.GetString("profile"); got != "" {
+		t.Errorf("--profile default = %q, want empty (no selection: fall through to the access-config file)", got)
+	}
+	// The usage line names every flag; a missing flag means a typo in the
+	// binding, which the default assertion above would not catch.
+	if usage := cmd.UsageString(); !strings.Contains(usage, "--profile") {
+		t.Errorf("usage output is missing --profile")
+	}
+}
+
+// TestServeCmd_ProfileFlagReachesResolution executes the command end to end
+// through cobra and asserts the parsed --profile value reaches
+// mcpserver.New's profile branch (task 3.2): with no server.mcpAccessConfig
+// configured, a --profile selection fails startup naming the selected name
+// and the missing setting — proving the plumbing from cobra through
+// serveParams into Options.Profile, the --profile counterpart of
+// TestServeCmd_FlagsReachServerValidation's --db proof.
+func TestServeCmd_ProfileFlagReachesResolution(t *testing.T) {
+	dir := t.TempDir()
+	withConfigDir(t, dir) // no settings.json: no server.mcpAccessConfig
+	db := createServeTestDB(t, filepath.Join(dir, "slack.db"))
+
+	cmd := newServeCmd()
+	cmd.SetArgs([]string{"--db", db, "--profile", "herdr"})
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("serve with --profile and no access config succeeded, want the profile-selection error")
+	}
+	for _, needle := range []string{"herdr", "server.mcpAccessConfig"} {
+		if !strings.Contains(err.Error(), needle) {
+			t.Errorf("error = %v, want it to name %q", err, needle)
+		}
+	}
+}
+
+// TestServeCmd_UnknownProfileExitsOneNamingAvailable pins mcp-server
+// FR-008's unknown-profile scenario through the command: a --profile name
+// the access-config map does not declare fails startup naming the name and
+// the available profile names, and the failure maps to exit 1 (the generic
+// non-zero exit every startup validation failure takes) — never a silent
+// fallback to a different profile or an empty allowlist.
+func TestServeCmd_UnknownProfileExitsOneNamingAvailable(t *testing.T) {
+	dir, db := serveProfileFixture(t)
+	withConfigDir(t, dir)
+
+	cmd := newServeCmd()
+	cmd.SetArgs([]string{"--db", db, "--profile", "missing"})
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("serve with an unknown --profile succeeded, want the selection refused (no fallback)")
+	}
+	for _, needle := range []string{"missing", "herdr", "researcher", "available profiles"} {
+		if !strings.Contains(err.Error(), needle) {
+			t.Errorf("error = %v, want it to name %q", err, needle)
+		}
+	}
+	if code := ExitCode(err); code != ExitUnexpected {
+		t.Errorf("ExitCode(err) = %d, want ExitUnexpected (%d): the unknown-profile startup failure exits 1 (FR-005 non-zero on startup validation failure)", code, ExitUnexpected)
+	}
+}
+
+// TestRunServe_PrecedenceComposedAtCommandLayer pins mcp-profiles FR-002's
+// precedence as the command layer composes it (task 3.2): runServe threads
+// both flag values verbatim into mcpserver.Options and New owns the
+// resolution (design decision 2), so these tests drive the same serveParams
+// the RunE builds through the pre-cancelled-context seam
+// TestRunServe_ServerDataDirConfiguresTheDerivedPath established — resolve →
+// validate → open runs to completion without wiring signals or blocking on
+// stdio. The subtests pin the two composition facts this layer owns: a
+// non-empty --allowlist overrides even an unresolvable --profile (startup
+// succeeds where inverted precedence would surface the selection error),
+// and a --profile alone resolves its allowlist from the configured map.
+func TestRunServe_PrecedenceComposedAtCommandLayer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("allowlist flag overrides an unknown profile", func(t *testing.T) {
+		dir, db := serveProfileFixture(t)
+
+		// "missing" is not in the map: if this layer's composition let the
+		// profile resolve first, New would refuse the selection and runServe
+		// would return that error. The flag winning means New succeeds and
+		// the cancelled context returns the FR-005 orderly nil.
+		err := runServe(ctx, serveParams{configDir: dir, db: db, allowlist: "C06ALPHA", profile: "missing"})
+		if err != nil {
+			t.Fatalf("runServe with --allowlist over an unknown --profile error = %v, want nil (the flag wins the FR-002 precedence)", err)
+		}
+	})
+
+	t.Run("profile alone resolves its allowlist", func(t *testing.T) {
+		dir, db := serveProfileFixture(t)
+
+		if err := runServe(ctx, serveParams{configDir: dir, db: db, profile: "herdr"}); err != nil {
+			t.Fatalf("runServe with --profile herdr error = %v, want nil (the selection resolves; the cancelled context exits orderly)", err)
+		}
+	})
+}
+
+// TestServeCmd_HelpDocumentsPrecedenceChain pins task 3.1's documentation
+// contract: --help renders the Long text, and that text carries the
+// mcp-profiles FR-002 precedence chain — --allowlist flag over --profile
+// over the legacy flat file over the empty fail-closed allowlist — so an
+// operator choosing between the flags reads the resolution order before
+// running the command. The chain is asserted positionally, not just by
+// presence: reordering the steps fails the test. Help renders into the
+// injected writer, so nothing touches stdout — the MCP wire — and the
+// server never starts.
+func TestServeCmd_HelpDocumentsPrecedenceChain(t *testing.T) {
+	cmd := newServeCmd()
+	var help bytes.Buffer
+	cmd.SetOut(&help)
+	cmd.SetArgs([]string{"--help"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("serve --help error = %v, want nil (help never starts the server)", err)
+	}
+	text := help.String()
+	if !strings.Contains(text, "precedence order") {
+		t.Errorf("--help output does not introduce the precedence order:\n%s", text)
+	}
+	chain := []string{
+		"--allowlist flag (non-empty)",
+		"--profile <name>",
+		"Legacy flat file",
+		"empty fail-closed allowlist",
+	}
+	last := 0
+	for _, step := range chain {
+		idx := strings.Index(text, step)
+		if idx < 0 {
+			t.Errorf("--help output is missing precedence step %q", step)
+			continue
+		}
+		if idx < last {
+			t.Errorf("--help output has %q before the preceding precedence step (the chain order drifted)", step)
+		}
+		last = idx
 	}
 }
