@@ -13,7 +13,7 @@
 ## 1. Presentation hardening -- sanitization
 and delimiters
 
-- [ ] 1.1 Implement sanitization helper in
+- [x] 1.1 Implement sanitization helper in
   `pkg/mcpserver/present.go` (or
   `pkg/mcpserver/sanitize.go`) that
   handles invalid UTF-8 (replace with
@@ -35,7 +35,7 @@ and delimiters
   each blocked class, invalid UTF-8
   replacement, CR/CRLF normalization,
   and preservation of CJK/Arabic/emoji
-- [ ] 1.2 Implement per-message size cap and
+- [x] 1.2 Implement per-message size cap and
   delimiter wrapping in `pkg/mcpserver/
   present.go`: after sanitization
   truncate to 8,192 bytes (8 KiB) of
@@ -56,7 +56,7 @@ and delimiters
   with tests for truncation, marker
   placement, empty text, redacted
   placeholders, and delimiter collision
-- [ ] 1.3 Wire the sanitization +
+- [x] 1.3 Wire the sanitization +
   truncation + delimiter pipeline into
   `Presenter.PresentMessage` (and
   `PresentContextItem` which delegates
