@@ -1,0 +1,462 @@
+package mcpserver
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/jflowers/get-out/pkg/config"
+	"github.com/jflowers/get-out/pkg/store"
+)
+
+// databaseFileName is the fixed name of the archive database under the
+// server role's data directory: the file get-out build writes and get-out
+// serve opens read-only (mcp-server FR-001, design decision 6).
+const databaseFileName = "slack.db"
+
+// Options is the server's effective configuration (mcp-server FR-001
+// through FR-003, design decision 6): the one struct the get-out serve
+// command fills — the server section config.LoadSettings returns, the
+// top-level workspace URL, the --db and --allowlist flag values, and the
+// loader's unknown-key scan — and hands to New. The CLI layer owns flag
+// parsing, config resolution, and signal wiring; this package owns
+// validation, the read-only open, and the serving lifecycle (design
+// decision 1, AP-002).
+//
+// The struct deliberately carries no credential parameter of any kind —
+// no token, no cookie, no secret store, no browser session (mcp-server
+// FR-002). Nothing in this package reads environment variables or opens
+// the Chrome profile, so the Options shape is the whole config surface a
+// credential would have to enter through, and New rejects the one
+// credential-bearing shape that shape can carry (see rejectCredentialSettings).
+type Options struct {
+	// Config is the loaded server role section (config.Settings.Server)
+	// the server consumes. New reads DataDir and MCPAccessConfig from it
+	// and deliberately ignores IngestBind — that field belongs to the
+	// ingest receiver command, which shares this section; the serve
+	// process never binds it. New does not re-apply the loader's
+	// defaults: applyDefaults is LoadSettings's job, so an empty DataDir
+	// with no --db flag is a configuration error, not a silent default.
+	Config config.ServerConfig
+
+	// DBPath is the --db flag value: the explicit database path that
+	// overrides the derived <Config.DataDir>/slack.db path. Empty means
+	// derive. An explicit path is exempt from the data-directory
+	// boundary check but gets canonicalization, traversal rejection,
+	// symlink resolution, and the regular-file check (FR-001).
+	DBPath string
+
+	// AllowlistFlag is the raw --allowlist flag value:
+	// comma-separated conversation IDs that override the access-config
+	// file. Empty means fall through to Config.MCPAccessConfig. New
+	// splits and validates the entries itself — with the flag named as
+	// their provenance in every error (FR-003) — because the store's
+	// View validation names only the entry, not where it came from.
+	AllowlistFlag string
+
+	// WorkspaceURL is the Slack workspace URL (Settings.SlackWorkspaceURL)
+	// the presentation layer builds response permalinks from
+	// (mcp-presentation FR-003, design decision 5). Empty is valid and
+	// selects no-permalinks mode: message presentation omits the
+	// permalink field. A non-empty URL is validated when New constructs
+	// the Presenter — a malformed value fails startup naming the setting
+	// — re-checking what config.LoadSettings already validated so library
+	// callers that bypass the loader get the same guarantee.
+	WorkspaceURL string
+
+	// UnknownSettingsKeys carries the unknown settings.json keys the
+	// loader reported in config.LoadResult.UnknownKeys. The loader
+	// tolerates stale keys with a warning (CC-FR-003); FR-002 makes the
+	// serve command stricter for credential-bearing keys, so the serve
+	// command passes the scan through and New rejects any key naming a
+	// credential class. Nil or empty means a clean scan.
+	UnknownSettingsKeys []string
+}
+
+// Server is a validated, open read-only archive server (design decision 1):
+// the read-only store handle New opened, the allowlist-gated view over it,
+// the presentation layer built from the configured workspace URL, and the
+// resolved database path for error provenance. It owns no transport
+// and no tools in this slice — task 2.2 adds stdio serving and tasks 3.3
+// through 3.7 add the five tool handlers, all composed over View. The zero
+// value is not usable; New is the only constructor.
+type Server struct {
+	// store is the read-only database handle. The store's Close is
+	// idempotent, so Server.Close may be called any number of times.
+	store *store.Store
+
+	// view is the allowlist-gated read surface every query goes through;
+	// the server holds no writable query path (mcp-server FR-003).
+	view *store.View
+
+	// presenter is the presentation layer New built from the configured
+	// workspace URL — the permalink base every content tool's response
+	// shares (mcp-presentation FR-003, the task 5.1 permalink wiring).
+	// New guarantees it is non-nil: an empty workspace URL is the valid
+	// no-permalinks mode. It holds no database handle, so it stays
+	// usable across Close.
+	presenter *Presenter
+
+	// dbPath is the symlink-resolved path the store was opened from,
+	// carried so Close and lifecycle errors can name the database
+	// (FR-001's path-naming discipline).
+	dbPath string
+}
+
+// New validates the server's effective configuration, opens the archive
+// database read-only, and constructs the allowlist-gated view over it
+// (mcp-server FR-001 through FR-003). Validation is total before anything
+// opens: credential-bearing settings keys are rejected first, then the
+// allowlist resolves by precedence — the --allowlist flag over the
+// access-config file named by Config.MCPAccessConfig over an empty,
+// fail-closed allowlist — then the presentation layer is constructed from
+// the workspace URL (a malformed URL fails startup naming the setting,
+// mcp-presentation FR-003), then the database path resolves through the
+// canonicalize / traversal / symlink / regular-file / boundary discipline
+// FR-001 requires, and only then does store.OpenReadOnly run, on the
+// symlink-resolved path. Every failure names the path or field it refused.
+//
+// The server never falls back: an absent database, a schema version
+// mismatch in either direction, a database needing WAL recovery, a
+// traversal or symlink-escaping path, and a malformed allowlist entry are
+// all startup errors — never a writable open and never empty results
+// (FR-001, design decision 3). Version-mismatch and WAL-recovery detail
+// comes from the store's own errors; New wraps them with the database path
+// rather than re-implementing them.
+func New(opts Options) (*Server, error) {
+	if err := rejectCredentialSettings(opts.UnknownSettingsKeys); err != nil {
+		return nil, err
+	}
+	allowlist, err := resolveAllowlist(opts)
+	if err != nil {
+		return nil, err
+	}
+	presenter, err := NewPresenter(opts.WorkspaceURL)
+	if err != nil {
+		return nil, err
+	}
+	resolved, canonical, err := resolveDatabasePath(opts)
+	if err != nil {
+		return nil, err
+	}
+	st, err := store.OpenReadOnly(resolved)
+	if err != nil {
+		// The store's error carries the reason — version mismatch in
+		// either direction, required WAL recovery, an unreadable file;
+		// this wrap adds the path FR-001 demands without replacing any
+		// of that detail (%w keeps the chain intact).
+		if resolved != canonical {
+			return nil, fmt.Errorf("open database %s (requested %q): %w", resolved, canonical, err)
+		}
+		return nil, fmt.Errorf("open database %s: %w", resolved, err)
+	}
+	view, err := st.View(allowlist)
+	if err != nil {
+		// The allowlist was validated with provenance before the store
+		// opened, so a View failure here means the two validators
+		// disagree — a divergence bug — and the just-opened store must
+		// not leak while it is reported.
+		if closeErr := st.Close(); closeErr != nil {
+			return nil, errors.Join(fmt.Errorf("construct view over %s: %w", resolved, err), closeErr)
+		}
+		return nil, fmt.Errorf("construct view over %s: %w", resolved, err)
+	}
+	return &Server{store: st, view: view, presenter: presenter, dbPath: resolved}, nil
+}
+
+// View returns the server's allowlist-gated read surface — the only query
+// path tool handlers receive (mcp-server FR-003: the server holds its read
+// state as a store.View and exposes no query path that bypasses it). The
+// returned View stays usable across Close on purpose: every query
+// re-resolves the store handle, so a query made after Close surfaces the
+// store's closed-handle error naming the operation instead of panicking —
+// the property the transport's drain window (FR-005, task 2.2) relies on
+// to finish or cancel in-flight handlers against a closing server.
+func (s *Server) View() *store.View {
+	if s == nil {
+		return nil
+	}
+	return s.view
+}
+
+// Presenter returns the server's presentation layer — the Presenter New
+// constructed from the configured workspace URL, which the dispatch closure
+// hands every tool handler (the task 5.1 permalink wiring). The presenter
+// holds no database handle, so it stays usable across Close; content tools
+// build permalinks through it exactly when the operator configured a
+// workspace URL, and a server built with an empty URL presents in
+// no-permalinks mode.
+func (s *Server) Presenter() *Presenter {
+	if s == nil {
+		return nil
+	}
+	return s.presenter
+}
+
+// Close releases the server's database handle. It delegates to the store's
+// idempotent Close — a read-only store never checkpoints, so a double
+// Close is a nil-error no-op and shutdown ordering (FR-005) cannot leave
+// the database unclean. Queries already flowing through View surface the
+// store's closed-handle errors; Close adds the database path to any close
+// failure so the error names the file it concerns.
+func (s *Server) Close() error {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	if err := s.store.Close(); err != nil {
+		return fmt.Errorf("close database %s: %w", s.dbPath, err)
+	}
+	return nil
+}
+
+// credentialKeyClasses returns the credential-bearing settings-key classes
+// mcp-server FR-002 forbids on the server's configuration surface: the
+// classes the requirement itself names — tokens, cookies, and localStorage
+// values — plus the standard secret vocabulary a credential field hides
+// behind. The slice is constructed fresh on each call and never shared as
+// mutable state (CS-007, mirroring config.knownSettingsKeys).
+func credentialKeyClasses() []string {
+	return []string{
+		"token",
+		"cookie",
+		"secret",
+		"credential",
+		"password",
+		"passphrase",
+		"apikey",
+		"api_key",
+		"localstorage",
+	}
+}
+
+// credentialKeyClass reports whether the settings key names a credential
+// class, and which one. The match is case-insensitive over the classes in
+// credentialKeyClasses — the loader matches JSON keys case-insensitively
+// too, so "SlackBotToken" is as much a token field as "slackBotToken".
+func credentialKeyClass(key string) (class string, ok bool) {
+	folded := strings.ToLower(key)
+	for _, candidate := range credentialKeyClasses() {
+		if strings.Contains(folded, candidate) {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
+// rejectCredentialSettings enforces mcp-server FR-002's validation rule at
+// the New boundary: the server must not start in a configuration that
+// carries Slack credentials, and a credential-bearing field on the server's
+// config surface is a validation error naming the field. What it rejects,
+// against what pkg/config actually exposes today:
+//
+//   - The typed settings surface carries no token or secret field at all.
+//     config.Settings and its sections expose SlackWorkspaceURL (a
+//     presentation-time permalink base, not a credential), LogLevel, the
+//     Ollama classifier's endpoint and model, the collector role's ingest
+//     endpoint / SSH target / state directory (none are credentials), and
+//     the server role's DataDir / IngestBind / MCPAccessConfig (path and
+//     address settings). The legacy plaintext slackBotToken field was
+//     removed by 020-config-cleanup-v2; Slack session material — the
+//     browser "d" cookie, xoxc tokens — lives only in the Chrome profile
+//     and the OS keychain, which this package never opens. Options mirrors
+//     that surface and adds no credential parameter, so there is no typed
+//     credential field to accept and none is accepted.
+//
+//   - The one vector through which a credential-bearing field can still
+//     ride the effective configuration is an unknown settings.json key: the
+//     loader tolerates stale keys with a warning (CC-FR-003) and reports
+//     their names in config.LoadResult.UnknownKeys — the legacy
+//     slackBotToken being the canonical case. The doctor command reports
+//     that case as a hygiene warning; FR-002 makes the serve command
+//     stricter, so the serve command passes the scan's keys here and any
+//     key naming a credential class fails startup naming the key.
+//
+// The class match is a substring over the class names rather than an
+// exact-name list: an exact list would silently accept the next spelling
+// of the same idea — slackUserToken, sessionCookie — which is precisely
+// the drift FR-002's validation-error rule exists to catch. The cost of a
+// mismatch runs in the safe direction: a key that merely looks like a
+// credential refuses startup until the operator removes it, and the
+// loader's stale-key warning already told them to.
+func rejectCredentialSettings(keys []string) error {
+	for _, key := range keys {
+		class, credential := credentialKeyClass(key)
+		if !credential {
+			continue
+		}
+		return fmt.Errorf("validate server configuration: settings key %q carries credential material (%q); get-out serve must not run in a configuration that carries Slack credentials — remove the key from settings.json", key, class)
+	}
+	return nil
+}
+
+// resolveAllowlist composes mcp-server FR-003's precedence: the
+// --allowlist flag's comma-separated IDs override the access-config file
+// named by Config.MCPAccessConfig, and neither set means an empty allowlist
+// — valid and fail-closed, so every content tool succeeds with zero rows.
+// The flag's entries are validated here with the flag named as their
+// provenance; the file is LoadAccessConfig's to validate with its path
+// named. When the flag is set the file is not read at all — precedence
+// means the file is not consulted, not that it is read and ignored.
+func resolveAllowlist(opts Options) ([]string, error) {
+	if opts.AllowlistFlag != "" {
+		return parseAllowlistFlag(opts.AllowlistFlag)
+	}
+	if opts.Config.MCPAccessConfig != "" {
+		path, err := expandHome(opts.Config.MCPAccessConfig)
+		if err != nil {
+			return nil, err
+		}
+		return LoadAccessConfig(path)
+	}
+	// Neither flag nor file: the empty allowlist is the valid fail-closed
+	// declaration (mcp-server FR-003, store-access FR-002) — the store's
+	// View renders it as the always-false predicate, zero rows, no error.
+	return nil, nil
+}
+
+// parseAllowlistFlag splits the --allowlist flag's comma-separated
+// conversation IDs and validates every entry against the same
+// rawrecord-safe charset the access-config loader and the store's View
+// enforce. Entries are validated exactly as written — no whitespace
+// trimming, mirroring the file loader's rule — so a space-padded or empty
+// segment (a doubled or trailing comma) fails with an error naming the
+// entry, its index, and the flag it came from (FR-003) rather than
+// silently guessing what the operator meant. An explicitly empty allowlist
+// is declared by omitting the flag, never by an empty entry.
+func parseAllowlistFlag(flag string) ([]string, error) {
+	ids := strings.Split(flag, ",")
+	for i, id := range ids {
+		if !conversationIDPattern.MatchString(id) {
+			return nil, fmt.Errorf("parse --allowlist flag: entry %d %q does not match %s", i, id, conversationIDCharset)
+		}
+	}
+	return ids, nil
+}
+
+// resolveDatabasePath resolves the database path New will open (mcp-server
+// FR-001) and returns the symlink-resolved path to open plus the
+// canonicalized requested path for error provenance. The checks run in the
+// spec's order:
+//
+//  1. Canonicalize — filepath.Clean on the --db flag path, or
+//     filepath.Join onto the expanded DataDir for the derived
+//     <DataDir>/slack.db path.
+//  2. Reject any ".." segment that survives canonicalization, before
+//     anything touches the filesystem (FR-001's traversal scenario).
+//  3. Refuse an absent database with the path named.
+//  4. Resolve symlinks (filepath.EvalSymlinks): an unresolvable symlink
+//     fails naming the requested path.
+//  5. Require the RESOLVED path to be a regular file — directories,
+//     devices, and fifos are refused naming requested and resolved paths.
+//  6. When the path was derived from DataDir (not set by --db), require
+//     the resolved path to remain inside the resolved DataDir: a symlink
+//     escape fails naming both paths. An explicit --db path is exempt from
+//     this boundary and gets every other check.
+//
+// New opens the RESOLVED path — the exact path these checks validated — so
+// no symlink swap between validation and open can redirect the store to an
+// unvalidated target, and the store's own WAL-sidecar checks run against
+// the sidecars that actually sit next to the database file.
+func resolveDatabasePath(opts Options) (resolved, canonical string, err error) {
+	dataDir, err := expandHome(opts.Config.DataDir)
+	if err != nil {
+		return "", "", err
+	}
+
+	derived := false
+	if opts.DBPath != "" {
+		dbFlag, err := expandHome(opts.DBPath)
+		if err != nil {
+			return "", "", err
+		}
+		canonical = filepath.Clean(dbFlag)
+	} else {
+		if dataDir == "" {
+			return "", "", errors.New("resolve database path: no --db flag and server.dataDir is empty; configure server.dataDir or pass --db")
+		}
+		canonical = filepath.Clean(filepath.Join(dataDir, databaseFileName))
+		derived = true
+	}
+
+	if containsDotDot(canonical) {
+		return "", "", fmt.Errorf("resolve database path: database path %q contains a \"..\" segment after canonicalization", canonical)
+	}
+
+	if _, statErr := os.Stat(canonical); statErr != nil {
+		if errors.Is(statErr, fs.ErrNotExist) {
+			return "", "", fmt.Errorf("database not found at %s: run get-out build to create it", canonical)
+		}
+		return "", "", fmt.Errorf("open database %s: stat: %w", canonical, statErr)
+	}
+
+	resolved, evalErr := filepath.EvalSymlinks(canonical)
+	if evalErr != nil {
+		return "", "", fmt.Errorf("open database: resolve symlinks in database path %q: %w", canonical, evalErr)
+	}
+
+	info, statErr := os.Stat(resolved)
+	if statErr != nil {
+		return "", "", fmt.Errorf("open database %s: stat resolved path: %w", resolved, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return "", "", fmt.Errorf("open database: resolved database path %s (requested %q) is not a regular file", resolved, canonical)
+	}
+
+	if derived {
+		resolvedDataDir, evalErr := filepath.EvalSymlinks(dataDir)
+		if evalErr != nil {
+			return "", "", fmt.Errorf("open database: resolve symlinks in data directory %q: %w", dataDir, evalErr)
+		}
+		// A lexically-inside derived path can only leave the directory
+		// through symlink resolution, and filepath.Rel reports outside
+		// as a leading ".."; any Rel failure is treated the same way,
+		// fail closed, rather than adjudicated.
+		rel, relErr := filepath.Rel(resolvedDataDir, resolved)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return "", "", fmt.Errorf("open database: database path %q resolves to %s, outside the resolved data directory %s", canonical, resolved, resolvedDataDir)
+		}
+	}
+
+	return resolved, canonical, nil
+}
+
+// containsDotDot reports whether path still carries a ".." path element
+// after canonicalization — one that therefore still escapes its base
+// directory. It mirrors the store's cleanStorePath split so the two guards
+// cannot disagree about what a traversal is (SC-004).
+func containsDotDot(path string) bool {
+	for _, element := range strings.Split(path, string(filepath.Separator)) {
+		if element == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// expandHome expands a leading "~" — a bare tilde or a "~/" prefix — to
+// the user's home directory. CC-FR-001 stores the settings defaults
+// (server.dataDir "~/.get-out/data", server.mcpAccessConfig
+// "~/.get-out/mcp-access.json" in settings.json.example) unexpanded, and
+// this package is their use site, so New expands DataDir and
+// MCPAccessConfig before resolving them. The --db flag gets the same
+// expansion because agents launch the server from MCP configs whose
+// argument arrays never pass through a shell — a literal "~/..." in an MCP
+// config arrives exactly as written. Only the leading form expands: a
+// "~user" path or a "~" later in the path is an ordinary name, and other
+// users' homes are the shell's business, not the server's.
+func expandHome(path string) (string, error) {
+	if path == "" || (path != "~" && !strings.HasPrefix(path, "~/")) {
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory to expand %q: %w", path, err)
+	}
+	if path == "~" {
+		return home, nil
+	}
+	return filepath.Join(home, path[2:]), nil
+}

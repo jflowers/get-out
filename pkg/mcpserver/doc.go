@@ -1,0 +1,85 @@
+// Package mcpserver serves the get-out archive to AI agents over
+// the Model Context Protocol. It hosts a read-only MCP server,
+// launched locally by agents on the archive host, that opens the
+// slack.db cache built by get-out build and exposes five query
+// tools composed over the store's allowlist-gated View surface. The
+// get-out serve command is a thin wrapper around this package: it
+// owns flag parsing, config resolution, and signal wiring, then
+// delegates the serving lifecycle here, so tool handlers stay
+// testable without cobra and a later transport can reuse them
+// unchanged.
+//
+// # Read-only discipline
+//
+// Read-only is structural, not advisory. The server opens the
+// database through the store's read-only open path — the one that
+// refuses WAL recovery and never checkpoints — and holds only a
+// *store.View, never a writable *store.Store, so there is no write
+// path to forget. It refuses to start when the database is absent,
+// when PRAGMA user_version does not match the binary's expectation
+// in either direction, or when the file cannot be opened read-only,
+// and it never falls back to a writable open or to serving empty
+// results. No tool writes to the database, to the raw JSONL tree,
+// or to Slack, and none reads or requires Slack credentials
+// (tokens, cookies, localStorage). The server's configuration
+// surface carries only the database path and the conversation
+// allowlist; a credential-bearing field on that surface is a
+// validation error.
+//
+// # Allowlist gating
+//
+// Reads go through a View constructed with an explicit allowlist of
+// conversation IDs, resolved from the access-config file named by
+// server.mcpAccessConfig or from the --allowlist flag (the flag
+// takes precedence). Every entry is validated against ^[A-Z0-9]+$
+// at startup; a malformed entry fails startup naming the entry and
+// where it came from. The gate fails closed: an empty allowlist is
+// valid and means every content tool succeeds with zero rows, and a
+// conversation outside the allowlist is indistinguishable from one
+// that does not exist. Per-agent allowlists are a deployment
+// concern — the agent's MCP config launches one server per agent
+// with that agent's list; the server itself holds one View for one
+// allowlist.
+//
+// # Tools
+//
+// Five tools, each a thin adapter over one View method, with no SQL
+// in any handler:
+//
+//	list_conversations   View.ListConversations
+//	search_messages      View.Search
+//	get_thread           View.GetThread
+//	get_context          View.GetDayContext / around-ts query
+//	get_user             View.GetUser
+//
+// Handlers validate inputs — required fields, ID charset, canonical
+// ts shapes, paging bounds — before any query runs, and shape
+// responses for agent context budgets: user IDs resolve to display
+// names with unknown users rendered as the raw ID, redacted
+// messages stay redacted and carry their redaction categories,
+// every message carries a Slack permalink, and every paged tool
+// surfaces has_more/next_offset under the store's paging contract
+// with a 256 KiB single-response cap. get_user is workspace-level
+// and not allowlist-gated, per the store contract.
+//
+// # Transport
+//
+// The server serves MCP over stdio only: JSON-RPC messages on
+// stdin/stdout, with the handshake, tool registration, and JSON
+// Schema input validation provided by the SDK — the pure-Go
+// github.com/modelcontextprotocol/go-sdk module, pinned to a
+// released version in go.mod so the module and its transitive
+// dependencies are fixed for reproducible single-binary builds.
+// Tool inputs are validated against their schemas before handlers
+// run; a malformed request returns a JSON-RPC error without
+// executing the tool. SSE/HTTP transport is deliberately absent in
+// this slice. The server blocks until SIGINT, SIGTERM, or stdin
+// close, then drains in-flight handlers within a bounded window
+// before closing the database.
+//
+// Tool handlers are tested against a fixture slack.db with no
+// Slack, Chrome, Ollama, or network in the loop. The authoritative
+// requirements live in the mcp-server, mcp-tools, and
+// mcp-presentation capability specs (OpenSpec change
+// pkg-mcpserver-get-out-serve-read-only-mc, issue #30).
+package mcpserver
