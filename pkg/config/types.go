@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/jflowers/get-out/pkg/models"
@@ -36,6 +37,16 @@ const DefaultServerDataDir = "~/.get-out/data"
 // server, locked to loopback — remote exposure is intentionally out of
 // scope (CC-FR-002).
 const DefaultServerIngestBind = "127.0.0.1:8080"
+
+// DefaultBuildDebounceInterval is the default post-ingest build debounce
+// window, as a Go duration string parsed by time.ParseDuration at the
+// use site.
+const DefaultBuildDebounceInterval = "30s"
+
+// DefaultBuildLockTimeout is the default time a build waits for the
+// build lock when another build holds it, as a Go duration string parsed
+// by time.ParseDuration at the use site.
+const DefaultBuildLockTimeout = "5s"
 
 // OllamaConfig holds configuration for the Ollama-based sensitivity classifier.
 // When present and Enabled is true, sensitivity filtering is active for local
@@ -102,6 +113,24 @@ type ServerConfig struct {
 	MCPAccessConfig string `json:"mcpAccessConfig,omitempty"`
 }
 
+// BuildConfig holds configuration for the build role: rebuilding slack.db
+// from the raw archive after ingest. The section is optional — when the
+// build key is absent from settings.json the section is inert, and the
+// build and ingest commands run on their built-in defaults.
+type BuildConfig struct {
+	// DebounceInterval is the post-ingest build debounce window as a Go
+	// duration string (e.g. "30s"). Default: "30s". The value MUST parse
+	// as a positive duration; the 1s minimum floor is enforced by
+	// pkg/build's NewDebouncer at the use site (pkg/config cannot import
+	// pkg/build without an import cycle).
+	DebounceInterval string `json:"debounceInterval,omitempty"`
+
+	// LockTimeout is how long a build waits for the build lock when
+	// another build holds it, as a Go duration string. Default: "5s".
+	// The value MUST parse as a positive duration.
+	LockTimeout string `json:"lockTimeout,omitempty"`
+}
+
 // Settings is the root structure for settings.json.
 // It contains application-wide configuration options.
 type Settings struct {
@@ -122,18 +151,24 @@ type Settings struct {
 	// Server configuration for the lap1 role (optional).
 	// When nil, the server role is inert.
 	Server *ServerConfig `json:"server,omitempty"`
+
+	// Build configuration for the slack.db build role (optional).
+	// When nil, the section is inert; the build and ingest commands
+	// still run on their built-in defaults.
+	Build *BuildConfig `json:"build,omitempty"`
 }
 
 // DefaultSettings returns settings with default values.
 //
-// The optional role sections (Collector, Server) and the Ollama filter
-// are intentionally nil. LoadSettings unmarshals into this value, so a
-// pre-populated section would survive a settings.json that omits the
-// key — breaking the CC-FR-001/CC-FR-002 contract that an absent section
-// leaves the role inert. Section field defaults (SSHTarget, StateDir,
-// DataDir, IngestBind) are applied per present section at load time by
-// the applyDefaults helpers from the Default* constants; Ollama stays
-// nil because the sensitivity filter is opt-in.
+// The optional role sections (Collector, Server, Build) and the Ollama
+// filter are intentionally nil. LoadSettings unmarshals into this value,
+// so a pre-populated section would survive a settings.json that omits
+// the key — breaking the CC-FR-001/CC-FR-002 contract that an absent
+// section leaves the role inert. Section field defaults (SSHTarget,
+// StateDir, DataDir, IngestBind, DebounceInterval, LockTimeout) are
+// applied per present section at load time by the applyDefaults helpers
+// from the Default* constants; Ollama stays nil because the sensitivity
+// filter is opt-in.
 func DefaultSettings() *Settings {
 	return &Settings{
 		SlackWorkspaceURL: "https://app.slack.com",
@@ -143,12 +178,13 @@ func DefaultSettings() *Settings {
 
 // Validate checks the optional role sections against their load-time
 // rules: the collector section (CC-FR-001) for ingestEndpoint HTTPS
-// shape, sshTarget allow-list, and stateDir traversal, and the server
+// shape, sshTarget allow-list, and stateDir traversal, the server
 // section (CC-FR-002) for ingestBind loopback/port shape plus dataDir
-// and mcpAccessConfig traversal. Absent sections are inert and valid.
-// It does not fill defaults — sections straight from LoadSettings carry
-// them — and the top-level slackWorkspaceUrl shape check stays in
-// LoadSettings rather than being duplicated here.
+// and mcpAccessConfig traversal, and the build section for parseable,
+// positive debounceInterval and lockTimeout durations. Absent sections
+// are inert and valid. It does not fill defaults — sections straight
+// from LoadSettings carry them — and the top-level slackWorkspaceUrl
+// shape check stays in LoadSettings rather than being duplicated here.
 func (s *Settings) Validate() error {
 	if s.Collector != nil {
 		if err := s.Collector.Validate(); err != nil {
@@ -158,6 +194,11 @@ func (s *Settings) Validate() error {
 	if s.Server != nil {
 		if err := s.Server.Validate(); err != nil {
 			return err
+		}
+	}
+	if s.Build != nil {
+		if err := s.Build.Validate(); err != nil {
+			return fmt.Errorf("build: %w", err)
 		}
 	}
 	return nil
@@ -232,6 +273,49 @@ func (s *ServerConfig) Validate() error {
 		return fmt.Errorf("server.ingestBind: %w", err)
 	}
 	return validatePathNoTraversal("server.mcpAccessConfig", s.MCPAccessConfig)
+}
+
+// applyDefaults fills unset BuildConfig fields with their defaults:
+// DebounceInterval and LockTimeout. It is called by LoadSettings when a
+// build section is present and is idempotent. Validation is a separate
+// step — LoadSettings calls Settings.Validate after defaults are
+// applied, so an omitted field is checked in its defaulted state,
+// never its empty one.
+func (b *BuildConfig) applyDefaults() {
+	if b.DebounceInterval == "" {
+		b.DebounceInterval = DefaultBuildDebounceInterval
+	}
+	if b.LockTimeout == "" {
+		b.LockTimeout = DefaultBuildLockTimeout
+	}
+}
+
+// Validate checks a BuildConfig: each set field MUST parse as a Go
+// duration via time.ParseDuration and be greater than zero. Fields
+// straight from LoadSettings carry defaults, so validation sees them in
+// their defaulted state; the 1s minimum floor for DebounceInterval is
+// enforced at the use site by pkg/build's NewDebouncer, because
+// pkg/config cannot import pkg/build without an import cycle.
+func (b *BuildConfig) Validate() error {
+	if b.DebounceInterval != "" {
+		d, err := time.ParseDuration(b.DebounceInterval)
+		if err != nil {
+			return fmt.Errorf("debounceInterval %q: %w", b.DebounceInterval, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("debounceInterval %q: duration must be positive, got %s", b.DebounceInterval, d)
+		}
+	}
+	if b.LockTimeout != "" {
+		d, err := time.ParseDuration(b.LockTimeout)
+		if err != nil {
+			return fmt.Errorf("lockTimeout %q: %w", b.LockTimeout, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("lockTimeout %q: duration must be positive, got %s", b.LockTimeout, d)
+		}
+	}
+	return nil
 }
 
 // validateIngestEndpoint enforces the CC-FR-001 endpoint rule: the value

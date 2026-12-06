@@ -105,6 +105,7 @@ func knownSettingsKeys() map[string]bool {
 		"ollama":            true,
 		"collector":         true,
 		"server":            true,
+		"build":             true,
 	}
 }
 
@@ -227,14 +228,17 @@ func LoadSettings(path string) (*LoadResult, error) {
 		return nil, fmt.Errorf("invalid slackWorkspaceUrl in settings: %w", err)
 	}
 
-	// Apply defaults for the optional role sections (CC-FR-001/CC-FR-002).
-	// An absent section stays nil — the role is inert — and is never
-	// defaulted or validated.
+	// Apply defaults for the optional role sections (CC-FR-001/CC-FR-002)
+	// and the build section. An absent section stays nil — inert — and
+	// is never defaulted or validated.
 	if settings.Collector != nil {
 		settings.Collector.applyDefaults()
 	}
 	if settings.Server != nil {
 		settings.Server.applyDefaults()
+	}
+	if settings.Build != nil {
+		settings.Build.applyDefaults()
 	}
 	if err := settings.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid settings: %w", err)

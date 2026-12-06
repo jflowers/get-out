@@ -14,5 +14,9 @@
     "server": {
         "dataDir": "~/.get-out/data",
         "ingestBind": "127.0.0.1:8080"
+    },
+    "build": {
+        "debounceInterval": "30s",
+        "lockTimeout": "5s"
     }
 }

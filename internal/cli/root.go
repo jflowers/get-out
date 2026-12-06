@@ -97,6 +97,8 @@ func Execute() error {
 func init() {
 	// Subcommands
 	rootCmd.AddCommand(newIngestCmd())
+	// Task 4.3: register the build command (defined in build.go).
+	rootCmd.AddCommand(newBuildCmd())
 
 	// Global flags
 	rootCmd.PersistentFlags().BoolVar(&debugMode, "debug", false, "Enable debug output")

@@ -3,6 +3,7 @@
 Auto-generated from all feature plans. Last updated: 2026-12-05
 
 ## Active Technologies
+- Go 1.25 + `pkg/build` (SQLite rebuild pipeline: full temp-DB + atomic-swap rebuild, fingerprint sidecar incremental, post-ingest debounced trigger, watch timer) over `pkg/store`'s modernc.org/sqlite — no new external deps (openspec change get-out-build-rebuild-slack-db-from-raw)
 - Go 1.25.0 + Chromedp (CDP), cobra v1.10.2 (CLI), charmbracelet/huh (interactive prompts), charmbracelet/lipgloss (styled output), github.com/zalando/go-keyring v0.2.6 (OS keychain)
 - JSON files in `~/.get-out/` (config) with optional `collector` (M1) and `server` (lap1) sections — no database; secrets optionally stored in OS keychain; export paused Phase 0 (collect in #20-#27); new `CollectorConfig`/`ServerConfig` surface in `config/settings.json.example` (020-config-cleanup-v2)
 - Go 1.25 (existing; no change) + `github.com/unbound-force/gaze/cmd/gaze@latest` (external tool, installed via `go install`); `opencode-ai` npm package (external tool, installed via `npm install -g`) (004-gaze-ci-opencode)
@@ -42,9 +43,10 @@ get-out/
 │   ├── models/               # Shared domain types (ConversationType)
 │   ├── ingest/               # Append-only HTTP ingest receiver — sole writer to raw/ (#24)
 │   ├── push/                 # HTTP POST /ingest bare-array client with retries (007: client.go)
-│   └── tunnel/               # SSH local-forward manager: probe-or-spawn ssh -N -L (007: manager.go)
+│   ├── tunnel/               # SSH local-forward manager: probe-or-spawn ssh -N -L (007: manager.go)
+│   └── build/                # SQLite slack.db rebuild pipeline: full temp-DB + atomic swap, fingerprint sidecar incremental, build lock, watch timer, post-ingest debounce trigger, archive-root path resolution (get-out-build-rebuild-slack-db-from-raw)
 ├── config/                   # Configuration files (gitignored except examples)
-│   ├── settings.json         # Application settings (Slack workspace URL, etc.) with optional `collector` (M1) and `server` (lap1) sections — see `config/settings.json.example`
+│   ├── settings.json         # Application settings (Slack workspace URL, etc.) with optional `collector` (M1), `server` (lap1), and `build` sections — see `config/settings.json.example`
 │   ├── conversations.json    # Conversations to export (collector scope: export-enabled entries drive get-out collect)
 │   ├── people.json           # User ID to name mappings
 
@@ -84,6 +86,14 @@ go build -o get-out ./cmd/get-out
 # Binds 127.0.0.1 only; collector connects through an SSH tunnel
 ./get-out ingest                       # defaults: 127.0.0.1:8765, ~/.get-out
 ./get-out ingest --archive-root /data/archive --metrics
+
+# Rebuild slack.db from the raw JSONL archive (full rebuild by default)
+./get-out build
+./get-out build --incremental
+./get-out build --watch --watch-interval 5m
+
+# Ingest receiver that triggers one debounced incremental build per window
+./get-out ingest --build --build-debounce 30s
 ```
 
 ### Test
@@ -105,6 +115,7 @@ When making changes, always review and update:
 3. **Constitution** - Architectural decisions
 
 ## Recent Changes
+- get-out-build-rebuild-slack-db-from-raw: Added `get-out build` — full rebuild of `slack.db` from the raw JSONL tree via temp-DB + atomic swap, `--incremental` (fingerprint sidecar), `--watch`/`--watch-interval` (graceful SIGINT/SIGTERM drain), `slack.db.lock` honoring `build.lockTimeout` — plus `get-out ingest --build`/`--build-debounce` (debounced post-ingest incremental builds); new `pkg/build` over `pkg/store`'s modernc.org/sqlite, optional `build` settings section (`debounceInterval`, `lockTimeout`) — see `openspec/changes/get-out-build-rebuild-slack-db-from-raw/`
 - 007-get-out-collect-collect-redact-and-push: `get-out collect` v2 wiring — collector (#23) → Granite Guardian redaction (#22) → bare-array `POST /ingest` over an SSH local forward to lap1 (#24); ack-gated `collector-state.json` (FR-009/FR-010), composable `--full`/`--conversation` flags, stable exit codes 0/1/2/3/4/5/6/7 (FR-015), new `pkg/push` + `pkg/tunnel`, flag-parse errors exit 2 via root `FlagErrorFunc`; raw/ retired on M1 when `collector.ingestEndpoint` is set (FR-019) — see `specs/007-get-out-collect-collect-redact-and-push/spec.md`
 - 020-config-cleanup-v2: Stripped Google/local-export legacy fields from `pkg/config/types.go` and `*.json.example`, deleted legacy channels example, added `CollectorConfig`/`ServerConfig` with validation (loopback-only `IngestBind`, HTTPS `IngestEndpoint`, SSH `SSHTarget` allow-list, `..` traversal guard), loader tolerates old fields with warnings, `doctor` flags plaintext token — see `config/settings.json.example` for `collector` (M1) and `server` (lap1) role sections
 - 006-collector-incremental-streaming: Added Go 1.25.0 + Chromedp (CDP via `pkg/chrome`), `pkg/slackapi` (`client.go`, `ratelimit.go`, `errors.go`, `types.go`), `pkg/rawrecord` (commit a306e77 — `MessageRecord`, `RecordPath`, `ContentHash`, `StripRaw`, `FilePerm`), `pkg/config` (`conversations.json` scope), `pkg/secrets` (if credential helpers needed), cobra v1.10.2 (CLI), charmbracelet/huh + lipgloss (existing self-service UX)

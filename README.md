@@ -131,6 +131,7 @@ Application-wide settings:
 - `ollama` (optional): Sensitivity filtering config — `enabled`, `endpoint`, `model`. See `config/settings.json.example`.
 - `collector` (optional, M1): Collector role settings — `ingestEndpoint` (HTTPS URL), `sshTarget` (`[user@]host[:port]`), `stateDir` (resume directory). When absent the collector role is inert. See `config/settings.json.example`.
 - `server` (optional, lap1): Server role settings — `dataDir` (contains `raw/` and `slack.db`), `ingestBind` (loopback-only `127.0.0.1:8080`), `mcpAccessConfig` (MCP access config path). When absent the server role is inert. See `config/settings.json.example`.
+- `build` (optional): Database rebuild settings — `debounceInterval` (default `"30s"`, minimum `1s`) and `lockTimeout` (default `"5s"`, must be positive). See `config/settings.json.example`.
 
 All fields are optional. CLI flags override settings values. Existing `settings.json` files from earlier releases load with warnings rather than errors when they contain removed legacy keys (for example `slackBotToken`, `googleCredentialsFile`, `googleDriveFolderId`); remove the stale keys when convenient and re-run `get-out doctor` to confirm the hygiene warning is gone.
 
@@ -212,13 +213,83 @@ curl -s -X POST http://127.0.0.1:8765/ingest \
 
 Flags: `--addr` (loopback only), `--archive-root` (default `~/.get-out`),
 `--max-request-bytes` (default 10 MiB; larger bodies get `413`), `--metrics`
-(optional Prometheus counters at `GET /metrics`). Records rejected by
+(optional Prometheus counters at `GET /metrics`), `--build` (notify a
+debounced incremental `slack.db` build after every successfully ingested
+batch) and `--build-debounce` (Go duration string, default `30s`, minimum
+`1s`; requires `--build`) — see
+[Rebuild the Database](#rebuild-the-database-get-out-build). Records rejected by
 schema validation, the classifier guard (unredacted records without
 classifier proof), or path checks are counted in `rejected` with per-record
 `errors` entries — the batch still answers `200`. Malformed envelopes
 answer `400`, oversized bodies `413`, and durable-write failures `500` with
 per-file durable progress. `SIGINT`/`SIGTERM` drain in-flight requests and
-exit 0.
+exit 0 — with `--build`, the debouncer drains the final queued build before
+exit.
+
+### Rebuild the Database (`get-out build`)
+
+Rebuild the SQLite database (`slack.db`) from the archive's `raw/` JSONL
+tree — run on the archive machine (lap1), next to `get-out ingest`. By
+default a full rebuild streams every raw day file into a temporary database
+beside the target (`slack.db.building`, 0600, `O_EXCL`) and atomically
+renames it onto `slack.db` on success, so readers never see a half-built
+database. Metadata sidecars `users.meta.json` and
+`conversations.meta.json` under the archive root enrich rows; the
+`.meta.json` suffix deliberately distinguishes them from the
+collector-scope `~/.get-out/` config files. A present-but-invalid
+sidecar fails the build naming the file; an absent one is simply
+skipped.
+
+```bash
+# Full rebuild (raw tree and DB default under the archive root)
+get-out build
+
+# Apply only day files changed since the last build
+get-out build --incremental
+
+# Keep running: periodic incremental passes
+get-out build --watch --watch-interval 5m
+
+# Explicit paths
+get-out build --raw-root /data/archive/raw --db /data/archive/slack.db
+```
+
+Flags: `--raw-root` (default `<archiveRoot>/raw`), `--db` (default
+`<archiveRoot>/slack.db`), `--incremental` (apply only day files changed
+since the last build, tracked by a fingerprint sidecar beside the DB; a
+missing or stale sidecar falls back to a full rebuild), `--watch` (keep
+running: periodic incremental passes; `SIGINT`/`SIGTERM` → graceful exit 0
+after a bounded 10s drain — a stuck transaction is force-rolled-back with a
+warning naming the in-flight file), `--watch-interval` (Go duration string,
+default `5m`, minimum `10s`).
+
+The archive root resolves as settings `server.dataDir` >
+`GET_OUT_ARCHIVE_ROOT` env > `~/.get-out`. Builds serialize on
+`slack.db.lock`, which carries the holder PID; a contended build waits up
+to `build.lockTimeout` (default `5s`) and then exits non-zero naming the
+lock file and PID.
+
+Exit codes: `0` success, `2` flag-parse errors, `1` structural failure —
+lock-contention timeout, invalid sidecar, or walk/build failure. Builds are
+deterministic: deleting `slack.db` and re-running `build` reproduces an
+identical query result set, and incremental and full builds produce the
+same data.
+
+#### Build triggers
+
+Two ways to keep `slack.db` fresh:
+
+- **Debounced post-ingest hook** — `get-out ingest --build` notifies a
+  debouncer after every successfully ingested batch; bursts coalesce and
+  one incremental build runs per debounce window (`--build-debounce`,
+  default `30s` from settings `build.debounceInterval`, minimum `1s`). The
+  build targets exactly ingest's `--archive-root`.
+- **Watch timer** — `get-out build --watch` applies incremental passes
+  every `--watch-interval` (default `5m`, minimum `10s`).
+
+The optional `build` section of `settings.json` carries `debounceInterval`
+(default `"30s"`, minimum `1s`) and `lockTimeout` (default `"5s"`, must be
+positive) — see `config/settings.json.example`.
 
 ### Discover People (removed in #19 — to be reintroduced via `collect` pipeline)
 
