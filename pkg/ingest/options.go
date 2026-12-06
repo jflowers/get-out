@@ -128,6 +128,14 @@ type Options struct {
 	// Stderr receives the error log. When nil, normalize substitutes
 	// os.Stderr.
 	Stderr io.Writer
+
+	// OnBatch, when non-nil, is invoked after each successful batch append
+	// that accepted or deduplicated at least one record — the signal that
+	// raw/ changed (build-trigger FR-002). Nil by default: ingest behavior
+	// is unchanged. The callback MUST be non-blocking and MUST NOT fail the
+	// batch: it is wired to a debouncer whose Notify arms a timer, and a
+	// build failure never propagates into the ingest process.
+	OnBatch func()
 }
 
 // normalize returns a copy of o with every field it owns defaulted: empty

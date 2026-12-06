@@ -207,6 +207,9 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeJSON(w, http.StatusOK, resp)
+	// The build hook fires after the response is written, so a slow
+	// callback can never delay the collector's acknowledgement.
+	s.notifyOnBatch(resp)
 }
 
 // isObjectElement reports whether a raw envelope element is a JSON

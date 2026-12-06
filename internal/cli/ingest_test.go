@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net"
@@ -8,11 +9,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/jflowers/get-out/pkg/build"
+	"github.com/jflowers/get-out/pkg/ingest"
 	"github.com/jflowers/get-out/pkg/rawrecord"
+	"github.com/jflowers/get-out/pkg/store"
 )
 
 // ingestRecordFixture builds the smallest record rawrecord.ValidateBytes
@@ -189,6 +194,196 @@ func TestIngestCmd_FlagDefaults(t *testing.T) {
 	for _, name := range []string{"--addr", "--archive-root", "--max-request-bytes", "--metrics"} {
 		if !strings.Contains(usage, name) {
 			t.Errorf("usage output is missing %s", name)
+		}
+	}
+}
+
+// TestIngestCmd_BuildDebounceRequiresBuild verifies the fail-fast contract
+// (build-trigger FR-002 wiring): --build-debounce without --build errors
+// before any settings load, lock acquisition, port bind, or server
+// construction — the check is the RunE's first statement.
+func TestIngestCmd_BuildDebounceRequiresBuild(t *testing.T) {
+	cmd := newIngestCmd()
+	cmd.SetArgs([]string{"--build-debounce", "45s", "--archive-root", t.TempDir()})
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- cmd.Execute() }()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("ingest accepted --build-debounce without --build")
+		}
+		if !strings.Contains(err.Error(), "--build-debounce requires --build") {
+			t.Errorf("error = %v, want it to name the --build-debounce requires --build contract", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ingest did not fail fast on --build-debounce without --build")
+	}
+}
+
+// TestWireIngestBuildTrigger_WiresOnBatch verifies the --build wiring seam:
+// against a temp archive root with no metadata sidecars (their absence is
+// valid) and default settings, the helper returns a working debouncer and
+// sets opts.OnBatch to its Notify. No port is bound and no server is
+// constructed.
+func TestWireIngestBuildTrigger_WiresOnBatch(t *testing.T) {
+	withConfigDir(t, t.TempDir()) // no settings.json: defaults apply
+
+	opts := ingest.Options{}
+	debouncer, err := wireIngestBuildTrigger(&ingestFlags{archiveRoot: t.TempDir()}, &opts)
+	if err != nil {
+		t.Fatalf("wireIngestBuildTrigger() error = %v", err)
+	}
+	if opts.OnBatch == nil {
+		t.Fatal("opts.OnBatch = nil, want the debouncer's Notify wired as the batch hook")
+	}
+	opts.OnBatch()    // callable and non-blocking from any goroutine
+	debouncer.Close() // stops the loop and waits for it to settle; a hang fails by timeout
+}
+
+// TestWireIngestBuildTrigger_FiresRealBuild extends the wiring test to the
+// durable effect: with the production composition (no Build seam), one
+// batch through opts.OnBatch fires a real incremental build that leaves the
+// canonical database built and queryable — the ingest --build contract end
+// to end, minus the HTTP server.
+func TestWireIngestBuildTrigger_FiresRealBuild(t *testing.T) {
+	// The seeded lockTimeout (100ms) makes the wiring's first debounced
+	// build fail fast on the deliberately held lock below, routing the
+	// debouncer's warning through opts.Stderr.
+	fixture := seedBuildArchive(t, `{"lockTimeout": "100ms"}`)
+
+	// Capture the wiring's user-facing output through the Options writer
+	// seams (AP-003): the startup line must land on opts.Stdout —
+	// reverting to a bare fmt.Printf would leave stdoutBuf empty and
+	// fail here, keeping the seam from becoming dead code. lockedBuffer
+	// because the debouncer writes warnings from its own goroutine while
+	// the test polls the contents.
+	stdoutBuf := &lockedBuffer{}
+	stderrBuf := &lockedBuffer{}
+	opts := ingest.Options{Stdout: stdoutBuf, Stderr: stderrBuf}
+	debouncer, err := wireIngestBuildTrigger(
+		&ingestFlags{archiveRoot: fixture.ArchiveRoot, buildDebounce: "1s"}, &opts)
+	if err != nil {
+		t.Fatalf("wireIngestBuildTrigger() error = %v", err)
+	}
+	if opts.OnBatch == nil {
+		t.Fatal("opts.OnBatch = nil, want the debouncer's Notify wired as the batch hook")
+	}
+	if !strings.Contains(stdoutBuf.String(), "build trigger enabled") {
+		t.Errorf("startup line not captured through opts.Stdout: got %q", stdoutBuf.String())
+	}
+	if !strings.Contains(stdoutBuf.String(), fixture.DBPath) {
+		t.Errorf("startup line does not name the target database %s: got %q", fixture.DBPath, stdoutBuf.String())
+	}
+
+	// Hold the build lock so the first debounced build times out on the
+	// lock and its warning lands on opts.Stderr — the stderr half of the
+	// wiring's writer seams (Warn: opts.Stderr). The warning names the
+	// database whose lock could not be taken, and the debouncer re-arms,
+	// so releasing the lock lets the retried build produce the database.
+	held, err := build.AcquireLock(build.LockOptions{DB: fixture.DBPath})
+	if err != nil {
+		debouncer.Close()
+		t.Fatalf("pre-acquire build lock: %v", err)
+	}
+	opts.OnBatch()
+	warned := waitForStderr(t, stderrBuf, fixture.DBPath, 5*time.Second)
+	if !warned {
+		debouncer.Close()
+		held.Release()
+		t.Fatalf("lock-timeout warning not captured through opts.Stderr within 5s: got %q", stderrBuf.String())
+	}
+	held.Release()
+
+	// The re-armed window fires the build after the lock was released.
+	// The database appears only through the fallback full rebuild's
+	// atomic swap, so existence means the triggered build completed.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(fixture.DBPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			debouncer.Close()
+			t.Fatalf("database %s did not appear within 5s of the lock release", fixture.DBPath)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	debouncer.Close() // stops the loop and waits for the in-flight build to settle
+
+	// The triggered build made the seeded dataset queryable in the
+	// canonical <archive-root>/slack.db the wiring resolved.
+	st, view := openBuildView(t, fixture.DBPath, fixture.ConvA)
+	defer st.Close()
+	messages, err := view.Search("alpha", store.SearchOptions{})
+	if err != nil {
+		t.Fatalf("search \"alpha\" error = %v", err)
+	}
+	if len(messages) != 1 {
+		t.Errorf("search \"alpha\" found %d messages, want 1", len(messages))
+	}
+}
+
+// lockedBuffer is a concurrency-safe bytes.Buffer: the debouncer writes
+// its warnings from a background goroutine while the test polls the
+// captured contents.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// waitForStderr polls buf until it contains want, returning false when
+// the deadline passes without it.
+func waitForStderr(t *testing.T, buf *lockedBuffer, want string, timeout time.Duration) bool {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		if strings.Contains(buf.String(), want) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestIngest_BuildDebounceFlagOverriddenFloor verifies the debounce-floor
+// split: resolveBuildDebounce accepts 500ms at the flag-parse layer (the
+// 1s floor lives in pkg/build's NewDebouncer), while the ingest wiring
+// rejects the same value naming the 1s minimum.
+func TestIngest_BuildDebounceFlagOverriddenFloor(t *testing.T) {
+	d, err := resolveBuildDebounce("500ms", nil)
+	if err != nil {
+		t.Fatalf("resolveBuildDebounce(\"500ms\") error = %v, want accepted at the flag layer", err)
+	}
+	if d != 500*time.Millisecond {
+		t.Errorf("resolveBuildDebounce(\"500ms\") = %s, want 500ms", d)
+	}
+
+	withConfigDir(t, t.TempDir())
+	_, err = wireIngestBuildTrigger(
+		&ingestFlags{archiveRoot: t.TempDir(), buildDebounce: "500ms"}, &ingest.Options{})
+	if err == nil {
+		t.Fatal("wireIngestBuildTrigger() accepted a 500ms debounce, want the 1s minimum enforced")
+	}
+	for _, want := range []string{"minimum", "1s"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
 		}
 	}
 }
