@@ -72,7 +72,7 @@ and delimiters
 
 ## 2. Tool descriptions and guidance
 
-- [ ] 2.1 [P] Update MCP tool descriptions
+- [x] 2.1 [P] Update MCP tool descriptions
   in `pkg/mcpserver/tools_search.go`,
   `tools_thread.go`, `tools_context.go`
   (and `tools_list.go` if it carries
@@ -83,7 +83,7 @@ and delimiters
   asserting the description strings
   contain "untrusted" and that they are
   what the registered tools expose
-- [ ] 2.2 [P] Add agent guidance in
+- [x] 2.2 [P] Add agent guidance in
   `pkg/mcpserver/doc.go` (package
   comment) AND `README.md` per FR-006:
   guidance MUST appear in doc comments
