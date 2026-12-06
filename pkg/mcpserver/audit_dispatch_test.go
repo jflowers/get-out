@@ -756,8 +756,8 @@ func TestServeAudit_NoFieldEchoesQueryTextFiltersOrBodies(t *testing.T) {
 	if len(filtered.Messages) != 1 {
 		t.Fatalf("filtered search = %d messages, want exactly 1 (the ConvB hit the filters select)", len(filtered.Messages))
 	}
-	if filtered.Messages[0].Text != "alpha mirrored to the ops channel" {
-		t.Errorf("filtered search hit text = %q, want the ConvB body (it flowed to the caller; the audit line must not carry it)", filtered.Messages[0].Text)
+	if filtered.Messages[0].Text != untrustedFramed("alpha mirrored to the ops channel") {
+		t.Errorf("filtered search hit text = %q, want the ConvB body framed as untrusted content (it flowed to the caller; the audit line must not carry it)", filtered.Messages[0].Text)
 	}
 
 	// 2. A search whose hits carry the redaction placeholder — FR-004
@@ -779,8 +779,8 @@ func TestServeAudit_NoFieldEchoesQueryTextFiltersOrBodies(t *testing.T) {
 		t.Fatalf("redacted search = %d messages, want exactly 2 (both placeholder-bearing messages)", len(redactedHits.Messages))
 	}
 	for i, message := range redactedHits.Messages {
-		if message.Text != fixtureRedactedPlaceholder {
-			t.Errorf("redacted search hit %d text = %q, want the placeholder %q", i, message.Text, fixtureRedactedPlaceholder)
+		if message.Text != untrustedFramed(fixtureRedactedPlaceholder) {
+			t.Errorf("redacted search hit %d text = %q, want the placeholder %q framed as untrusted content", i, message.Text, fixtureRedactedPlaceholder)
 		}
 	}
 
@@ -799,8 +799,8 @@ func TestServeAudit_NoFieldEchoesQueryTextFiltersOrBodies(t *testing.T) {
 	if err := json.Unmarshal([]byte(firstText(t, res)), &thread); err != nil {
 		t.Fatalf("unmarshal get_thread output %q: %v", firstText(t, res), err)
 	}
-	if thread.Parent == nil || thread.Parent.Text != "hotel: planning thread for the archive serve rollout" {
-		t.Errorf("get_thread parent = %v, want the seeded parent body (it flowed to the caller)", thread.Parent)
+	if thread.Parent == nil || thread.Parent.Text != untrustedFramed("hotel: planning thread for the archive serve rollout") {
+		t.Errorf("get_thread parent = %v, want the seeded parent body framed as untrusted content (it flowed to the caller)", thread.Parent)
 	}
 	if len(thread.Replies) == 0 {
 		t.Errorf("get_thread replies = 0, want the seeded replies (their bodies flowed to the caller)")
