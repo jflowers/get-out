@@ -112,7 +112,11 @@ type searchMessagesInput struct {
 //
 // Validation failures, store-layer failures (closed database, I/O), and
 // context cancellation all surface as tool errors naming the operation
-// (mcp-tools FR-006) — never a panic. A zero-row result is success, not an
+// (mcp-tools FR-006) — never a panic — each carrying the sanitized audit
+// classification its path owns (mcp-profiles FR-004): the validator marks
+// field rejections below, and this handler marks its context, store, and
+// presentation failures so the audit line never falls to the
+// auditUnclassified fallback. A zero-row result is success, not an
 // error: the empty allowlist renders zero matches without error
 // (fail-closed, store-access FR-002), and so does a query whose terms
 // match nothing.
@@ -125,10 +129,12 @@ type searchMessagesInput struct {
 // value, so the pointer is safe on every path.
 func handleSearchMessages(ctx context.Context, view *store.View, presenter *Presenter, req *mcp.CallToolRequest, in searchMessagesInput) (*mcp.CallToolResult, *SearchResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", searchMessagesToolName, err)
+		return nil, nil, withAuditClass(fmt.Errorf("%s: %w", searchMessagesToolName, err), auditClassContextCancelled)
 	}
 	query, err := validateSearchInput(in)
 	if err != nil {
+		// The validator already attached the offending field's class; the
+		// tool-name wrap here preserves it through the chain.
 		return nil, nil, fmt.Errorf("%s: %w", searchMessagesToolName, err)
 	}
 
@@ -144,7 +150,7 @@ func handleSearchMessages(ctx context.Context, view *store.View, presenter *Pres
 		opts.Limit, opts.Offset = limit, offset
 		rows, err = view.Search(query, opts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", searchMessagesToolName, err)
+			return nil, nil, withAuditClass(fmt.Errorf("%s: %w", searchMessagesToolName, err), auditClassStoreQuery)
 		}
 	}
 
@@ -152,13 +158,13 @@ func handleSearchMessages(ctx context.Context, view *store.View, presenter *Pres
 	if servable && len(rows) == limit {
 		more, err = searchMoreRows(view, query, in, limit, offset)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", searchMessagesToolName, err)
+			return nil, nil, withAuditClass(fmt.Errorf("%s: %w", searchMessagesToolName, err), auditClassStoreQuery)
 		}
 	}
 
 	response, err := presenter.PresentSearch(view, rows, PageSpec{Limit: limit, Offset: offset, MoreRows: more})
 	if err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", searchMessagesToolName, err)
+		return nil, nil, withAuditClass(fmt.Errorf("%s: %w", searchMessagesToolName, err), auditClassPresentResponse)
 	}
 	return nil, response, nil
 }
@@ -170,26 +176,40 @@ func handleSearchMessages(ctx context.Context, view *store.View, presenter *Pres
 // changes no match, while the byte cap is specified on the trimmed length.
 // Every failure names the offending argument and, for the charset and
 // shape rules, the pattern it must match, so a caller can correct the call
-// without reading this code.
+// without reading this code, and each rejection carries its field's
+// sanitized audit class (mcp-profiles FR-004) so the audit line reports
+// "validation: <field>" instead of the fixed fallback.
 func validateSearchInput(in searchMessagesInput) (string, error) {
 	query := strings.TrimSpace(in.Query)
 	if query == "" {
-		return "", fmt.Errorf("query is empty or whitespace-only")
+		return "", withAuditClass(
+			fmt.Errorf("query is empty or whitespace-only"),
+			auditClassValidationQuery)
 	}
 	if len(query) > maxQueryBytes {
-		return "", fmt.Errorf("query is %d bytes after whitespace trimming, exceeding the %d-byte limit", len(query), maxQueryBytes)
+		return "", withAuditClass(
+			fmt.Errorf("query is %d bytes after whitespace trimming, exceeding the %d-byte limit", len(query), maxQueryBytes),
+			auditClassValidationQuery)
 	}
 	if in.Conversation != "" && !conversationIDPattern.MatchString(in.Conversation) {
-		return "", fmt.Errorf("conversation %q does not match %s", in.Conversation, conversationIDCharset)
+		return "", withAuditClass(
+			fmt.Errorf("conversation %q does not match %s", in.Conversation, conversationIDCharset),
+			auditClassValidationConversation)
 	}
 	if in.From != "" && !conversationIDPattern.MatchString(in.From) {
-		return "", fmt.Errorf("from %q does not match %s", in.From, conversationIDCharset)
+		return "", withAuditClass(
+			fmt.Errorf("from %q does not match %s", in.From, conversationIDCharset),
+			auditClassValidationFrom)
 	}
 	if in.Since != "" && !searchTSPattern.MatchString(in.Since) {
-		return "", fmt.Errorf("since %q does not match %s", in.Since, searchTSShape)
+		return "", withAuditClass(
+			fmt.Errorf("since %q does not match %s", in.Since, searchTSShape),
+			auditClassValidationSince)
 	}
 	if in.Until != "" && !searchTSPattern.MatchString(in.Until) {
-		return "", fmt.Errorf("until %q does not match %s", in.Until, searchTSShape)
+		return "", withAuditClass(
+			fmt.Errorf("until %q does not match %s", in.Until, searchTSShape),
+			auditClassValidationUntil)
 	}
 	return query, nil
 }
