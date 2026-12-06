@@ -92,7 +92,11 @@ type PresentedAuthor struct {
 
 	// DisplayName is the author's resolved display name, or the raw ID
 	// when resolution found no user. It is empty only when the message
-	// carries no user ID at all.
+	// carries no user ID at all. The name is Slack-authored untrusted
+	// content, so presentation sanitizes it under the same rules as
+	// message text (mcp-untrusted-content FR-001 through FR-003) — one
+	// whose every codepoint the blocklist removes degrades to the raw
+	// ID rather than rendering empty.
 	DisplayName string `json:"display_name"`
 }
 
@@ -118,8 +122,11 @@ type PresentedMessage struct {
 	Author PresentedAuthor `json:"author"`
 
 	// Text is the store's post-redaction text — the placeholder when
-	// the message was redacted — never the pre-redaction original. A
-	// message whose stored text is nil presents as the empty string.
+	// the message was redacted — never the pre-redaction original,
+	// rendered in its untrusted form (mcp-untrusted-content FR-001
+	// through FR-004): sanitized, capped at 8 KiB, and wrapped in the
+	// untrusted-content delimiters. A message whose stored text is nil
+	// presents as empty content inside the delimiters.
 	Text string `json:"text"`
 
 	// Redacted reports whether the message's text was redacted.
@@ -196,25 +203,41 @@ type ThreadResponse struct {
 
 // PresentMessage renders one store message as a PresentedMessage
 // (mcp-presentation FR-002 and FR-003) using the response's resolved
-// display names. The message's text, redaction state, and categories pass
-// through from the store unchanged — the store never un-redacts, and
-// neither does the presentation. The permalink is omitted when the
-// Presenter has no workspace URL.
+// display names. Redaction state and categories pass through from the
+// store unchanged — the store never un-redacts, and neither does the
+// presentation. The message's text is Slack-authored untrusted content,
+// so it renders through the untrusted-content pipeline
+// (mcp-untrusted-content FR-001 through FR-004): sanitized, capped, and
+// delimited, with a redaction placeholder framed identically to
+// unredacted text. The author's display name receives the same
+// sanitization. The permalink is omitted when the Presenter has no
+// workspace URL.
 func (p *Presenter) PresentMessage(m store.Message, names map[string]string) PresentedMessage {
 	var author PresentedAuthor
 	if m.UserID != nil {
 		author.ID = *m.UserID
 		// An ID absent from the map renders as the raw ID (FR-001):
 		// unknown users and failed lookups degrade to the identifier.
-		author.DisplayName = names[author.ID]
-		if author.DisplayName == "" {
-			author.DisplayName = author.ID
+		// The display name is untrusted Slack content
+		// (mcp-untrusted-content FR-001), so it is sanitized under the
+		// same rules as message text — one whose every codepoint the
+		// blocklist removes degrades to the raw ID like any other
+		// empty render.
+		name := sanitizeUntrustedString(names[author.ID])
+		if name == "" {
+			name = author.ID
 		}
+		author.DisplayName = name
 	}
-	var text string
+	var rawText string
 	if m.Text != nil {
-		text = *m.Text
+		rawText = *m.Text
 	}
+	// Message text is untrusted Slack content (mcp-untrusted-content
+	// FR-001): sanitized, capped, and delimited — the redaction
+	// placeholder included, so delimiting never depends on content and
+	// redaction markers cannot be forged by message bodies.
+	text := formatUntrustedText(rawText)
 	categories := m.RedactionCategories
 	if !m.Redacted {
 		// An unredacted message MUST NOT carry categories (FR-002); the
@@ -243,6 +266,25 @@ func (p *Presenter) PresentContextItem(item store.DayContextItem, names map[stri
 	replyCount := item.ReplyCount
 	presented.ReplyCount = &replyCount
 	return presented
+}
+
+// formatUntrustedText runs the full untrusted-content pipeline over one
+// message's stored text (mcp-untrusted-content FR-001 through FR-004, in
+// the order the requirements fix): sanitize invalid UTF-8, control
+// characters, and bidi/zero-width codepoints; truncate to the per-message
+// byte cap on rune boundaries, appending the truncation marker; break
+// inner closing-delimiter substrings; and wrap in the delimiters.
+// Sanitizing before delimiting keeps control characters away from the
+// framing itself, truncating before delimiting keeps the marker inside
+// the trusted frame, and escaping last keeps the outer delimiters the
+// sole parseable boundary.
+func formatUntrustedText(raw string) string {
+	text := sanitizeUntrustedString(raw)
+	text, truncated := truncateToBytes(text, maxMessageBytes)
+	if truncated {
+		text += truncationMarker
+	}
+	return wrapDelimited(escapeClosingDelimiter(text))
 }
 
 // buildPermalink renders the Slack permalink for (conversationID, ts) in
