@@ -145,12 +145,12 @@ injection payloads
 
 ## 4. Verification
 
-- [ ] 4.1 Run `go vet ./...` and
+- [x] 4.1 Run `go vet ./...` and
   `go test -race -count=1 ./...` and
   verify all passing; fix any
   regressions in existing MCP fixture
   tests caused by the new framing
-- [ ] 4.2 Verify constitution alignment:
+- [x] 4.2 Verify constitution alignment:
   confirm the implementation preserves
   all four principles from the
   proposal -- autonomous collaboration
