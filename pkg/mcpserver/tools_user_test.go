@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -231,6 +232,90 @@ func TestGetUser_ResponseShapeIsStableJSON(t *testing.T) {
 	want := fmt.Sprintf(`{"user":{"id":%q,"display_name":"former","real_name":"Former Member","deleted":true,"is_bot":false}}`, f.UserGone)
 	if string(blob) != want {
 		t.Errorf("user output JSON =\n%s\nwant\n%s", blob, want)
+	}
+}
+
+// TestGetUser_SanitizesHostileNames covers the trust-boundary rule
+// mcp-untrusted-content FR-001 extends to author display_name/real_name
+// wherever rendered — the same gap the review council's
+// conversation-name finding closed on list_conversations: both of
+// get_user's name fields are Slack-authored untrusted content, so the
+// handler renders them through sanitizeUntrustedString — sanitized
+// identically to message text, never delimited. Hostile names seeded
+// through the real write path come back with every blocked codepoint
+// removed, the invalid byte replaced with one U+FFFD, and valid UTF-8;
+// the flags pass through untouched; and names whose every codepoint the
+// blocklist removes render as the empty string, because this surface
+// carries no degrade-to-ID convention — the id field beside them is the
+// stable identifier (the message author block's degrade is its own
+// surface's not-found convention, which get_user does not share).
+func TestGetUser_SanitizesHostileNames(t *testing.T) {
+	f := SeedFixtureDB(t)
+
+	// Seed the hostile rows through the real write path so the hostile
+	// bytes round-trip exactly what production writes produce — the same
+	// discipline seedUntrustedPayloads follows for message payloads.
+	s, err := store.Open(f.DBPath)
+	if err != nil {
+		t.Fatalf("open %s writable to seed hostile names: %v", f.DBPath, err)
+	}
+	const (
+		hostileUserID = "U06HOST"
+		emptiedUserID = "U06EMPT"
+	)
+	hostileDisplay := "ev\x00\x01\u202E\u200B\xffil\x7F"
+	hostileReal := "Per\u202Eson\u200BName"
+	if err := s.PutUsers([]store.User{
+		{ID: hostileUserID, DisplayName: hostileDisplay, RealName: hostileReal},
+		{ID: emptiedUserID, DisplayName: "\u200B\u202E", RealName: "\x00\x01"},
+	}); err != nil {
+		t.Fatalf("store hostile-named users: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close after seeding hostile names: %v", err)
+	}
+
+	_, v := f.OpenView(t, f.ConvA)
+	out, err := callGetUser(t, context.Background(), v, getUserInput{ID: hostileUserID})
+	if err != nil {
+		t.Fatalf("get_user %s: %v", hostileUserID, err)
+	}
+	if out.User == nil {
+		t.Fatalf("get_user %s = nil user, want the seeded hostile-named user", hostileUserID)
+	}
+	if got, want := out.User.DisplayName, "ev\uFFFDil"; got != want {
+		t.Errorf("hostile display name = %q, want %q (blocked codepoints removed, invalid byte replaced with one U+FFFD)", got, want)
+	}
+	if got, want := out.User.DisplayName, sanitizeUntrustedString(hostileDisplay); got != want {
+		t.Errorf("hostile display name = %q, want the name rendered through sanitizeUntrustedString (%q)", got, want)
+	}
+	if got, want := out.User.RealName, "PersonName"; got != want {
+		t.Errorf("hostile real name = %q, want %q with the bidi override and zero-width space removed", got, want)
+	}
+	if out.User.Deleted || out.User.IsBot {
+		t.Errorf("flags = (deleted=%t, is_bot=%t), want both false — sanitization touches only the name fields", out.User.Deleted, out.User.IsBot)
+	}
+
+	emptied, err := callGetUser(t, context.Background(), v, getUserInput{ID: emptiedUserID})
+	if err != nil {
+		t.Fatalf("get_user %s: %v", emptiedUserID, err)
+	}
+	if emptied.User == nil {
+		t.Fatalf("get_user %s = nil user, want the seeded all-blocked-name user", emptiedUserID)
+	}
+	if emptied.User.DisplayName != "" || emptied.User.RealName != "" {
+		t.Errorf("all-blocked names = (%q, %q), want both empty (no degrade-to-ID convention on this surface)", emptied.User.DisplayName, emptied.User.RealName)
+	}
+
+	for _, user := range []*presentedUser{out.User, emptied.User} {
+		if !utf8.ValidString(user.DisplayName) || !utf8.ValidString(user.RealName) {
+			t.Errorf("user %s names (%q, %q) are not valid UTF-8", user.ID, user.DisplayName, user.RealName)
+		}
+		for _, r := range user.DisplayName + user.RealName {
+			if isBlockedRune(r) {
+				t.Errorf("user %s names still carry blocked codepoint U+%04X", user.ID, r)
+			}
+		}
 	}
 }
 

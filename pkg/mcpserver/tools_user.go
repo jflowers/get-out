@@ -63,15 +63,27 @@ type getUserOutput struct {
 // paged-response caps — are all message-scoped (mcp-presentation FR-001
 // through FR-004); a user record triggers none of them, and here the
 // display name is the payload itself, not a presentation of a message
-// author.
+// author — so both name fields receive the untrusted-content
+// sanitization (mcp-untrusted-content FR-001 through FR-003) inline in
+// the handler rather than through the message pipeline.
 type presentedUser struct {
 	// ID is the Slack user identifier, matching ^[A-Z0-9]+$.
 	ID string `json:"id"`
 
-	// DisplayName is the user's preferred display name.
+	// DisplayName is the user's preferred display name, rendered through
+	// sanitizeUntrustedString (mcp-untrusted-content FR-001 through
+	// FR-003: user names are Slack-authored untrusted content) —
+	// sanitized identically to message text, not delimited or truncated.
+	// Unlike the message author block it carries no degrade-to-ID
+	// convention: this surface has no not-found-renders-as-ID path, so a
+	// name whose every codepoint the blocklist removes renders as the
+	// empty string, with the id field beside it as the stable
+	// identifier.
 	DisplayName string `json:"display_name"`
 
-	// RealName is the user's real name.
+	// RealName is the user's real name, sanitized under the same
+	// untrusted-content rules (mcp-untrusted-content FR-001 through
+	// FR-003) as DisplayName — sanitized but not delimited.
 	RealName string `json:"real_name"`
 
 	// Deleted reports whether the user is deleted or deactivated. A
@@ -110,6 +122,10 @@ type presentedUser struct {
 // the 256 KiB cap, so no cap machinery applies), and none of the
 // presentation layer's message-scoped duties reach a user record — the
 // presenter parameter is dispatch-contract conformity only and is ignored.
+// The user's display and real names are Slack-authored untrusted content,
+// so the response renders both through sanitizeUntrustedString
+// (mcp-untrusted-content FR-001 through FR-003) — sanitized, not
+// delimited.
 // The output type is the file-local getUserOutput — a value, so the
 // SDK's pointer-Output handling never applies — and the zero value returned
 // on every error path is also the not-found envelope; the SDK's
@@ -133,8 +149,8 @@ func handleGetUser(ctx context.Context, view *store.View, presenter *Presenter, 
 	}
 	return nil, getUserOutput{User: &presentedUser{
 		ID:          user.ID,
-		DisplayName: user.DisplayName,
-		RealName:    user.RealName,
+		DisplayName: sanitizeUntrustedString(user.DisplayName),
+		RealName:    sanitizeUntrustedString(user.RealName),
 		Deleted:     user.Deleted,
 		IsBot:       user.IsBot,
 	}}, nil

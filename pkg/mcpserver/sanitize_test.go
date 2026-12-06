@@ -228,6 +228,19 @@ func TestTruncateToBytes_RuneBoundaries(t *testing.T) {
 	})
 }
 
+// TestMaxMessageBytes_IsLiteral8192 pins mcp-untrusted-content FR-004's
+// numeric contract as a literal: the per-message cap is 8,192 bytes of
+// UTF-8, fixed by the spec and configurable only by code change. The
+// truncation tests above exercise the cap through the constant; this test
+// fails when a refactor silently changes the number the spec names,
+// before any truncation test quietly re-baselines against the new value
+// instead of failing.
+func TestMaxMessageBytes_IsLiteral8192(t *testing.T) {
+	if maxMessageBytes != 8192 {
+		t.Fatalf("maxMessageBytes = %d, want the literal 8192 (mcp-untrusted-content FR-004: 8 KiB per message, configurable only by code change)", maxMessageBytes)
+	}
+}
+
 // TestEscapeClosingDelimiter_BreaksInnerClosing covers
 // mcp-untrusted-content FR-001's collision rule: every inner occurrence of
 // the closing delimiter substring is broken with an inserted U+FFFD, the

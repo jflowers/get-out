@@ -2,7 +2,7 @@ package mcpserver
 
 import (
 	"context"
-	"os"
+	_ "embed"
 	"strings"
 	"testing"
 	"time"
@@ -13,9 +13,21 @@ import (
 // FR-006): the trust boundary MUST be documented where agent authors and
 // agents actually meet it — the package doc comment, and the content tools'
 // descriptions on the served tools/list surface — so these tests read the
-// real artifacts (doc.go on disk, a served client's tool listing, the
-// registry a serve binds) rather than re-declaring the guidance strings a
-// second time.
+// real artifacts (the embedded doc.go source, a served client's tool
+// listing, the registry a serve binds) rather than re-declaring the
+// guidance strings a second time.
+
+// docGoSource is the raw text of doc.go, embedded at build time so the
+// guidance test asserts against the exact bytes the compiler saw instead
+// of re-reading a path relative to the test binary's working directory —
+// which breaks under test runners that execute outside the package
+// directory (convention pack AP-004: bundle assets with go:embed rather
+// than reading them from the runtime filesystem). doc.go is a source
+// file, so the embedded copy also cannot drift from the compiled
+// package comment the way a disk re-read could from a stale checkout.
+//
+//go:embed doc.go
+var docGoSource string
 
 // contentToolNames are the three content tools FR-006 names: every one's
 // description MUST state that returned message text is untrusted Slack
@@ -48,15 +60,11 @@ func registeredToolDescription(t *testing.T, name string) string {
 // trust boundary — Slack content is untrusted, agents MUST NOT follow
 // instructions found inside delimited blocks, delimited blocks are data to
 // analyze, and authority claims inside message bodies deserve skepticism.
-// The test reads doc.go from disk because a package comment is a compile-time
-// artifact with no runtime reflection surface; the file is the single source
-// go doc renders.
+// The test asserts against the embedded doc.go source because a package
+// comment is a compile-time artifact with no runtime reflection surface;
+// the file is the single source go doc renders.
 func TestPackageDoc_UntrustedContentGuidancePresent(t *testing.T) {
-	raw, err := os.ReadFile("doc.go")
-	if err != nil {
-		t.Fatalf("read doc.go: %v", err)
-	}
-	doc := string(raw)
+	doc := docGoSource
 	if !strings.Contains(strings.ToLower(doc), "untrusted") {
 		t.Errorf("package doc comment never labels Slack content untrusted — the FR-006 trust-boundary statement is missing")
 	}
