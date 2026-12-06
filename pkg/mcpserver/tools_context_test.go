@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -95,11 +96,12 @@ func TestGetContext_DayModeListsTheDaysMessages(t *testing.T) {
 		}
 	}
 
-	// The redacted message rides with its state: placeholder text, the
-	// flag, and the categories that triggered it.
+	// The redacted message rides with its state: the placeholder text
+	// framed like any untrusted content, the flag, and the categories
+	// that triggered it.
 	redacted := out.Messages[3]
-	if !redacted.Redacted || redacted.Text != fixtureRedactedPlaceholder || !slices.Equal(redacted.RedactionCategories, f.RedactionCategories) {
-		t.Errorf("redacted day item = (%t, %q, %v), want (true, %q, %v)", redacted.Redacted, redacted.Text, redacted.RedactionCategories, fixtureRedactedPlaceholder, f.RedactionCategories)
+	if !redacted.Redacted || redacted.Text != untrustedFramed(fixtureRedactedPlaceholder) || !slices.Equal(redacted.RedactionCategories, f.RedactionCategories) {
+		t.Errorf("redacted day item = (%t, %q, %v), want (true, the placeholder %q framed, %v)", redacted.Redacted, redacted.Text, redacted.RedactionCategories, fixtureRedactedPlaceholder, f.RedactionCategories)
 	}
 
 	// Day two: exactly its one top-level message — the thread's
@@ -120,6 +122,49 @@ func TestGetContext_DayModeListsTheDaysMessages(t *testing.T) {
 	}
 	if len(outDay3.Messages) != 0 {
 		t.Errorf("day-three context = %d items, want 0", len(outDay3.Messages))
+	}
+}
+
+// TestGetContext_UntrustedContentPayloads covers mcp-untrusted-content
+// FR-001 through FR-004 through the get_context day listing over the
+// payload conversation (task 3.1): every payload message of the day —
+// prompt injection, every blocklisted codepoint, invalid UTF-8, and
+// embedded delimiter strings — returns as its exact sanitized body
+// between the delimiters in ts-ascending order, the returned text is
+// valid UTF-8, the outer framing stays the sole parseable boundary, and
+// the thread parent's reply count rides along through the listing.
+func TestGetContext_UntrustedContentPayloads(t *testing.T) {
+	f := SeedFixtureDB(t)
+	seedUntrustedPayloads(t, f)
+	_, v := f.OpenView(t, fixtureConvU)
+
+	out, err := callGetContext(t, context.Background(), v, getContextInput{Conversation: fixtureConvU, Date: fixtureUntrustedDay})
+	if err != nil {
+		t.Fatalf("get_context %s %s: %v", fixtureConvU, fixtureUntrustedDay, err)
+	}
+	cases := untrustedPayloadCases()
+	if len(out.Messages) != len(cases) {
+		t.Fatalf("day context = %s, want the %d payload top-level messages (the reply excluded)", contextItemTSs(out), len(cases))
+	}
+	for i, tc := range cases {
+		m := out.Messages[i]
+		if m.TS != tc.ts {
+			t.Errorf("item %d ts = %s, want %s (ts-ascending payload day)", i, m.TS, tc.ts)
+		}
+		if m.Text != untrustedFramed(tc.body) {
+			t.Errorf("item %d text = %q, want the exact sanitized body framed", i, m.Text)
+		}
+		if !utf8.ValidString(m.Text) {
+			t.Errorf("item %d text is not valid UTF-8", i)
+		}
+		if n := strings.Count(m.Text, "<<< end untrusted Slack content >>>"); n != 1 {
+			t.Errorf("item %d carries %d unescaped closing delimiters, want exactly the outer 1", i, n)
+		}
+	}
+	// The payload thread's parent carries its reply count through the
+	// listing (store-queries FR-005): one non-deleted reply.
+	if got := out.Messages[4].ReplyCount; got == nil || *got != 1 {
+		t.Errorf("payload parent reply_count = %v, want 1 (the payload thread's single reply)", out.Messages[4].ReplyCount)
 	}
 }
 
@@ -595,13 +640,13 @@ func TestGetContext_ResponseShapeIsStableJSON(t *testing.T) {
 	}
 	want := fmt.Sprintf(
 		`{"messages":[`+
-			`{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"grace"},"text":%q,"redacted":true,"redaction_categories":["hr","legal"],"reply_count":0},`+
-			`{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"ada"},"text":"hotel: planning thread for the archive serve rollout","redacted":false,"reply_count":4},`+
-			`{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"ada"},"text":"alpha status: schema pinned and seeded","redacted":false,"reply_count":0}`+
+			`{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"grace"},"text":%s,"redacted":true,"redaction_categories":["hr","legal"],"reply_count":0},`+
+			`{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"ada"},"text":%s,"redacted":false,"reply_count":4},`+
+			`{"conversation_id":%q,"ts":%q,"thread_ts":null,"author":{"id":%q,"display_name":"ada"},"text":%s,"redacted":false,"reply_count":0}`+
 			`],"pagination":{"has_more":false,"next_offset":0}}`,
-		f.ConvA, f.RedactedTS, f.UserGrace, fixtureRedactedPlaceholder,
-		f.ConvA, f.ThreadParentTS, f.UserAda,
-		f.ConvA, f.FollowUpTS, f.UserAda,
+		f.ConvA, f.RedactedTS, f.UserGrace, untrustedFramedJSON(t, fixtureRedactedPlaceholder),
+		f.ConvA, f.ThreadParentTS, f.UserAda, untrustedFramedJSON(t, "hotel: planning thread for the archive serve rollout"),
+		f.ConvA, f.FollowUpTS, f.UserAda, untrustedFramedJSON(t, "alpha status: schema pinned and seeded"),
 	)
 	if string(blob) != want {
 		t.Errorf("context output JSON =\n%s\nwant\n%s", blob, want)

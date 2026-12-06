@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -30,6 +31,28 @@ func untrustedBody(t *testing.T, s string) string {
 		t.Fatalf("text %q does not close with the untrusted delimiter", s)
 	}
 	return s[len(prefix) : len(s)-len(suffix)]
+}
+
+// untrustedFramed renders the exact presented form of body — the opening
+// delimiter, the body on its own line, the closing delimiter — pinned
+// literally so a drifted delimiter fails the contract tests that assert
+// exact text values rather than silently passing.
+func untrustedFramed(body string) string {
+	return "<<< untrusted Slack content >>>\n" + body + "\n<<< end untrusted Slack content >>>"
+}
+
+// untrustedFramedJSON renders the JSON string literal — quotes included —
+// of untrustedFramed(body), for the stable-JSON shape tests that assert
+// the exact wire form of the text field: encoding/json HTML-escapes the
+// delimiter angle brackets as \u003c/\u003e and escapes the framing
+// newlines, so the delimiters travel escaped inside the text field.
+func untrustedFramedJSON(t *testing.T, body string) string {
+	t.Helper()
+	blob, err := json.Marshal(untrustedFramed(body))
+	if err != nil {
+		t.Fatalf("marshal framed body: %v", err)
+	}
+	return string(blob)
 }
 
 // TestSanitizeUntrustedString_BlockedCodepointsRemoved covers
