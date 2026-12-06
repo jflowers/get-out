@@ -57,14 +57,23 @@ type listConversationsOutput struct {
 // because its duties — author-name resolution, redaction marking,
 // permalinks, and the paged-response caps — are all message-scoped
 // (mcp-presentation FR-001 through FR-004); a conversation row triggers
-// none of them. Members stay raw user IDs: FR-001 names members as ids,
+// none of them, except the untrusted-content sanitization
+// (mcp-untrusted-content FR-001) that applies to every Slack-authored
+// presentation field, which presentConversations applies to the name
+// itself. Members stay raw user IDs: FR-001 names members as ids,
 // and the name-resolution duty applies to message authors, not membership
 // lists.
 type presentedConversation struct {
 	// ID is the Slack conversation identifier, matching ^[A-Z0-9]+$.
 	ID string `json:"id"`
 
-	// Name is the conversation's human-readable name.
+	// Name is the conversation's human-readable name, rendered through
+	// sanitizeUntrustedString (mcp-untrusted-content FR-001 through
+	// FR-003: conversation names are Slack-authored untrusted content)
+	// — sanitized identically to message text, not delimited or
+	// truncated, per this change's design decision 2. A name whose every
+	// codepoint the blocklist removes renders as the empty string; the
+	// id beside it is the stable identifier.
 	Name string `json:"name"`
 
 	// Type is the conversation's type, carrying pkg/models values
@@ -118,7 +127,11 @@ func handleListConversations(ctx context.Context, view *store.View, presenter *P
 // hand-written database could carry as null decodes to a nil slice, but
 // the stable-shape contract (mcp-presentation FR-005) promises arrays. The
 // make cap of len keeps the common non-empty path allocation-free beyond
-// the one slice.
+// the one slice. Each conversation's name is Slack-authored untrusted
+// content (mcp-untrusted-content FR-001 through FR-003), so it renders
+// through sanitizeUntrustedString — sanitized identically to message
+// text, not delimited — before it is assigned; the id, type, and members
+// are charset-validated store values that carry no injection surface.
 func presentConversations(conversations []store.Conversation) []presentedConversation {
 	listed := make([]presentedConversation, 0, len(conversations))
 	for _, conversation := range conversations {
@@ -128,7 +141,7 @@ func presentConversations(conversations []store.Conversation) []presentedConvers
 		}
 		listed = append(listed, presentedConversation{
 			ID:      conversation.ID,
-			Name:    conversation.Name,
+			Name:    sanitizeUntrustedString(conversation.Name),
 			Type:    conversation.Type,
 			Members: members,
 		})

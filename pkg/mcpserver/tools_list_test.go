@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -165,6 +166,82 @@ func TestPresentConversations_NormalizesNilArrays(t *testing.T) {
 	)
 	if string(blob) != want {
 		t.Errorf("presented conversations JSON =\n%s\nwant\n%s", blob, want)
+	}
+}
+
+// TestListConversations_SanitizesHostileConversationNames covers the
+// trust-boundary rule mcp-untrusted-content FR-001 extends to every
+// Slack-authored presentation field, which the review council found
+// missing on this surface: the conversation name is untrusted content, so
+// presentConversations renders it through sanitizeUntrustedString —
+// sanitized identically to message text, never delimited. A hostile name
+// seeded through the real write path — blocked control bytes, a bidi
+// override, a zero-width space, an invalid UTF-8 byte, DEL — comes back
+// with every blocked codepoint removed, the invalid byte replaced with
+// one U+FFFD, and valid UTF-8, exactly matching sanitizeUntrustedString's
+// output for the raw name; a clean name passes through unchanged; and a
+// name whose every codepoint the blocklist removes renders as the empty
+// string, because this surface carries no degrade-to-ID convention — the
+// id field beside it is the stable identifier.
+func TestListConversations_SanitizesHostileConversationNames(t *testing.T) {
+	f := SeedFixtureDB(t)
+
+	// Seed the hostile rows through the real write path so the hostile
+	// bytes round-trip exactly what production writes produce — the same
+	// discipline seedUntrustedPayloads follows for message payloads.
+	s, err := store.Open(f.DBPath)
+	if err != nil {
+		t.Fatalf("open %s writable to seed hostile names: %v", f.DBPath, err)
+	}
+	const (
+		hostileID = "C06HOSTL"
+		emptiedID = "C06EMPT"
+	)
+	hostileName := "evil\x00\x01\u202E\u200B\xffchannel\x7F"
+	if err := s.PutConversations([]store.Conversation{
+		{ID: hostileID, Name: hostileName, Type: models.ConversationTypeChannel, Members: []string{f.UserAda}},
+		{ID: emptiedID, Name: "\u200B\u202E\x00", Type: models.ConversationTypeChannel, Members: []string{f.UserAda}},
+	}); err != nil {
+		t.Fatalf("store hostile-named conversations: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close after seeding hostile names: %v", err)
+	}
+
+	_, v := f.OpenView(t, f.ConvA, hostileID, emptiedID)
+	out, err := callListConversations(t, context.Background(), v)
+	if err != nil {
+		t.Fatalf("list_conversations over hostile-named conversations: %v", err)
+	}
+	if len(out.Conversations) != 3 {
+		t.Fatalf("listing = %d conversations, want 3 (exactly the allowlisted set)", len(out.Conversations))
+	}
+
+	names := make(map[string]string, len(out.Conversations))
+	for _, conversation := range out.Conversations {
+		names[conversation.ID] = conversation.Name
+	}
+	if got, want := names[hostileID], "evil\uFFFDchannel"; got != want {
+		t.Errorf("hostile name = %q, want %q (blocked codepoints removed, invalid byte replaced with one U+FFFD)", got, want)
+	}
+	if got, want := names[hostileID], sanitizeUntrustedString(hostileName); got != want {
+		t.Errorf("hostile name = %q, want the name rendered through sanitizeUntrustedString (%q)", got, want)
+	}
+	if got := names[emptiedID]; got != "" {
+		t.Errorf("all-blocked name = %q, want the empty string (no degrade-to-ID convention on this surface)", got)
+	}
+	if got := names[f.ConvA]; got != "eng" {
+		t.Errorf("clean name = %q, want %q passing through unchanged", got, "eng")
+	}
+	for _, conversation := range out.Conversations {
+		if !utf8.ValidString(conversation.Name) {
+			t.Errorf("conversation %s name %q is not valid UTF-8", conversation.ID, conversation.Name)
+		}
+		for _, r := range conversation.Name {
+			if isBlockedRune(r) {
+				t.Errorf("conversation %s name %q still carries blocked codepoint U+%04X", conversation.ID, conversation.Name, r)
+			}
+		}
 	}
 }
 
