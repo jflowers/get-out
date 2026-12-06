@@ -307,6 +307,110 @@ The optional `build` section of `settings.json` carries `debounceInterval`
 (default `"30s"`, minimum `1s`) and `lockTimeout` (default `"5s"`, must be
 positive) — see `config/settings.json.example`.
 
+### Serve the Archive to MCP Clients (`get-out serve`, #30)
+
+Run a read-only MCP (Model Context Protocol) server over stdio on the
+archive machine (lap1) so local AI agents can query the built
+`slack.db` (#29). The server exposes five tools —
+`list_conversations`, `search_messages`, `get_thread`, `get_context`,
+and `get_user` — restricted to the allowlisted conversations; with no
+allowlist, no conversations are served (fail-closed). The database
+opens read-only: the server never writes to the archive.
+
+`serve` and `ingest` are the two archive-side commands, at opposite
+ends of the pipeline. `ingest` is the writer: a long-running HTTP
+receiver — bound to loopback, reached by the collector through an SSH
+tunnel — that appends raw records to `raw/`. `serve` is the reader:
+launched per agent by its MCP client, it speaks JSON-RPC over
+stdin/stdout with no network listener at all, opens the built
+`slack.db` strictly read-only (`get-out build`, #29, turns what
+`ingest` wrote into that database), and holds no Slack credentials.
+
+The command and its required arguments — a database path and an
+allowlist:
+
+```bash
+get-out serve --db ~/.get-out/data/slack.db --allowlist C06SERVA,C06SERVB
+```
+
+- `--db` — path to the archive database. Omit it when `server.dataDir`
+  is set in `settings.json`; the server then opens
+  `<server.dataDir>/slack.db`.
+- `--allowlist` — comma-separated conversation IDs to serve. Omit it
+  when `server.mcpAccessConfig` names an access file
+  (`{"conversations": ["C06SERVA", ...]}` — see
+  `config/settings.json.example`).
+
+`serve` loads the same `settings.json` as the rest of get-out (via
+`--config`, default `~/.get-out`), so malformed settings or legacy
+credential-bearing keys fail startup with exit 1. The command blocks
+until `SIGINT`/`SIGTERM` or the client closes stdin, drains in-flight
+tool calls within a 10-second window — a second signal skips the
+window — and exits 0. stdout is the MCP wire; all diagnostics go to
+stderr.
+
+#### Configure opencode
+
+opencode launches local MCP servers itself and speaks MCP over each
+server's stdin/stdout — no URL, socket, or manual launch step. Current
+opencode releases (verified against 1.19.0) read servers from
+`opencode.json`/`opencode.jsonc` under the `mcp.servers` key; a
+separate `mcp.json` file is no longer read. Place the config globally
+at `~/.config/opencode/opencode.jsonc` or per project at
+`<project>/opencode.json`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "get-out": {
+        "type": "local",
+        "command": [
+          "get-out",
+          "serve",
+          "--db", "/home/jflowers/.get-out/data/slack.db",
+          "--allowlist", "C06SERVA,C06SERVB"
+        ]
+      }
+    }
+  }
+}
+```
+
+Use the absolute path to the `get-out` binary in `command` when it is
+not on the `PATH` of the environment opencode runs in. Or add the
+server with opencode's CLI (the shell expands `~` before opencode
+stores it):
+
+```bash
+opencode mcp add get-out -- \
+  get-out serve --db ~/.get-out/data/slack.db --allowlist C06SERVA,C06SERVB
+```
+
+Give each agent its own allowlist by defining separately named server
+entries (`get-out-herdr`, `get-out-ops`, …). Entries with the same
+name in different config files do not merge: the higher-precedence
+file replaces the whole entry.
+
+#### Verify on lap1
+
+```bash
+opencode mcp list
+```
+
+```text
+●  ✓ get-out connected
+     get-out serve --db ... --allowlist ...
+```
+
+`✓ connected` means opencode launched `get-out serve` and completed
+the MCP initialize handshake. Then, in an opencode session inside a
+project carrying the config, ask the agent to call
+`list_conversations` on the `get-out` server and confirm it returns
+exactly the allowlisted conversations (id, name, type, members) and
+nothing else.
+
 ### Discover People (removed in #19 — to be reintroduced via `collect` pipeline)
 
 Populate `people.json` with users from your configured conversations:

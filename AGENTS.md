@@ -1,6 +1,6 @@
 # get-out Development Guidelines
 
-Auto-generated from all feature plans. Last updated: 2026-12-05
+Auto-generated from all feature plans. Last updated: 2026-12-06
 
 ## Active Technologies
 - Go 1.25 + `pkg/build` (SQLite rebuild pipeline: full temp-DB + atomic-swap rebuild, fingerprint sidecar incremental, post-ingest debounced trigger, watch timer) over `pkg/store`'s modernc.org/sqlite — no new external deps (openspec change get-out-build-rebuild-slack-db-from-raw)
@@ -16,6 +16,7 @@ Auto-generated from all feature plans. Last updated: 2026-12-05
 - Local filesystem `raw/` JSONL tree — `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` (0600 files, 0700 dirs); no database (006-ingest-append-only-receiver)
 - Go 1.25.0 (go.mod; single static binary per constitution II) + cobra v1.10.2 (CLI), charmbracelet/huh + lipgloss (interactive prompts + styled output), `pkg/config` (`CollectorConfig`/`ServerConfig`, `DefaultCollector*`/`DefaultServer*`, `Settings.Validate`, `LoadSettings`, `DefaultConfigDir`, traversal/HTTPS/allow-list/loopback validators from #20), `pkg/collector/state.go` (`CollectorState`, `FileStateStore`, `StateFileName`, collector-state JSON shape from #23/006), `pkg/chrome` (CDP via `pkg/chrome/chrome.go`, `IsSlackURL`, `ExtractCredentials`), `pkg/slackapi` (`BrowserClient`, `ValidateAuth`, `auth.test`), `pkg/ollama` (`NewClient`, `Ping`, `ModelAvailable`), `pkg/secrets` (secretStore plumbing already in selfservice.go), stdlib `net/http`/`net`/`net/url`/`os`/`path/filepath` for SSH dial + ingest health + dataDir/MCP/`slack.db` probes, `github.com/zalando/go-keyring` (existing, not new); JSON files in `~/.get-out/` (config root per 003-distribution, honoring global `--config` override) — `settings.json` (0600, optional `collector`/`server` sections), `conversations.json` (scope, read-only for status collector path), `collector-state.json` (new shape per 006: flat JSON object keyed by conversation ID + reserved `users` key; read-only for status), plus server `dataDir` (`~/.get-out/data` default) containing `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` (0600/0700, not directly read by this change) and `slack.db` (SQLite via `modernc.org/sqlite` — status's server block opens it mode=ro for the aggregate max(ts)/count(*) query; doctor probes it by Stat/mtime only); secrets in OS keychain via `pkg/secrets` (doctor hints secrets, never logs them); no database for init (file I/O only; no DB) (007-v2-cli-roles)
 - `get-out collect` (007): `pkg/push` (bare-array POST /ingest, 30s, 3×5xx retry), `pkg/tunnel` (ssh -N -L probe-or-spawn), `pkg/redact` enrichment, `collector.Full` re-stream, `--conversation` filter, exit codes 0/1/2/3/4/5/6/7, ack-gated `collector-state.json` only durable on M1 when `collector.ingestEndpoint` set (raw/ retired FR-019; fallback retained for tests) — implemented: all tasks complete, redaction wired, E2E + exit-code matrix + coverage floors verified (see specs/007-get-out-collect-collect-redact-and-push/spec.md Status)
+- `get-out serve` (#30, pkg-mcpserver-get-out-serve-read-only-mc): Go 1.25 + `github.com/modelcontextprotocol/go-sdk` v1.9.0 (pure-Go MCP SDK, stdio transport), `pkg/mcpserver` (read-only server: five tools over the store's allowlist-gated `View`, user-name resolution, redaction marking, permalinks, pagination + 256 KiB response cap), `pkg/store` around-ts context query (store-queries FR-011); consumes `server.dataDir`/`server.mcpAccessConfig` as-is — no config schema change
 
 ## Project Structure
 
@@ -30,7 +31,8 @@ get-out/
 │   ├── helpers.go            # Shared formatting helpers
 │   ├── spinner.go            # Progress spinner used by collect's streaming loop
 │   ├── status.go             # Show collector checkpoint status (read-only, exit 0)
-│   └── ingest.go             # Ingest receiver command — thin cobra wrapper over pkg/ingest (#24)
+│   ├── ingest.go             # Ingest receiver command — thin cobra wrapper over pkg/ingest (#24)
+│   └── serve.go              # Serve command — read-only MCP server over stdio, thin wrapper over pkg/mcpserver (#30)
 ├── pkg/
 │   ├── chrome/               # Chrome DevTools Protocol client
 │   ├── slackapi/             # Slack API client (browser + bot modes)
@@ -43,6 +45,7 @@ get-out/
 │   ├── secrets/              # SecretStore interface + KeychainStore/FileStore backends
 │   ├── models/               # Shared domain types (ConversationType)
 │   ├── ingest/               # Append-only HTTP ingest receiver — sole writer to raw/ (#24)
+│   ├── mcpserver/            # Read-only MCP server over stdio — five tools over the store View, per-agent allowlists (#30: server.go, transport.go, present.go, accessconfig.go, tools_*.go)
 │   ├── push/                 # HTTP POST /ingest bare-array client with retries (007: client.go)
 │   ├── tunnel/               # SSH local-forward manager: probe-or-spawn ssh -N -L (007: manager.go)
 │   └── build/                # SQLite slack.db rebuild pipeline: full temp-DB + atomic swap, fingerprint sidecar incremental, build lock, watch timer, post-ingest debounce trigger, archive-root path resolution (get-out-build-rebuild-slack-db-from-raw)
@@ -101,6 +104,10 @@ go build -o get-out ./cmd/get-out
 
 # Ingest receiver that triggers one debounced incremental build per window
 ./get-out ingest --build --build-debounce 30s
+
+# Run the read-only MCP server on the archive machine (#30)
+# Five tools over stdio for local agents (launched via opencode MCP config)
+./get-out serve --db ~/.get-out/data/slack.db --allowlist C06SERVA,C06SERVB
 ```
 
 ### Test
@@ -122,6 +129,7 @@ When making changes, always review and update:
 3. **Constitution** - Architectural decisions
 
 ## Recent Changes
+- pkg-mcpserver-get-out-serve-read-only-mc (#30): `get-out serve` — read-only MCP server over stdio on lap1; five tools (`list_conversations`, `search_messages`, `get_thread`, `get_context`, `get_user`) over the store's allowlist-gated `View`; `--db`/`--allowlist` flags over `server.dataDir`/`server.mcpAccessConfig` (new access-config file format + loader); user-name resolution, redaction marking, Slack permalinks, pagination + 256 KiB response cap; credential-bearing settings keys rejected at startup; `pkg/store` gains the around-ts context query (store-queries FR-011) — see `openspec/changes/pkg-mcpserver-get-out-serve-read-only-mc/`
 - 007-v2-cli-roles: `init` asks the host's role (collector/server, huh select + per-role fields; non-interactive requires `--role`, flags `--slack-workspace-url`/`--ingest-endpoint`/`--ssh-target`/`--state-dir`/`--data-dir`/`--ingest-bind`/`--mcp-config`, merge preserves the inactive role byte-equal, atomic 0600 write, validation via reused pkg/config rules); `doctor` role-aware (baseline always; collector suite Chrome port/Slack tab/token valid/Ollama when enabled/SSH reach/ingest health, server suite dataDir writable/ingest listening/slack.db fresh/MCP valid; dual-role `── Collector ──`/`── Server ──` labels, no-role init hint, exit 1 iff failures, secrets never logged); `status` role-aware read-only (collector block from collector-state.json via NewFileStateStore(configDir) shared resolution, server block from slack.db mode=ro aggregate max(ts)/count(*), `--source collector|server` filter, sorted rows with display names/orphan markers/thread annotations, degraded diagnostics always exit 0); `setup-browser` retained unchanged (FR-017); paths `~/.get-out/{settings.json,collector-state.json}` + server `dataDir` `slack.db` honoring `--config` — Go 1.25.0 (go.mod; single static binary per constitution II) + cobra v1.10.2 (CLI), charmbracelet/huh + lipgloss (interactive prompts + styled output), `pkg/config` (`CollectorConfig`/`ServerConfig`, `DefaultCollector*`/`DefaultServer*`, `Settings.Validate`, `LoadSettings`, `DefaultConfigDir`, traversal/HTTPS/allow-list/loopback validators from #20), `pkg/collector/state.go` (`CollectorState`, `FileStateStore`, `StateFileName`, collector-state JSON shape from #23/006), `pkg/chrome` (CDP via `pkg/chrome/chrome.go`, `IsSlackURL`, `ExtractCredentials`), `pkg/slackapi` (`BrowserClient`, `ValidateAuth`, `auth.test`), `pkg/ollama` (`NewClient`, `Ping`, `ModelAvailable`), `pkg/secrets` (secretStore plumbing already in selfservice.go), stdlib `net/http`/`net`/`net/url`/`os`/`path/filepath` for SSH dial + ingest health + dataDir/MCP/`slack.db` probes + `modernc.org/sqlite` (status read-only aggregate), `github.com/zalando/go-keyring` (existing, not new)
 - get-out-build-rebuild-slack-db-from-raw: Added `get-out build` — full rebuild of `slack.db` from the raw JSONL tree via temp-DB + atomic swap, `--incremental` (fingerprint sidecar), `--watch`/`--watch-interval` (graceful SIGINT/SIGTERM drain), `slack.db.lock` honoring `build.lockTimeout` — plus `get-out ingest --build`/`--build-debounce` (debounced post-ingest incremental builds); new `pkg/build` over `pkg/store`'s modernc.org/sqlite, optional `build` settings section (`debounceInterval`, `lockTimeout`) — see `openspec/changes/get-out-build-rebuild-slack-db-from-raw/`
 - 007-get-out-collect-collect-redact-and-push: `get-out collect` v2 wiring — collector (#23) → Granite Guardian redaction (#22) → bare-array `POST /ingest` over an SSH local forward to lap1 (#24); ack-gated `collector-state.json` (FR-009/FR-010), composable `--full`/`--conversation` flags, stable exit codes 0/1/2/3/4/5/6/7 (FR-015), new `pkg/push` + `pkg/tunnel`, flag-parse errors exit 2 via root `FlagErrorFunc`; raw/ retired on M1 when `collector.ingestEndpoint` is set (FR-019) — see `specs/007-get-out-collect-collect-redact-and-push/spec.md`

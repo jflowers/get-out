@@ -112,6 +112,12 @@ func init() {
 	// reachable from the binary; the root help above names it.
 	rootCmd.AddCommand(collectCmd)
 
+	// Task 5.2 (openspec/changes/pkg-mcpserver-get-out-serve-read-only-mc):
+	// register the serve command (defined in serve.go) so `get-out serve`
+	// is reachable from the binary — the read-only MCP server surface
+	// agents on the archive host launch over stdio.
+	rootCmd.AddCommand(newServeCmd())
+
 	// Flag-parse errors deliver the documented exit 2 (FR-015): without a
 	// FlagErrorFunc, cobra returns the raw parse error and main's
 	// os.Exit(ExitCode(err)) would map it to the generic 1. The function

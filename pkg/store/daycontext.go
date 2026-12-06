@@ -6,14 +6,16 @@ import (
 	"time"
 )
 
-// DayContextItem is one entry of a day-context listing (store-queries
-// FR-005): a top-level message of the listed UTC day, embedded whole so its
-// fields read directly off the item and flatten in JSON — each item
-// serializes as a message object carrying one extra reply_count field, the
-// shape the MCP day-context tool renders — plus that message's count of
-// non-deleted replies. The count spans all UTC days: a reply filed under a
-// later day bucket than its parent still counts, and a tombstoned reply
-// never does (FR-008).
+// DayContextItem is one entry of a context listing: the day-context query
+// (store-queries FR-005) and the around-ts context query (FR-011) share
+// this one item shape — the two modes of the MCP get_context tool map onto
+// those queries, so their presentation treats the results uniformly — a
+// top-level message, embedded whole so its fields read directly off the
+// item and flatten in JSON — each item serializes as a message object
+// carrying one extra reply_count field, the shape the MCP context tool
+// renders — plus that message's count of non-deleted replies. The count
+// spans all UTC days: a reply filed under a later day bucket than its
+// parent still counts, and a tombstoned reply never does (FR-008).
 type DayContextItem struct {
 	Message
 	ReplyCount int `json:"reply_count"`
@@ -133,7 +135,7 @@ func (v *View) GetDayContext(conversationID, day string, opts DayContextOptions)
 		return nil, nil
 	}
 
-	counts, err := v.dayContextReplyCounts(conversationID, messages)
+	counts, err := v.messageReplyCounts("get day context reply counts", conversationID, messages)
 	if err != nil {
 		return nil, err
 	}
@@ -144,18 +146,19 @@ func (v *View) GetDayContext(conversationID, day string, opts DayContextOptions)
 	return items, nil
 }
 
-// dayContextReplyCounts counts the non-deleted replies of every parent in
-// the page, in one grouped query whose IN list carries the page's parent
-// timestamps as bound parameters — never interpolated into the SQL text —
-// and whose conversation equality keeps two conversations sharing a ts from
-// blending threads. It returns a map from parent ts to reply count; a parent
-// with no replies has no entry, so the caller's zero value is the count.
-// The view's allowlist predicate composes here too, although the page query
-// already proved the conversation allowlisted — the same structural rule
-// every message read follows: no ungated statement exists to forget
-// (design decision 9).
-func (v *View) dayContextReplyCounts(conversationID string, parents []Message) (map[string]int, error) {
-	const op = "get day context reply counts"
+// messageReplyCounts counts the non-deleted replies of every parent in a
+// returned page, in one grouped query whose IN list carries the page's
+// parent timestamps as bound parameters — never interpolated into the SQL
+// text — and whose conversation equality keeps two conversations sharing
+// a ts from blending threads. It returns a map from parent ts to reply
+// count; a parent with no replies has no entry, so the caller's zero
+// value is the count. The view's allowlist predicate composes here too,
+// although the calling page query already proved the conversation
+// allowlisted — the same structural rule every message read follows: no
+// ungated statement exists to forget (design decision 9). op names the
+// calling query in every wrapped error (CS-006): the day-context and
+// around-ts context queries share this pass.
+func (v *View) messageReplyCounts(op, conversationID string, parents []Message) (map[string]int, error) {
 	scope, scopeArgs := v.allowlistPredicate("messages.conversation_id")
 
 	var where strings.Builder
