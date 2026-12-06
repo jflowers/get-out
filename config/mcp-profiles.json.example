@@ -1,0 +1,7 @@
+{
+    "profiles": {
+        "herdr": {"conversations": ["C06SERVA", "C06SERVB"]},
+        "researcher": {"conversations": ["C06SERVA"]},
+        "empty": {"conversations": []}
+    }
+}

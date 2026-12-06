@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -32,6 +33,25 @@ const drainWindow = 10 * time.Second
 // distance — a few stack frames, microseconds in practice — with orders of
 // magnitude of margin; a second signal skips it.
 const responseSettleWindow = 100 * time.Millisecond
+
+// auditClassDispatchShutdown is the sanitized classification the dispatch
+// layer attaches to the one handler failure it owns: an invocation refused
+// because shutdown had begun (mcp-server FR-005's immediate refusal), so
+// the handler never ran. Like every audit class it is a package-produced
+// constant — operation then category, per mcp-profiles-FR-004's examples —
+// so the audit line's error field can never echo user-supplied values the
+// way the refusal's verbatim error text may not.
+const auditClassDispatchShutdown = "dispatch: shutdown"
+
+// auditFlushFloor is the minimum window shutdown gives the audit logger's
+// Close (mcp-profiles-FR-004): the flush joins the FR-005 drain budget —
+// whatever remains of the drain window — but never less than this, so a
+// healthy sink still flushes the bounded backlog (at most 256 marshaled
+// lines, microseconds of work) even when the drain consumed the whole
+// window. A blocked sink loses the floor's worth of time and no more;
+// audit output must not delay the drain, and with this bound it cannot
+// delay it meaningfully either.
+const auditFlushFloor = 100 * time.Millisecond
 
 // serverName and serverVersion identify this server in the MCP handshake's
 // initialize exchange. The version is informational; build stamping is a CLI
@@ -65,6 +85,11 @@ var errImmediateShutdown = errors.New("second shutdown signal, tool call cancell
 // unmarshaled and schema-validated the tool's input arguments, so the input a
 // handler receives satisfies the tool's JSON Schema by construction.
 //
+// The dispatch wrapper every handler runs inside (RegisterTool's bind
+// closure) emits exactly one audit line per invocation
+// (mcp-profiles-FR-004) — success, validation error, and not-found alike —
+// so handlers never log themselves and never see the audit logger.
+//
 // The handler receives the allowlist-gated view and the server's Presenter,
 // never the server or a writable store handle — mcp-server FR-003's rule
 // that no query path bypasses the View is structural here (and design
@@ -86,13 +111,14 @@ var errImmediateShutdown = errors.New("second shutdown signal, tool call cancell
 type ToolHandler[In, Out any] func(ctx context.Context, view *store.View, presenter *Presenter, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, Out, error)
 
 // toolRegistration is one registry entry: the tool definition plus the
-// generic-adapter closure that binds it (with in-flight tracking and the
-// shutdown dispatch gate) to an SDK server. The closure exists because Go
-// cannot store a generic function instantiation in a slice; RegisterTool
-// creates it once, at registration, where the type parameters are known.
+// generic-adapter closure that binds it (with in-flight tracking, the
+// shutdown dispatch gate, and the per-invocation audit line) to an SDK
+// server. The closure exists because Go cannot store a generic function
+// instantiation in a slice; RegisterTool creates it once, at registration,
+// where the type parameters are known.
 type toolRegistration struct {
 	tool *mcp.Tool
-	bind func(sdk *mcp.Server, srv *Server, tracker *handlerTracker)
+	bind func(sdk *mcp.Server, srv *Server, tracker *handlerTracker, audit AuditLogger)
 }
 
 // The package-level tool registry is the one deliberate exception to the
@@ -147,15 +173,34 @@ func RegisterTool[In, Out any](tool *mcp.Tool, handler ToolHandler[In, Out]) {
 
 	reg := toolRegistration{
 		tool: tool,
-		bind: func(sdk *mcp.Server, srv *Server, tracker *handlerTracker) {
+		bind: func(sdk *mcp.Server, srv *Server, tracker *handlerTracker, audit AuditLogger) {
 			mcp.AddTool(sdk, tool, func(ctx context.Context, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, Out, error) {
+				started := time.Now()
 				dispatchCtx, finish, err := tracker.begin(tool.Name, ctx)
 				if err != nil {
+					// The dispatch was refused mid-shutdown (mcp-server
+					// FR-005's immediate refusal): the handler never ran,
+					// but the invocation still owes its one audit line,
+					// classified by the only failure the dispatch layer
+					// owns. The caller receives the refusal error
+					// unchanged — the marker rides a copy, and the
+					// original error keeps its text.
+					auditDispatch(audit, tool.Name, req.ID, started, withAuditClass(err, auditClassDispatchShutdown))
 					var zero Out
 					return nil, zero, err
 				}
 				defer finish()
-				return handler(dispatchCtx, srv.View(), srv.Presenter(), req, input)
+				result, out, handlerErr := handler(dispatchCtx, srv.View(), srv.Presenter(), req, input)
+				// Exactly one line per invocation regardless of outcome
+				// (mcp-profiles-FR-004): success, handler validation
+				// error, not-found, and store failure all land here, once.
+				// The error reaches the classifier exactly as the handler
+				// returned it — a withAuditClass-marked class prints, an
+				// unmarked one falls to the fixed auditUnclassified
+				// constant, and the verbatim text (which mcp-tools-FR-006
+				// lets name user-supplied values) never reaches the line.
+				auditDispatch(audit, tool.Name, req.ID, started, handlerErr)
+				return result, out, handlerErr
 			})
 		},
 	}
@@ -163,8 +208,8 @@ func RegisterTool[In, Out any](tool *mcp.Tool, handler ToolHandler[In, Out]) {
 	// Dry-run the binding on a throwaway SDK server so an invalid definition
 	// panics here, at registration, instead of at the first serve. The
 	// throwaway server is never connected, so its handler is never invoked
-	// and the nil server and tracker are never dereferenced.
-	reg.bind(mcp.NewServer(&mcp.Implementation{Name: registrationValidatorName}, nil), nil, nil)
+	// and the nil server, tracker, and audit logger are never dereferenced.
+	reg.bind(mcp.NewServer(&mcp.Implementation{Name: registrationValidatorName}, nil), nil, nil, nil)
 
 	if !addRegistration(tool.Name, reg) {
 		panic(fmt.Sprintf("mcpserver: RegisterTool: tool %q is already registered", tool.Name))
@@ -367,18 +412,30 @@ func relaySignals(sigCh <-chan os.Signal, cancel context.CancelFunc, skip chan<-
 // the SDK's own Transport so tests drive it over in-memory transports). The
 // window parameter exists so tests can exercise the drain mechanics without
 // waiting the production 10 seconds; the public entry points always pass
-// drainWindow.
+// drainWindow. Each call also constructs its own audit logger from the
+// server's pinned profile and Options.AuditSink sink (mcp-profiles-FR-004),
+// threads it through every tool dispatch, and closes it inside shutdown's
+// drain — see newServeAuditLogger.
 func (s *Server) serve(ctx context.Context, skip <-chan struct{}, transport mcp.Transport, window time.Duration) error {
 	if window <= 0 {
 		window = drainWindow
 	}
 
 	tracker := newHandlerTracker()
-	sdk := bindRegisteredTools(s, tracker)
+	// One audit logger per serve call (mcp-profiles-FR-004): it carries the
+	// profile New pinned at startup — including the "--allowlist"
+	// provenance marker when the flag won the FR-002 precedence — and its
+	// writer goroutine lives exactly as long as this serve, closed inside
+	// shutdown's FR-005 drain.
+	audit := newServeAuditLogger(s)
+	sdk := bindRegisteredTools(s, tracker, audit)
 
 	watched := &peerWatchTransport{Transport: transport, peerGone: make(chan struct{})}
 	session, err := sdk.Connect(ctx, watched, nil)
 	if err != nil {
+		// Nothing was dispatched, so the flush settles immediately — but
+		// the writer goroutine must not outlive the failed serve.
+		_ = audit.Close(window)
 		return fmt.Errorf("serve: connect stdio transport: %w", err)
 	}
 
@@ -398,7 +455,7 @@ func (s *Server) serve(ctx context.Context, skip <-chan struct{}, transport mcp.
 	case <-sessionDone:
 	case <-watched.peerGone:
 	}
-	return s.shutdown(session, tracker, skip, window)
+	return s.shutdown(session, tracker, audit, skip, window)
 }
 
 // shutdown runs FR-005's termination sequence after a trigger: refuse new
@@ -424,7 +481,15 @@ func (s *Server) serve(ctx context.Context, skip <-chan struct{}, transport mcp.
 // the window-expiry paths may outlive this call by as long as a stuck
 // handler runs — bounded in practice by the process exiting when the
 // command returns.
-func (s *Server) shutdown(session *mcp.ServerSession, tracker *handlerTracker, skip <-chan struct{}, window time.Duration) error {
+//
+// The audit logger's Close joins this sequence inside the same FR-005
+// budget (mcp-profiles-FR-004): after the drain settles, the writer
+// goroutine gets whatever remains of the window (floored at
+// auditFlushFloor) to flush the lines completed handlers enqueued, and any
+// line that does not make it is abandoned — audit output never delays the
+// drain, and an abandoned line never fails the orderly nil exit.
+func (s *Server) shutdown(session *mcp.ServerSession, tracker *handlerTracker, audit AuditLogger, skip <-chan struct{}, window time.Duration) error {
+	started := time.Now()
 	tracker.refuseNew()
 
 	timer := time.NewTimer(window)
@@ -457,27 +522,100 @@ func (s *Server) shutdown(session *mcp.ServerSession, tracker *handlerTracker, s
 		tracker.cancelAll(errImmediateShutdown)
 		go session.Close()
 	}
+	// The audit flush joins the FR-005 drain budget: the writer goroutine
+	// gets what remains of the window, floored at auditFlushFloor so a
+	// healthy sink still flushes when the drain consumed the budget. Close's
+	// error only names abandoned lines — audit output is best-effort
+	// (FR-004), so it must not turn an orderly shutdown into a non-zero
+	// exit — and a line enqueued by a handler abandoned mid-cancellation is
+	// dropped by the logger's quit guard rather than awaited here.
+	flushBudget := window - time.Since(started)
+	if flushBudget < auditFlushFloor {
+		flushBudget = auditFlushFloor
+	}
+	_ = audit.Close(flushBudget)
 	return s.Close()
 }
 
 // bindRegisteredTools constructs the SDK server every serve runs: a fresh
-// mcp.Server identified as get-out, with every registered tool bound through
-// its registration adapter. The MCP handshake is the SDK's (the client's
+// mcp.Server identified as get-out, with every registered tool bound
+// through its registration adapter — in-flight tracking, the shutdown
+// dispatch gate, and the one audit line per invocation (mcp-profiles-FR-004)
+// all riding the same adapter. The MCP handshake is the SDK's (the client's
 // initialize exchange is answered by the session), input validation is the
 // SDK's typed AddTool path, and no HTTP or SSE transport is constructed
 // anywhere in this package — the only transports ever connected are the
 // stdio transport the public entry points pass and the in-memory and pipe
 // transports tests inject (FR-004's "SSE/HTTP MUST NOT be present").
-func bindRegisteredTools(srv *Server, tracker *handlerTracker) *mcp.Server {
+func bindRegisteredTools(srv *Server, tracker *handlerTracker, audit AuditLogger) *mcp.Server {
 	sdk := mcp.NewServer(&mcp.Implementation{
 		Name:    serverName,
 		Title:   "get-out archive server",
 		Version: serverVersion,
 	}, nil)
 	for _, reg := range registeredTools() {
-		reg.bind(sdk, srv, tracker)
+		reg.bind(sdk, srv, tracker, audit)
 	}
 	return sdk
+}
+
+// newServeAuditLogger constructs the audit logger one serve call owns
+// (mcp-profiles-FR-004, design decision 5): the profile name New pinned at
+// startup — carried verbatim on every line, including the
+// allowlistFlagProfile marker when --allowlist won the FR-002 precedence —
+// and the sink Options.AuditSink injected, defaulting to the process's
+// stderr (stdout is the MCP wire and never carries diagnostics). The
+// logger's lifetime is the serve call's: shutdown closes it inside the
+// FR-005 drain, so a server served twice runs two loggers, never a shared
+// one.
+func newServeAuditLogger(s *Server) AuditLogger {
+	sink := s.auditSink
+	if sink == nil {
+		sink = os.Stderr
+	}
+	return NewAuditLogger(s.profile, sink)
+}
+
+// auditDispatch emits the single audit line one tool dispatch owes
+// (mcp-profiles-FR-004): the tool name, the JSON-RPC request ID rendered
+// for the line's request_id field, the wall time since the dispatch began,
+// and the error the dispatch produced — nil on success, the refusal error
+// on a shutdown refusal, the handler's error otherwise. A nil logger (the
+// registration dry-run binds tools with one) is a no-op, keeping the
+// dry-run's never-invoked guarantee from being load-bearing for audit
+// safety; a live logger never blocks the dispatch regardless of sink
+// health.
+func auditDispatch(audit AuditLogger, tool string, id jsonrpc.ID, started time.Time, err error) {
+	if audit == nil {
+		return
+	}
+	audit.Log(tool, auditRequestID(id), time.Since(started), err)
+}
+
+// auditRequestID renders a JSON-RPC request ID as the audit line's
+// request_id field (mcp-profiles-FR-004): string IDs verbatim (bounded to
+// 256 bytes on a rune boundary so a malicious multi-megabyte string ID
+// cannot balloon the audit line), integer IDs as decimals, and the empty
+// string for an invalid ID (a notification or an SDK-originated request,
+// which a tools/call never is in practice). The rendered value is the
+// correlation handle the client itself chose, so it is stable per
+// invocation and safe to correlate with the MCP request.
+func auditRequestID(id jsonrpc.ID) string {
+	switch v := id.Raw().(type) {
+	case string:
+		if len(v) <= 256 {
+			return v
+		}
+		bounded := v[:256]
+		for len(bounded) > 0 && bounded[len(bounded)-1]&0xC0 == 0x80 {
+			bounded = bounded[:len(bounded)-1]
+		}
+		return bounded
+	case int64:
+		return strconv.FormatInt(v, 10)
+	default:
+		return ""
+	}
 }
 
 // peerWatchTransport wraps any mcp.Transport so the serve loop can observe

@@ -1,11 +1,13 @@
 package mcpserver
 
 import (
+	"bytes"
 	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -25,6 +27,17 @@ import (
 // credential-field rejection, and the database-replaced snapshot continuity.
 // Every failure case asserts the path, key, or entry its requirement demands
 // the error name.
+//
+// The per-agent-conversation-allowlists change's task 2.3 extends the file
+// with the profile-resolution matrix mcp-server-FR-007 through FR-010 and
+// mcp-profiles-FR-002/FR-003 name: the selected profile's allowlist reaching
+// the View, the unknown-profile failures listing the available names, the
+// no-profile new-shape fail-closed warning, the --allowlist override with
+// its ignored-profile warning, the explicitly empty profile, profile
+// immutability across calls, concurrent per-profile servers, the legacy flat
+// construction with its deprecation warning, and the credential rejection
+// restated beside the profile surface — each pinning the exact warning or
+// error string the resolution emits.
 
 // conversationIDs projects a conversation listing down to its ID order, the
 // assertion surface these smoke tests pin (TC-009: exact values, not counts).
@@ -816,5 +829,589 @@ func TestNew_ThreadsWorkspaceURLIntoPresenter(t *testing.T) {
 		WorkspaceURL: "https://example.com",
 	}); err == nil || !strings.Contains(err.Error(), "slackWorkspaceUrl") {
 		t.Errorf("New() with a malformed workspace URL error = %v, want the startup validation naming slackWorkspaceUrl", err)
+	}
+}
+
+// TestNew_ProfileSelectedAllowlistReachesView pins FR-007's core scenario
+// through New's full composition: a --profile selection resolves through the
+// profile map, pins the name on the Server, and constructs the View with
+// exactly the selected profile's conversations array — every later query
+// through that View is restricted to it, and the other profile's
+// conversation is invisible (mcp-profiles-FR-002's --profile-selects-its-
+// allowlist scenario). A clean selection owes no warning.
+func TestNew_ProfileSelectedAllowlistReachesView(t *testing.T) {
+	fixture := SeedFixtureDB(t)
+	path := writeAccessConfigFile(t, []byte(`{"profiles": {"herdr": {"conversations": ["`+fixture.ConvA+`"]}, "researcher": {"conversations": ["`+fixture.ConvB+`"]}}}`))
+	var warn bytes.Buffer
+
+	server, err := New(Options{
+		Config: config.ServerConfig{
+			DataDir:         filepath.Dir(fixture.DBPath),
+			MCPAccessConfig: path,
+		},
+		Profile: "herdr",
+		Warn:    &warn,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil (the selected profile resolves)", err)
+	}
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("server.Close() error = %v, want nil", err)
+		}
+	}()
+
+	if got := server.Profile(); got != "herdr" {
+		t.Errorf("server.Profile() = %q, want the selected profile name %q", got, "herdr")
+	}
+	if warn.Len() != 0 {
+		t.Errorf("resolution warnings = %q, want none for a clean profile selection", warn.String())
+	}
+
+	conversations, err := server.View().ListConversations()
+	if err != nil {
+		t.Fatalf("View().ListConversations() error = %v, want nil", err)
+	}
+	if got := conversationIDs(conversations); strings.Join(got, ",") != fixture.ConvA {
+		t.Errorf("View().ListConversations() = %v, want exactly [%s] (herdr's allowlist, not researcher's)", got, fixture.ConvA)
+	}
+
+	// FR-007's THEN clause: every later Search through that View is
+	// restricted to the profile's conversation. The fixture's TermPlain
+	// distribution is ConvA x3 and ConvB x1, so herdr sees the three and
+	// never the one.
+	hits, err := server.View().Search(fixture.TermPlain, store.SearchOptions{})
+	if err != nil {
+		t.Fatalf("View().Search(%q) error = %v, want nil", fixture.TermPlain, err)
+	}
+	if len(hits) != 3 {
+		t.Fatalf("View().Search(%q) = %d hits, want 3 (the TermPlain distribution inside %s)", fixture.TermPlain, len(hits), fixture.ConvA)
+	}
+	for _, hit := range hits {
+		if hit.ConversationID != fixture.ConvA {
+			t.Errorf("search hit conversation = %s, want %s (the View is restricted to the selected profile)", hit.ConversationID, fixture.ConvA)
+		}
+	}
+}
+
+// TestNew_UnknownProfileFailsNamingAlternatives pins FR-002 step 2's
+// failures through New: an unknown --profile name fails startup naming the
+// name and the available profile names sorted lexicographically
+// (mcp-server-FR-008's unknown-profile scenario), an empty profiles object
+// names that it declares no profiles, and the server never falls back — to a
+// different profile or to an empty allowlist — when the explicit selection
+// cannot be honored. The remaining step-2 failures are pinned with their
+// exact strings too: a selection with no configured file, and one against
+// the legacy flat shape, which declares no profiles at all. Every case runs
+// against a DataDir holding no database, so the pinned validation order
+// (allowlist resolution before path resolution) shows up as the selection
+// error, not the absent-database error.
+func TestNew_UnknownProfileFailsNamingAlternatives(t *testing.T) {
+	t.Run("unknown name lists the available profiles sorted", func(t *testing.T) {
+		path := writeAccessConfigFile(t, []byte(`{"profiles": {"researcher": {"conversations": ["C06BRAVO"]}, "herdr": {"conversations": ["C06ALPHA"]}}}`))
+
+		_, err := New(Options{
+			Config: config.ServerConfig{
+				DataDir:         t.TempDir(),
+				MCPAccessConfig: path,
+			},
+			Profile: "missing",
+		})
+		if err == nil {
+			t.Fatalf("New() succeeded on the unknown profile, want the selection refused")
+		}
+		want := fmt.Sprintf("select profile: unknown profile %q in access config %q (available profiles: herdr, researcher)", "missing", path)
+		if err.Error() != want {
+			t.Errorf("New() error = %q, want exactly %q", err.Error(), want)
+		}
+	})
+
+	t.Run("empty profiles object declares no profiles", func(t *testing.T) {
+		path := writeAccessConfigFile(t, []byte(`{"profiles": {}}`))
+
+		_, err := New(Options{
+			Config: config.ServerConfig{
+				DataDir:         t.TempDir(),
+				MCPAccessConfig: path,
+			},
+			Profile: "herdr",
+		})
+		if err == nil {
+			t.Fatalf("New() succeeded on the profile an empty map cannot declare, want the selection refused")
+		}
+		want := fmt.Sprintf("select profile: unknown profile %q: access config %q declares no profiles", "herdr", path)
+		if err.Error() != want {
+			t.Errorf("New() error = %q, want exactly %q", err.Error(), want)
+		}
+	})
+
+	t.Run("profile selection with no configured file", func(t *testing.T) {
+		_, err := New(Options{
+			Config:  config.ServerConfig{DataDir: t.TempDir()},
+			Profile: "herdr",
+		})
+		if err == nil {
+			t.Fatalf("New() succeeded on the profile selection with no file, want the selection refused")
+		}
+		want := fmt.Sprintf("select profile %q: no access-config file is configured — set server.mcpAccessConfig to a profiles map or drop --profile", "herdr")
+		if err.Error() != want {
+			t.Errorf("New() error = %q, want exactly %q", err.Error(), want)
+		}
+	})
+
+	t.Run("profile selection against the legacy flat shape", func(t *testing.T) {
+		path := writeAccessConfigFile(t, []byte(`{"conversations": ["C06ALPHA"]}`))
+
+		_, err := New(Options{
+			Config: config.ServerConfig{
+				DataDir:         t.TempDir(),
+				MCPAccessConfig: path,
+			},
+			Profile: "herdr",
+		})
+		if err == nil {
+			t.Fatalf("New() succeeded on the profile selection against the legacy shape, want the selection refused")
+		}
+		want := fmt.Sprintf("select profile %q: access config %q is the legacy flat shape and declares no profiles — migrate the file to the profiles shape or drop --profile", "herdr", path)
+		if err.Error() != want {
+			t.Errorf("New() error = %q, want exactly %q", err.Error(), want)
+		}
+	})
+}
+
+// TestNew_NoProfileWithNewShapeFileIsFailClosedWithWarning pins FR-002 step
+// 5 and the MODIFIED FR-003 scenario: a new-shape profile map with no
+// --profile and no --allowlist resolves to the empty fail-closed allowlist —
+// valid, every content query succeeds with zero rows — and the resolution
+// warns on the Options.Warn sink with the exact string it emits, naming the
+// file and that no profile was selected. The server never picks a profile
+// automatically and never merges profiles; the empty profiles object is the
+// same step with its own names-no-profiles wording.
+func TestNew_NoProfileWithNewShapeFileIsFailClosedWithWarning(t *testing.T) {
+	fixture := SeedFixtureDB(t)
+
+	t.Run("profiles declared, none selected", func(t *testing.T) {
+		path := writeAccessConfigFile(t, []byte(`{"profiles": {"herdr": {"conversations": ["`+fixture.ConvA+`"]}, "researcher": {"conversations": ["`+fixture.ConvB+`"]}}}`))
+		var warn bytes.Buffer
+
+		server, err := New(Options{
+			Config: config.ServerConfig{
+				DataDir:         filepath.Dir(fixture.DBPath),
+				MCPAccessConfig: path,
+			},
+			Warn: &warn,
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v, want nil (the empty allowlist is the valid fail-closed declaration)", err)
+		}
+		defer func() {
+			if err := server.Close(); err != nil {
+				t.Errorf("server.Close() error = %v, want nil", err)
+			}
+		}()
+
+		conversations, err := server.View().ListConversations()
+		if err != nil {
+			t.Fatalf("View().ListConversations() error = %v, want nil (fail-closed, not loud)", err)
+		}
+		if len(conversations) != 0 {
+			t.Errorf("View().ListConversations() = %v, want zero rows (no profile was selected)", conversationIDs(conversations))
+		}
+		if got := server.Profile(); got != "" {
+			t.Errorf("server.Profile() = %q, want empty (no profile was pinned)", got)
+		}
+		want := fmt.Sprintf("serve: no --profile selected for access config %q; serving an empty fail-closed allowlist (available profiles: herdr, researcher)\n", path)
+		if warn.String() != want {
+			t.Errorf("warnings = %q, want exactly %q", warn.String(), want)
+		}
+	})
+
+	t.Run("empty profiles object", func(t *testing.T) {
+		path := writeAccessConfigFile(t, []byte(`{"profiles": {}}`))
+		var warn bytes.Buffer
+
+		server, err := New(Options{
+			Config: config.ServerConfig{
+				DataDir:         filepath.Dir(fixture.DBPath),
+				MCPAccessConfig: path,
+			},
+			Warn: &warn,
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v, want nil (an empty profiles object is valid)", err)
+		}
+		defer func() {
+			if err := server.Close(); err != nil {
+				t.Errorf("server.Close() error = %v, want nil", err)
+			}
+		}()
+
+		conversations, err := server.View().ListConversations()
+		if err != nil {
+			t.Fatalf("View().ListConversations() error = %v, want nil", err)
+		}
+		if len(conversations) != 0 {
+			t.Errorf("View().ListConversations() = %v, want zero rows", conversationIDs(conversations))
+		}
+		want := fmt.Sprintf("serve: no --profile selected and access config %q declares no profiles; serving an empty fail-closed allowlist\n", path)
+		if warn.String() != want {
+			t.Errorf("warnings = %q, want exactly %q", warn.String(), want)
+		}
+	})
+}
+
+// TestNew_AllowlistFlagOverridesProfileWithWarning pins FR-002's both-flags
+// rule through New: when --allowlist and --profile are both set the flag
+// wins per step 1, the View carries the flag's IDs rather than the
+// profile's, the server pins the --allowlist provenance marker as its
+// profile (the value mcp-profiles-FR-004 fixes for the audit line), and the
+// resolution emits the ignored-profile warning with its exact string. Step 1
+// means the access-config file is not consulted at all — the second subtest
+// points MCPAccessConfig at a path that does not exist and startup still
+// succeeds, because precedence means the file is not read, not read and
+// ignored.
+func TestNew_AllowlistFlagOverridesProfileWithWarning(t *testing.T) {
+	fixture := SeedFixtureDB(t)
+
+	t.Run("flag wins over the profile", func(t *testing.T) {
+		path := writeAccessConfigFile(t, []byte(`{"profiles": {"herdr": {"conversations": ["`+fixture.ConvA+`"]}}}`))
+		var warn bytes.Buffer
+
+		server, err := New(Options{
+			Config: config.ServerConfig{
+				DataDir:         filepath.Dir(fixture.DBPath),
+				MCPAccessConfig: path,
+			},
+			Profile:       "herdr",
+			AllowlistFlag: fixture.ConvB,
+			Warn:          &warn,
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v, want nil (the flag overrides the profile)", err)
+		}
+		defer func() {
+			if err := server.Close(); err != nil {
+				t.Errorf("server.Close() error = %v, want nil", err)
+			}
+		}()
+
+		conversations, err := server.View().ListConversations()
+		if err != nil {
+			t.Fatalf("View().ListConversations() error = %v, want nil", err)
+		}
+		if got := conversationIDs(conversations); strings.Join(got, ",") != fixture.ConvB {
+			t.Errorf("View().ListConversations() = %v, want exactly [%s] (the flag's allowlist, not the profile's)", got, fixture.ConvB)
+		}
+		if got := server.Profile(); got != "--allowlist" {
+			t.Errorf("server.Profile() = %q, want the %q provenance marker the flag pins", got, "--allowlist")
+		}
+		wantWarning := fmt.Sprintf("serve: --profile %q ignored because --allowlist overrides it\n", "herdr")
+		if warn.String() != wantWarning {
+			t.Errorf("warnings = %q, want exactly %q", warn.String(), wantWarning)
+		}
+	})
+
+	t.Run("the access-config file is not read", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "absent-profiles.json")
+		var warn bytes.Buffer
+
+		server, err := New(Options{
+			Config: config.ServerConfig{
+				DataDir:         filepath.Dir(fixture.DBPath),
+				MCPAccessConfig: missing,
+			},
+			Profile:       "herdr",
+			AllowlistFlag: fixture.ConvB,
+			Warn:          &warn,
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v, want nil (step 1 does not read the access-config file)", err)
+		}
+		defer func() {
+			if err := server.Close(); err != nil {
+				t.Errorf("server.Close() error = %v, want nil", err)
+			}
+		}()
+
+		conversations, err := server.View().ListConversations()
+		if err != nil {
+			t.Fatalf("View().ListConversations() error = %v, want nil", err)
+		}
+		if got := conversationIDs(conversations); strings.Join(got, ",") != fixture.ConvB {
+			t.Errorf("View().ListConversations() = %v, want exactly [%s] (the flag's allowlist)", got, fixture.ConvB)
+		}
+		wantWarning := fmt.Sprintf("serve: --profile %q ignored because --allowlist overrides it\n", "herdr")
+		if warn.String() != wantWarning {
+			t.Errorf("warnings = %q, want exactly %q", warn.String(), wantWarning)
+		}
+	})
+}
+
+// TestNew_EmptyProfileArrayIsFailClosed pins FR-002's explicit-empty rule:
+// an empty conversations array for the selected profile is the valid
+// fail-closed declaration for that server process — the server starts and
+// every content query succeeds with zero rows — and, unlike the
+// unselected-map step 5, the resolution owes no warning: the operator's
+// explicit selection was honored exactly as written.
+func TestNew_EmptyProfileArrayIsFailClosed(t *testing.T) {
+	fixture := SeedFixtureDB(t)
+	path := writeAccessConfigFile(t, []byte(`{"profiles": {"empty": {"conversations": []}}}`))
+	var warn bytes.Buffer
+
+	server, err := New(Options{
+		Config: config.ServerConfig{
+			DataDir:         filepath.Dir(fixture.DBPath),
+			MCPAccessConfig: path,
+		},
+		Profile: "empty",
+		Warn:    &warn,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil (an explicitly empty profile is the valid fail-closed declaration)", err)
+	}
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("server.Close() error = %v, want nil", err)
+		}
+	}()
+
+	if got := server.Profile(); got != "empty" {
+		t.Errorf("server.Profile() = %q, want the selected profile name %q", got, "empty")
+	}
+	if warn.Len() != 0 {
+		t.Errorf("resolution warnings = %q, want none (the explicit selection was honored)", warn.String())
+	}
+	conversations, err := server.View().ListConversations()
+	if err != nil {
+		t.Fatalf("View().ListConversations() error = %v, want nil (fail-closed, not loud)", err)
+	}
+	if len(conversations) != 0 {
+		t.Errorf("View().ListConversations() = %v, want zero rows (nothing is authorized)", conversationIDs(conversations))
+	}
+}
+
+// TestServer_ProfileImmutableAcrossCalls pins mcp-profiles-FR-003's two
+// scenarios at the Server surface: a tool argument naming a conversation
+// outside the allowlist returns zero results — indistinguishable from a
+// conversation that does not exist, handled by the View predicate rather
+// than an error — and never widens the allowlist, and two successive queries
+// run through the same View allowlist with the same pinned profile string
+// (the value every audit line reads for the invocation).
+func TestServer_ProfileImmutableAcrossCalls(t *testing.T) {
+	fixture := SeedFixtureDB(t)
+	path := writeAccessConfigFile(t, []byte(`{"profiles": {"herdr": {"conversations": ["`+fixture.ConvA+`"]}, "researcher": {"conversations": ["`+fixture.ConvB+`"]}}}`))
+
+	server, err := New(Options{
+		Config: config.ServerConfig{
+			DataDir:         filepath.Dir(fixture.DBPath),
+			MCPAccessConfig: path,
+		},
+		Profile: "herdr",
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("server.Close() error = %v, want nil", err)
+		}
+	}()
+	pinned := server.Profile()
+
+	// First call: a conversation filter outside the allowlist returns zero
+	// rows without error — the same result a nonexistent conversation gives,
+	// so "not allowed" is indistinguishable from "not found".
+	disallowed, err := server.View().Search(fixture.TermPlain, store.SearchOptions{ConversationID: fixture.ConvB})
+	if err != nil {
+		t.Fatalf("Search scoped to the disallowed %s error = %v, want nil (the View predicate returns zero rows, not an error)", fixture.ConvB, err)
+	}
+	nonexistent, err := server.View().Search(fixture.TermPlain, store.SearchOptions{ConversationID: "C06NOSUCH"})
+	if err != nil {
+		t.Fatalf("Search scoped to a nonexistent conversation error = %v, want nil", err)
+	}
+	if len(disallowed) != 0 || len(nonexistent) != 0 {
+		t.Errorf("search through the herdr view = (%d disallowed, %d nonexistent hits), want (0, 0) — indistinguishable", len(disallowed), len(nonexistent))
+	}
+
+	// Second call: the same View allowlist and the same profile string.
+	conversations, err := server.View().ListConversations()
+	if err != nil {
+		t.Fatalf("View().ListConversations() error = %v, want nil", err)
+	}
+	if got := conversationIDs(conversations); strings.Join(got, ",") != fixture.ConvA {
+		t.Errorf("View().ListConversations() = %v, want exactly [%s] (the allowlist did not change)", got, fixture.ConvA)
+	}
+	hits, err := server.View().Search(fixture.TermPlain, store.SearchOptions{})
+	if err != nil {
+		t.Fatalf("View().Search(%q) error = %v, want nil", fixture.TermPlain, err)
+	}
+	if len(hits) != 3 {
+		t.Errorf("View().Search(%q) = %d hits, want 3 (the TermPlain distribution inside %s, unwidened)", fixture.TermPlain, len(hits), fixture.ConvA)
+	}
+	if got := server.Profile(); got != pinned || got != "herdr" {
+		t.Errorf("server.Profile() = %q after the calls, want the pinned %q", got, pinned)
+	}
+}
+
+// TestServer_ConcurrentPerProfileServers pins mcp-server-FR-009's concurrent
+// scenario in-process: two servers over the same slack.db — one per profile,
+// the store's read-only open permitting concurrent readers — each hold their
+// own View and see only their own conversations while both are queried
+// simultaneously. The parallel readers run under -race (TC-005); failures
+// are reported with t.Errorf, which is safe from non-test goroutines, never
+// t.Fatalf.
+func TestServer_ConcurrentPerProfileServers(t *testing.T) {
+	fixture := SeedFixtureDB(t)
+	path := writeAccessConfigFile(t, []byte(`{"profiles": {"herdr": {"conversations": ["`+fixture.ConvA+`"]}, "researcher": {"conversations": ["`+fixture.ConvB+`"]}}}`))
+
+	herdr, err := New(Options{
+		Config: config.ServerConfig{
+			DataDir:         filepath.Dir(fixture.DBPath),
+			MCPAccessConfig: path,
+		},
+		Profile: "herdr",
+	})
+	if err != nil {
+		t.Fatalf("New() for herdr error = %v, want nil", err)
+	}
+	defer func() {
+		if err := herdr.Close(); err != nil {
+			t.Errorf("herdr.Close() error = %v, want nil", err)
+		}
+	}()
+	researcher, err := New(Options{
+		Config: config.ServerConfig{
+			DataDir:         filepath.Dir(fixture.DBPath),
+			MCPAccessConfig: path,
+		},
+		Profile: "researcher",
+	})
+	if err != nil {
+		t.Fatalf("New() for researcher error = %v, want nil", err)
+	}
+	defer func() {
+		if err := researcher.Close(); err != nil {
+			t.Errorf("researcher.Close() error = %v, want nil", err)
+		}
+	}()
+
+	if herdr.View() == researcher.View() {
+		t.Errorf("the two profile servers share one View, want each to hold its own")
+	}
+
+	const readers = 4
+	const rounds = 25
+	var wg sync.WaitGroup
+	hammer := func(s *Server, wantConversation string, wantHits int, wantProfile string) {
+		defer wg.Done()
+		for round := 0; round < rounds; round++ {
+			conversations, err := s.View().ListConversations()
+			if err != nil {
+				t.Errorf("concurrent listing through profile %s error = %v, want nil", wantProfile, err)
+				return
+			}
+			if got := conversationIDs(conversations); strings.Join(got, ",") != wantConversation {
+				t.Errorf("concurrent listing through profile %s = %v, want exactly [%s]", wantProfile, got, wantConversation)
+				return
+			}
+			hits, err := s.View().Search(fixture.TermPlain, store.SearchOptions{})
+			if err != nil {
+				t.Errorf("concurrent search through profile %s error = %v, want nil", wantProfile, err)
+				return
+			}
+			if len(hits) != wantHits {
+				t.Errorf("concurrent search through profile %s = %d hits, want %d", wantProfile, len(hits), wantHits)
+				return
+			}
+			for _, hit := range hits {
+				if hit.ConversationID != wantConversation {
+					t.Errorf("concurrent search through profile %s hit conversation %s, want %s", wantProfile, hit.ConversationID, wantConversation)
+					return
+				}
+			}
+			if got := s.Profile(); got != wantProfile {
+				t.Errorf("concurrent profile = %q, want %q", got, wantProfile)
+				return
+			}
+		}
+	}
+	for i := 0; i < readers; i++ {
+		wg.Add(2)
+		go hammer(herdr, fixture.ConvA, 3, "herdr")
+		go hammer(researcher, fixture.ConvB, 1, "researcher")
+	}
+	wg.Wait()
+}
+
+// TestNew_LegacyFlatFileStillConstructsWithDeprecationWarning pins FR-002
+// step 3 and mcp-profiles-FR-001's legacy scenario through New: a legacy
+// flat file with no --profile and no --allowlist still supplies the
+// allowlist — #30's backward-compat commitment — with the whole flat array
+// reaching the View, no profile name pinned, and the deprecation warning
+// emitted on the Warn sink with its exact string, advising migration to the
+// profiles shape.
+func TestNew_LegacyFlatFileStillConstructsWithDeprecationWarning(t *testing.T) {
+	fixture := SeedFixtureDB(t)
+	path := writeAccessConfigFile(t, []byte(`{"conversations": ["`+fixture.ConvA+`", "`+fixture.ConvB+`"]}`))
+	var warn bytes.Buffer
+
+	server, err := New(Options{
+		Config: config.ServerConfig{
+			DataDir:         filepath.Dir(fixture.DBPath),
+			MCPAccessConfig: path,
+		},
+		Warn: &warn,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil (the legacy flat shape still supplies the allowlist)", err)
+	}
+	defer func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("server.Close() error = %v, want nil", err)
+		}
+	}()
+
+	conversations, err := server.View().ListConversations()
+	if err != nil {
+		t.Fatalf("View().ListConversations() error = %v, want nil", err)
+	}
+	want := []string{fixture.ConvA, fixture.ConvB} // eng, ops: the store's name-then-id order
+	if got := conversationIDs(conversations); strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("View().ListConversations() = %v, want %v (the whole flat array reaches the View)", got, want)
+	}
+	if got := server.Profile(); got != "" {
+		t.Errorf("server.Profile() = %q, want empty (the legacy step pins no profile name)", got)
+	}
+	wantWarning := fmt.Sprintf("serve: access config %q is the deprecated legacy flat shape; serving its conversations array as the allowlist — migrate the file to the profiles shape\n", path)
+	if warn.String() != wantWarning {
+		t.Errorf("warnings = %q, want exactly %q", warn.String(), wantWarning)
+	}
+}
+
+// TestNew_CredentialKeyStillRejectedWithProfileConfigured pins
+// mcp-server-FR-010's restatement at the New boundary: the FR-002 credential
+// rejection holds unchanged beside the new profile surface — a
+// credential-bearing unknown settings key fails startup naming the key, and
+// it fails before the profile resolution, so the error is the credential
+// error even when the profile selection itself could not resolve (an
+// unknown name), proving the profile surface introduced no ordering weaken
+// and no new credential path.
+func TestNew_CredentialKeyStillRejectedWithProfileConfigured(t *testing.T) {
+	path := writeAccessConfigFile(t, []byte(`{"profiles": {"herdr": {"conversations": ["C06ALPHA"]}}}`))
+
+	_, err := New(Options{
+		Config: config.ServerConfig{
+			DataDir:         t.TempDir(),
+			MCPAccessConfig: path,
+		},
+		Profile:             "does-not-exist",
+		UnknownSettingsKeys: []string{"slackBotToken"},
+	})
+	if err == nil {
+		t.Fatalf("New() accepted slackBotToken beside the profile config, want the credential field rejected")
+	}
+	want := fmt.Sprintf("validate server configuration: settings key %q carries credential material (%q); get-out serve must not run in a configuration that carries Slack credentials — remove the key from settings.json", "slackBotToken", "token")
+	if err.Error() != want {
+		t.Errorf("New() error = %q, want exactly %q", err.Error(), want)
 	}
 }

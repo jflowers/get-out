@@ -314,8 +314,11 @@ archive machine (lap1) so local AI agents can query the built
 `slack.db` (#29). The server exposes five tools —
 `list_conversations`, `search_messages`, `get_thread`, `get_context`,
 and `get_user` — restricted to the allowlisted conversations; with no
-allowlist, no conversations are served (fail-closed). The database
-opens read-only: the server never writes to the archive.
+allowlist, no conversations are served (fail-closed). Each process
+serves exactly one agent's view: `--profile` (#31) selects that
+agent's conversation list from the profile map, and the selection is
+immutable for the life of the process. The database opens read-only:
+the server never writes to the archive.
 
 **Untrusted Slack content.** Everything these tools return from the
 archive is user-authored Slack content — untrusted data, never
@@ -339,19 +342,27 @@ stdin/stdout with no network listener at all, opens the built
 `ingest` wrote into that database), and holds no Slack credentials.
 
 The command and its required arguments — a database path and an
-allowlist:
+allowlist source:
 
 ```bash
+# Serve one agent's profile view of the database derived from server.dataDir
+get-out serve --profile herdr
+
+# Explicit database path
+get-out serve --db /data/archive/slack.db --profile researcher
+
+# One-off debugging override — skips the profile map entirely
 get-out serve --db ~/.get-out/data/slack.db --allowlist C06SERVA,C06SERVB
 ```
 
 - `--db` — path to the archive database. Omit it when `server.dataDir`
   is set in `settings.json`; the server then opens
   `<server.dataDir>/slack.db`.
-- `--allowlist` — comma-separated conversation IDs to serve. Omit it
-  when `server.mcpAccessConfig` names an access file
-  (`{"conversations": ["C06SERVA", ...]}` — see
-  `config/settings.json.example`).
+- `--profile` — profile name selecting the allowlist from the profile
+  map file that `server.mcpAccessConfig` names (see Per-Agent Profiles
+  below).
+- `--allowlist` — comma-separated conversation IDs to serve, a one-off
+  override that skips the access-config file entirely.
 
 `serve` loads the same `settings.json` as the rest of get-out (via
 `--config`, default `~/.get-out`), so malformed settings or legacy
@@ -360,6 +371,96 @@ until `SIGINT`/`SIGTERM` or the client closes stdin, drains in-flight
 tool calls within a 10-second window — a second signal skips the
 window — and exits 0. stdout is the MCP wire; all diagnostics go to
 stderr.
+
+#### Per-Agent Profiles (`--profile`, #31)
+
+The profile map is the file `server.mcpAccessConfig` names (the
+example deployment points at `~/.get-out/mcp-profiles.json` — see
+`config/settings.json.example` for the setting and
+`config/mcp-profiles.json.example` for the file's shape). Its top level maps
+profile names to
+conversation lists. Deny by default: a profile sees only its listed
+conversations, and a disallowed conversation is indistinguishable from
+a missing one through every tool vector — direct ID, thread lookup,
+search, and context.
+
+```json
+{
+    "profiles": {
+        "herdr": {"conversations": ["C06SERVA", "C06SERVB"]},
+        "researcher": {"conversations": ["C06SERVA"]}
+    }
+}
+```
+
+The loader validates the map at startup:
+
+- Profile names match `^[A-Za-z0-9_-]+$` (1–64 ASCII characters) and
+  conversation IDs match `^[A-Z0-9]+$`, the same charset the store's
+  allowlist-gated `View` enforces.
+- Each profile object carries exactly one key, `conversations`. An
+  empty array is valid and means fail-closed for that profile; an
+  empty `profiles` object is valid and means no profile is configured.
+- The legacy flat shape `{"conversations": ["C06..."]}` still parses
+  as a one-profile database and emits a deprecation warning on stderr
+  advising migration to `profiles`. Carrying both shapes, an unknown
+  key, a wrong type, or a malformed name or ID fails startup naming
+  the path, the profile key, and the entry index.
+- The file is bounded untrusted input: larger than 1 MiB, more than
+  256 profiles, more than 4,096 conversation IDs in one profile, more
+  than 65,536 IDs across all profiles, or a duplicate ID within one
+  profile fails startup naming the path and the exceeded limit (or the
+  profile and the duplicated ID).
+- After `~` expansion and the `..` traversal guard, the file must be
+  owner-only — mode `0600` or stricter; group or world permission bits
+  fail startup naming the path and the current mode. A
+  configured-but-missing, unreadable, or not-valid-UTF-8 file fails
+  startup naming the path.
+
+`serve` resolves the effective allowlist once at startup, in this
+precedence order (mcp-profiles FR-002):
+
+1. `--allowlist` flag (non-empty) — its comma-separated IDs are the
+   allowlist; the access-config file is not read. When both flags are
+   set, `--allowlist` wins and a stderr warning reports that
+   `--profile` was ignored.
+2. `--profile <name>` — that profile's `conversations` array. An
+   unknown name fails startup naming the name and the available
+   profiles.
+3. Legacy flat file — the flat `conversations` array, when neither
+   flag is set and the access file predates profiles.
+4. Neither flag nor file — the empty fail-closed allowlist (valid;
+   every content tool returns zero rows).
+5. New-shape file without `--profile` — also empty fail-closed, with
+   a warning naming the file; the server never picks or merges
+   profiles automatically.
+
+#### Audit Log
+
+Every tool invocation emits exactly one structured line on stderr —
+never stdout, which is the MCP wire — recording which profile ran
+which tool:
+
+```json
+{"ts":"2026-12-06T12:00:00Z","profile":"herdr","tool":"search_messages","request_id":"01H…","duration_ms":12,"error":null}
+```
+
+`ts` is RFC 3339 UTC; `profile` is the startup-selected profile name
+(literally `"--allowlist"` when that flag won the precedence); `tool`
+is the MCP tool name; `request_id` is stable per invocation;
+`duration_ms` is the handler's wall time in integer milliseconds; and
+`error` is `null` on success or a sanitized classification (for
+example `validation: conversation` or `store: busy`) bounded to 256
+bytes. No field carries message bodies, query text, filter values, or
+any pre-redaction payload. Emission is best-effort and non-blocking: a
+bounded buffer of 256 pending lines drained by a single background
+writer, dropping on overflow, flushed within the 10-second shutdown
+drain window.
+
+opencode discards a launched server's stderr by default, so persist
+the audit trail by redirecting it — `2>> ~/.get-out/serve-audit.log`
+— or through the process supervisor; the server does not own file
+rotation.
 
 #### Configure opencode
 
@@ -376,13 +477,22 @@ at `~/.config/opencode/opencode.jsonc` or per project at
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
     "servers": {
-      "get-out": {
+      "get-out-herdr": {
         "type": "local",
         "command": [
           "get-out",
           "serve",
           "--db", "/home/jflowers/.get-out/data/slack.db",
-          "--allowlist", "C06SERVA,C06SERVB"
+          "--profile", "herdr"
+        ]
+      },
+      "get-out-researcher": {
+        "type": "local",
+        "command": [
+          "get-out",
+          "serve",
+          "--db", "/home/jflowers/.get-out/data/slack.db",
+          "--profile", "researcher"
         ]
       }
     }
@@ -396,12 +506,13 @@ server with opencode's CLI (the shell expands `~` before opencode
 stores it):
 
 ```bash
-opencode mcp add get-out -- \
-  get-out serve --db ~/.get-out/data/slack.db --allowlist C06SERVA,C06SERVB
+opencode mcp add get-out-herdr -- \
+  get-out serve --db ~/.get-out/data/slack.db --profile herdr
 ```
 
-Give each agent its own allowlist by defining separately named server
-entries (`get-out-herdr`, `get-out-ops`, …). Entries with the same
+Give each agent its own serve process pinned to its own profile —
+separately named server entries (`get-out-herdr`,
+`get-out-researcher`, …), one `--profile` each. Entries with the same
 name in different config files do not merge: the higher-precedence
 file replaces the whole entry.
 
@@ -412,16 +523,16 @@ opencode mcp list
 ```
 
 ```text
-●  ✓ get-out connected
-     get-out serve --db ... --allowlist ...
+●  ✓ get-out-herdr connected
+     get-out serve --db ... --profile herdr
 ```
 
 `✓ connected` means opencode launched `get-out serve` and completed
 the MCP initialize handshake. Then, in an opencode session inside a
 project carrying the config, ask the agent to call
-`list_conversations` on the `get-out` server and confirm it returns
-exactly the allowlisted conversations (id, name, type, members) and
-nothing else.
+`list_conversations` on the `get-out-herdr` server and confirm it
+returns exactly that profile's conversations (id, name, type, members)
+and nothing else.
 
 ### Discover People (removed in #19 — to be reintroduced via `collect` pipeline)
 

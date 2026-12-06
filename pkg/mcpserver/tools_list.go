@@ -102,7 +102,9 @@ type presentedConversation struct {
 // rows without error, and the output normalizes that to an empty array.
 // Store-layer failures (closed database, I/O) surface as tool errors
 // wrapping the store's reason with the tool name (mcp-tools FR-006) —
-// never a panic. The entry context check honors the dispatch contract
+// never a panic — and carrying the sanitized store audit class
+// (mcp-profiles FR-004) so the audit line never falls to the fixed
+// fallback. The entry context check honors the dispatch contract
 // transport.go's ToolHandler documents (errors returned because ctx was
 // cancelled name the operation); the single View query beneath it is not
 // context-interruptible because the View API takes no context, which the
@@ -112,11 +114,11 @@ type presentedConversation struct {
 // this handler ignores it.
 func handleListConversations(ctx context.Context, view *store.View, presenter *Presenter, req *mcp.CallToolRequest, in listConversationsInput) (*mcp.CallToolResult, listConversationsOutput, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, listConversationsOutput{}, fmt.Errorf("%s: %w", listConversationsToolName, err)
+		return nil, listConversationsOutput{}, withAuditClass(fmt.Errorf("%s: %w", listConversationsToolName, err), auditClassContextCancelled)
 	}
 	conversations, err := view.ListConversations()
 	if err != nil {
-		return nil, listConversationsOutput{}, fmt.Errorf("%s: %w", listConversationsToolName, err)
+		return nil, listConversationsOutput{}, withAuditClass(fmt.Errorf("%s: %w", listConversationsToolName, err), auditClassStoreQuery)
 	}
 	return nil, listConversationsOutput{Conversations: presentConversations(conversations)}, nil
 }

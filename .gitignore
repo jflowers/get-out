@@ -62,6 +62,7 @@ _old-go-code/
 config/people.json
 config/conversations.json
 config/settings.json
+config/mcp-profiles.json
 
 # Export metadata
 _metadata/

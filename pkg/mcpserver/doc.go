@@ -29,17 +29,21 @@
 // # Allowlist gating
 //
 // Reads go through a View constructed with an explicit allowlist of
-// conversation IDs, resolved from the access-config file named by
-// server.mcpAccessConfig or from the --allowlist flag (the flag
-// takes precedence). Every entry is validated against ^[A-Z0-9]+$
-// at startup; a malformed entry fails startup naming the entry and
-// where it came from. The gate fails closed: an empty allowlist is
-// valid and means every content tool succeeds with zero rows, and a
-// conversation outside the allowlist is indistinguishable from one
-// that does not exist. Per-agent allowlists are a deployment
-// concern — the agent's MCP config launches one server per agent
-// with that agent's list; the server itself holds one View for one
-// allowlist.
+// conversation IDs, resolved once at startup through the five-step
+// mcp-profiles precedence: the --allowlist flag, then the --profile
+// selection from the profile map in the access-config file named by
+// server.mcpAccessConfig, then the legacy flat conversations file, then
+// the empty fail-closed allowlist — with a new-shape file and no
+// --profile also resolving empty, with a warning naming the file. Every
+// entry is validated against ^[A-Z0-9]+$ at startup; a malformed entry
+// fails startup naming the entry and where it came from. The gate fails
+// closed: an empty allowlist is valid and means every content tool
+// succeeds with zero rows, and a conversation outside the allowlist is
+// indistinguishable from one that does not exist. The selected profile
+// is pinned for the process's life — the agent's MCP config launches
+// one server per agent with that agent's --profile, and the server
+// itself holds one View for one allowlist that no tool argument can
+// widen.
 //
 // # Untrusted Slack content
 //
