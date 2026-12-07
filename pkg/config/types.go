@@ -35,8 +35,11 @@ const DefaultServerDataDir = "~/.get-out/data"
 
 // DefaultServerIngestBind is the default bind address for the ingest HTTP
 // server, locked to loopback — remote exposure is intentionally out of
-// scope (CC-FR-002).
-const DefaultServerIngestBind = "127.0.0.1:8080"
+// scope (CC-FR-002). The port matches ingest.DefaultAddr and the port the
+// collector derives from collector.ingestEndpoint when no explicit port is
+// configured, so a fresh collector and server converge on 8765 without
+// extra configuration (ingest-server-paths FR-004).
+const DefaultServerIngestBind = "127.0.0.1:8765"
 
 // DefaultBuildDebounceInterval is the default post-ingest build debounce
 // window, as a Go duration string parsed by time.ParseDuration at the
@@ -102,7 +105,7 @@ type ServerConfig struct {
 	DataDir string `json:"dataDir,omitempty"`
 
 	// IngestBind is the bind address for the ingest HTTP server.
-	// Default: "127.0.0.1:8080". The host MUST be loopback (127.0.0.1,
+	// Default: "127.0.0.1:8765". The host MUST be loopback (127.0.0.1,
 	// localhost, or [::1]) and the port MUST be within 1-65535; the
 	// ingest server is intentionally never bound off-host.
 	IngestBind string `json:"ingestBind,omitempty"`

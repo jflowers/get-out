@@ -52,7 +52,7 @@ get-out/
 │   ├── push/                       # HTTP POST /ingest bare-array client with retries
 │   └── tunnel/                     # SSH local-forward manager: probe-or-spawn ssh -N -L
 ├── config/                         # Example configuration files (runtime files are gitignored)
-│   ├── settings.json.example       # settings.json shape: slackWorkspaceUrl, logLevel, ollama, collector, server, build sections
+│   ├── settings.json.example       # settings.json shape: slackWorkspaceUrl, logLevel, ollama, collector, server, build sections; server.dataDir/ingestBind feed the unified ingest/build/serve resolution chains
 │   ├── conversations.json.example  # conversations.json shape: collector scope (export:true entries drive get-out collect)
 │   ├── people.json.example         # people.json shape: user ID to name mappings
 │   └── mcp-profiles.json.example   # mcp-profiles.json shape: per-agent allowlist profile map (server.mcpAccessConfig)
@@ -110,13 +110,19 @@ go vet ./...
 ./get-out status --source collector     # or: --source server
 
 # Run the append-only ingest receiver on the server host (lap1)
-# Binds 127.0.0.1 only; the collector connects through an SSH tunnel
-./get-out ingest                       # defaults: 127.0.0.1:8765, archive at ~/.get-out
+# Binds 127.0.0.1 only; the collector connects through an SSH tunnel.
+# Loads settings.json at startup (missing file falls through; unreadable,
+# invalid JSON, or failed validation exits 3 naming the path). Archive
+# root: --archive-root flag > server.dataDir > GET_OUT_ARCHIVE_ROOT >
+# ~/.get-out (same resolver and guards as build). Bind: --addr >
+# server.ingestBind > 127.0.0.1:8765
+./get-out ingest                       # no server section: 127.0.0.1:8765, archive at ~/.get-out
 ./get-out ingest --archive-root ~/.get-out/data --metrics
 
 # Rebuild slack.db from the raw JSONL archive (full rebuild by default).
-# --raw-root/--db default under the archive root, which resolves as
-# settings server.dataDir > GET_OUT_ARCHIVE_ROOT > ~/.get-out
+# --raw-root/--db default under the archive root, resolved through the
+# same chain ingest uses (ingest adds an --archive-root flag layer in
+# front): settings server.dataDir > GET_OUT_ARCHIVE_ROOT > ~/.get-out
 ./get-out build
 ./get-out build --incremental
 ./get-out build --watch --watch-interval 5m
@@ -128,9 +134,11 @@ go vet ./...
 # Run the read-only MCP server on the server host: five tools over stdio
 # for local agents, launched by the agent's MCP client (opencode config).
 # stdout is the MCP wire; stderr carries diagnostics and the per-tool-call
-# audit log (persist it with 2>> redirection)
+# audit log (persist it with 2>> redirection). Database: --db flag >
+# <server.dataDir>/slack.db — the same dataDir ingest writes and build
+# rebuilds, so one settings.json converges all three server-role commands
 ./get-out serve --db ~/.get-out/data/slack.db --allowlist C06SERVA,C06SERVB
-./get-out serve --db ~/.get-out/data/slack.db --profile herdr   # --profile selects from mcp-profiles.json (server.mcpAccessConfig)
+./get-out serve --profile herdr   # no --db: opens <server.dataDir>/slack.db; --profile selects from mcp-profiles.json (server.mcpAccessConfig)
 ```
 
 ### Test
