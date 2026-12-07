@@ -88,6 +88,13 @@ func sanitizeUntrustedString(s string) string {
 // design decision 2 of this change: a narrow set of rendering-altering
 // codepoints is stable and auditable, while printable Unicode is neither.
 func isBlockedRune(r rune) bool {
+	return isBlockedControl(r) || isBlockedFormatRune(r)
+}
+
+// isBlockedControl reports whether r is one of the blocked ASCII
+// controls: 0x00-0x08, VT (0x0B), FF (0x0C), 0x0E-0x1F, and DEL. LF and
+// HT stay; CR is normalized before the blocklist pass.
+func isBlockedControl(r rune) bool {
 	switch {
 	case r <= 0x08: // 0x00-0x08
 		return true
@@ -95,18 +102,24 @@ func isBlockedRune(r rune) bool {
 		return true
 	case r >= 0x0E && r <= 0x1F: // 0x0E-0x1F
 		return true
-	case r == 0x7F: // DEL
-		return true
+	default:
+		return r == 0x7F // DEL
+	}
+}
+
+// isBlockedFormatRune reports whether r is one of the blocked
+// rendering-altering Unicode format characters: the bidi overrides and
+// isolates, the zero-width characters, and the BOM.
+func isBlockedFormatRune(r rune) bool {
+	switch {
 	case r >= 0x202A && r <= 0x202E: // bidi overrides LRE, RLE, PDF, LRO, RLO
 		return true
 	case r >= 0x2066 && r <= 0x2069: // bidi isolates LRI, RLI, FSI, PDI
 		return true
 	case r == 0x200B || r == 0x200C || r == 0x200D: // ZWSP, ZWNJ, ZWJ
 		return true
-	case r == 0xFEFF: // BOM / zero-width no-break space
-		return true
 	default:
-		return false
+		return r == 0xFEFF // BOM / zero-width no-break space
 	}
 }
 
