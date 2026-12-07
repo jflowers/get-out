@@ -651,61 +651,94 @@ func resolveDatabasePath(opts Options) (resolved, canonical string, err error) {
 		return "", "", err
 	}
 
-	derived := false
-	if opts.DBPath != "" {
-		dbFlag, err := expandHome(opts.DBPath)
-		if err != nil {
+	canonical, derived, err := canonicalDatabasePath(opts.DBPath, dataDir)
+	if err != nil {
+		return "", "", err
+	}
+
+	resolved, err = resolveRegularDatabaseFile(canonical)
+	if err != nil {
+		return "", "", err
+	}
+
+	if derived {
+		if err := requireInsideDataDir(dataDir, canonical, resolved); err != nil {
 			return "", "", err
+		}
+	}
+
+	return resolved, canonical, nil
+}
+
+// canonicalDatabasePath is steps 1 and 2 of resolveDatabasePath: the
+// canonical database path from the --db flag (home-expanded) or, without
+// one, <dataDir>/slack.db, with derived reporting the latter. A ".."
+// segment that survives canonicalization is refused before anything
+// touches the filesystem.
+func canonicalDatabasePath(dbPath, dataDir string) (canonical string, derived bool, err error) {
+	if dbPath != "" {
+		dbFlag, err := expandHome(dbPath)
+		if err != nil {
+			return "", false, err
 		}
 		canonical = filepath.Clean(dbFlag)
 	} else {
 		if dataDir == "" {
-			return "", "", errors.New("resolve database path: no --db flag and server.dataDir is empty; configure server.dataDir or pass --db")
+			return "", false, errors.New("resolve database path: no --db flag and server.dataDir is empty; configure server.dataDir or pass --db")
 		}
 		canonical = filepath.Clean(filepath.Join(dataDir, databaseFileName))
 		derived = true
 	}
 
 	if containsDotDot(canonical) {
-		return "", "", fmt.Errorf("resolve database path: database path %q contains a \"..\" segment after canonicalization", canonical)
+		return "", false, fmt.Errorf("resolve database path: database path %q contains a \"..\" segment after canonicalization", canonical)
 	}
+	return canonical, derived, nil
+}
 
+// resolveRegularDatabaseFile is steps 3 to 5 of resolveDatabasePath: it
+// refuses an absent database, resolves symlinks, and requires the
+// resolved path to be a regular file, returning that resolved path.
+func resolveRegularDatabaseFile(canonical string) (string, error) {
 	if _, statErr := os.Stat(canonical); statErr != nil {
 		if errors.Is(statErr, fs.ErrNotExist) {
-			return "", "", fmt.Errorf("database not found at %s: run get-out build to create it", canonical)
+			return "", fmt.Errorf("database not found at %s: run get-out build to create it", canonical)
 		}
-		return "", "", fmt.Errorf("open database %s: stat: %w", canonical, statErr)
+		return "", fmt.Errorf("open database %s: stat: %w", canonical, statErr)
 	}
 
 	resolved, evalErr := filepath.EvalSymlinks(canonical)
 	if evalErr != nil {
-		return "", "", fmt.Errorf("open database: resolve symlinks in database path %q: %w", canonical, evalErr)
+		return "", fmt.Errorf("open database: resolve symlinks in database path %q: %w", canonical, evalErr)
 	}
 
 	info, statErr := os.Stat(resolved)
 	if statErr != nil {
-		return "", "", fmt.Errorf("open database %s: stat resolved path: %w", resolved, statErr)
+		return "", fmt.Errorf("open database %s: stat resolved path: %w", resolved, statErr)
 	}
 	if !info.Mode().IsRegular() {
-		return "", "", fmt.Errorf("open database: resolved database path %s (requested %q) is not a regular file", resolved, canonical)
+		return "", fmt.Errorf("open database: resolved database path %s (requested %q) is not a regular file", resolved, canonical)
 	}
+	return resolved, nil
+}
 
-	if derived {
-		resolvedDataDir, evalErr := filepath.EvalSymlinks(dataDir)
-		if evalErr != nil {
-			return "", "", fmt.Errorf("open database: resolve symlinks in data directory %q: %w", dataDir, evalErr)
-		}
-		// A lexically-inside derived path can only leave the directory
-		// through symlink resolution, and filepath.Rel reports outside
-		// as a leading ".."; any Rel failure is treated the same way,
-		// fail closed, rather than adjudicated.
-		rel, relErr := filepath.Rel(resolvedDataDir, resolved)
-		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			return "", "", fmt.Errorf("open database: database path %q resolves to %s, outside the resolved data directory %s", canonical, resolved, resolvedDataDir)
-		}
+// requireInsideDataDir is step 6 of resolveDatabasePath: a path derived
+// from dataDir must still sit inside the resolved data directory after
+// symlink resolution.
+func requireInsideDataDir(dataDir, canonical, resolved string) error {
+	resolvedDataDir, evalErr := filepath.EvalSymlinks(dataDir)
+	if evalErr != nil {
+		return fmt.Errorf("open database: resolve symlinks in data directory %q: %w", dataDir, evalErr)
 	}
-
-	return resolved, canonical, nil
+	// A lexically-inside derived path can only leave the directory
+	// through symlink resolution, and filepath.Rel reports outside
+	// as a leading ".."; any Rel failure is treated the same way,
+	// fail closed, rather than adjudicated.
+	rel, relErr := filepath.Rel(resolvedDataDir, resolved)
+	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("open database: database path %q resolves to %s, outside the resolved data directory %s", canonical, resolved, resolvedDataDir)
+	}
+	return nil
 }
 
 // containsDotDot reports whether path still carries a ".." path element

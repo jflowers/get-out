@@ -12,6 +12,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -606,11 +607,15 @@ func auditRequestID(id jsonrpc.ID) string {
 		if len(v) <= 256 {
 			return v
 		}
-		bounded := v[:256]
-		for len(bounded) > 0 && bounded[len(bounded)-1]&0xC0 == 0x80 {
-			bounded = bounded[:len(bounded)-1]
+		// Cut where a rune starts: walk back while the byte at the cut is
+		// a continuation byte, so the kept prefix ends on a whole rune
+		// (stripping trailing continuation bytes alone would keep a
+		// dangling lead byte and emit invalid UTF-8).
+		cut := 256
+		for cut > 0 && !utf8.RuneStart(v[cut]) {
+			cut--
 		}
-		return bounded
+		return v[:cut]
 	case int64:
 		return strconv.FormatInt(v, 10)
 	default:
