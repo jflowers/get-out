@@ -15,7 +15,7 @@ builds:
       - -s -w -X main.version={{.Version}} -X main.commit={{.ShortCommit}} -X main.date={{.Date}}
 
 archives:
-  - format: tar.gz
+  - formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - README.md
@@ -42,22 +42,22 @@ changelog:
       order: 999
 
 homebrew_casks:
+  # jflowers/ship's go-release.yml publishes the cask: it sets every sha256
+  # from the final (post-signing) checksums.txt, audits it and pushes it to
+  # the tap. GoReleaser only renders it as a release asset.
   - name: get-out
     directory: Casks
     repository:
       owner: jflowers
       name: homebrew-tools
-      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     homepage: https://github.com/jflowers/get-out
     description: >-
-      Extract Slack messages (DMs, groups, channels) via Chrome DevTools and the Slack API — Phase 0 local archive (Drive removed in #19)
+      Archive Slack conversations locally and serve them to AI agents
     binaries:
       - get-out
     manpages:
       - man/get-out.1
-    skip_upload: auto
-    commit_msg_template: >-
-      Brew cask update for {{ .ProjectName }} version {{ .Tag }}
+    skip_upload: true
 
 release:
   github:
@@ -65,3 +65,5 @@ release:
     name: get-out
   prerelease: auto
   make_latest: true
+  extra_files:
+    - glob: dist/homebrew/Casks/get-out.rb
