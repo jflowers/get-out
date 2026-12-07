@@ -24,28 +24,24 @@ advisor:
   code:
     - divisor-adversary
     - divisor-architect
-    - divisor-curator
     - divisor-guard
     - divisor-sre
     - divisor-gaze-testing
   spec:
     - divisor-adversary
     - divisor-architect
-    - divisor-curator
     - divisor-guard
     - divisor-sre
     - divisor-gaze-testing
   triage:
     - divisor-adversary
     - divisor-architect
-    - divisor-curator
     - divisor-guard
     - divisor-sre
     - divisor-gaze-testing
   feedback:
     - divisor-adversary
     - divisor-architect
-    - divisor-curator
     - divisor-guard
     - divisor-sre
     - divisor-gaze-testing
