@@ -52,6 +52,15 @@ func stateTestNow() time.Time {
 	return time.Date(2026, 12, 5, 9, 30, 0, 123456789, time.UTC)
 }
 
+// stateTestEmbeddingsUpdatedAt is the fixed embedding-pass completion time
+// the embeddings sidecar tests inject — deliberately later than
+// stateTestNow so a round-trip cannot pass by confusing the embedding
+// pass's timestamp with the build's, and nanosecond-precise so round-trips
+// assert exact times rather than tolerances.
+func stateTestEmbeddingsUpdatedAt() time.Time {
+	return time.Date(2026, 12, 5, 9, 31, 15, 987654321, time.UTC)
+}
+
 // stateTestFiles returns a fresh two-entry fingerprint map — distinct
 // day-file paths and values — so round-trip assertions pin exact contents
 // (TC-009) and no test shares mutable state (CS-007).
@@ -249,6 +258,269 @@ func TestWriteBuildState_NilFilesWritesEmptyObject(t *testing.T) {
 	}
 }
 
+func TestWriteBuildState_EmbeddingsFieldsRoundTrip(t *testing.T) {
+	f := newStateFixture(t)
+	files := stateTestFiles()
+	updatedAt := stateTestEmbeddingsUpdatedAt()
+
+	// The partial-failure shape of 009 data-model §4: a model, dimension
+	// count, and normalization marker were attempted, at least one batch
+	// failed (here a lock-renewal failure carrying its content-free
+	// cause), and the embedding pass finished at its own timestamp —
+	// distinct from the build's completion time.
+	written, err := WriteBuildState(WriteBuildStateOptions{
+		DB:                      f.DBPath,
+		Mode:                    ModeIncremental,
+		Files:                   files,
+		Now:                     stateTestNow,
+		EmbeddingsModel:         "granite-embedding:30m",
+		EmbeddingsDimensions:    768,
+		EmbeddingsNormalization: "sanitize-v1",
+		EmbeddingsIncomplete:    true,
+		EmbeddingsError:         "renew build lock: lock expired",
+		EmbeddingsUpdatedAt:     &updatedAt,
+	})
+	if err != nil {
+		t.Fatalf("WriteBuildState(%s): %v", f.DBPath, err)
+	}
+	// The group passes through verbatim; only Version and LastBuildAt
+	// are stamped.
+	if written.EmbeddingsModel != "granite-embedding:30m" {
+		t.Errorf("written.EmbeddingsModel = %q, want %q", written.EmbeddingsModel, "granite-embedding:30m")
+	}
+	if written.EmbeddingsDimensions != 768 {
+		t.Errorf("written.EmbeddingsDimensions = %d, want 768", written.EmbeddingsDimensions)
+	}
+	if written.EmbeddingsNormalization != "sanitize-v1" {
+		t.Errorf("written.EmbeddingsNormalization = %q, want %q", written.EmbeddingsNormalization, "sanitize-v1")
+	}
+	if !written.EmbeddingsIncomplete {
+		t.Error("written.EmbeddingsIncomplete = false, want true")
+	}
+	if written.EmbeddingsError != "renew build lock: lock expired" {
+		t.Errorf("written.EmbeddingsError = %q, want %q", written.EmbeddingsError, "renew build lock: lock expired")
+	}
+	if written.EmbeddingsUpdatedAt == nil || !written.EmbeddingsUpdatedAt.Equal(updatedAt) {
+		t.Errorf("written.EmbeddingsUpdatedAt = %v, want %s", written.EmbeddingsUpdatedAt, updatedAt)
+	}
+
+	// The persisted document carries 009 data-model §4's keys. Which keys
+	// the failure shape records is the wire contract — the group is
+	// all-or-nothing — so it is asserted as presence on the decoded
+	// document; the values are asserted through the typed read-back below
+	// rather than byte-exact strings, so incidental serialization
+	// formatting (key ordering, RFC 3339 precision) cannot break the test
+	// (review-council finding 6).
+	raw, err := os.ReadFile(stateSidecarPath(f))
+	if err != nil {
+		t.Fatalf("read sidecar: %v", err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode sidecar document: %v", err)
+	}
+	for _, key := range []string{
+		"embeddings_model",
+		"embeddings_dimensions",
+		"embeddings_normalization",
+		"embeddings_incomplete",
+		"embeddings_error",
+		"embeddings_updated_at",
+	} {
+		if _, ok := doc[key]; !ok {
+			t.Errorf("persisted sidecar lacks %s; want the failure shape to record the whole embeddings group", key)
+		}
+	}
+
+	// Reading back returns the same group with exact values, and the
+	// rest of the sidecar is unaffected by it. The schema version stays
+	// 1: the embeddings fields are additive, never a version bump, and a
+	// sidecar carrying any other version decodes as unsupported — so a
+	// nil read is a failed decode, not a zero group.
+	read, err := ReadBuildState(ReadBuildStateOptions{DB: f.DBPath, Warn: io.Discard})
+	if err != nil {
+		t.Fatalf("ReadBuildState(%s): %v", f.DBPath, err)
+	}
+	if read == nil {
+		t.Fatalf("ReadBuildState(%s) returned no state; want the decoded sidecar", f.DBPath)
+	}
+	if read.Version != BuildStateVersion {
+		t.Errorf("read.Version = %d, want %d (the embeddings group is additive, never a version bump)", read.Version, BuildStateVersion)
+	}
+	if read.EmbeddingsModel != "granite-embedding:30m" {
+		t.Errorf("read.EmbeddingsModel = %q, want %q", read.EmbeddingsModel, "granite-embedding:30m")
+	}
+	if read.EmbeddingsDimensions != 768 {
+		t.Errorf("read.EmbeddingsDimensions = %d, want 768", read.EmbeddingsDimensions)
+	}
+	if read.EmbeddingsNormalization != "sanitize-v1" {
+		t.Errorf("read.EmbeddingsNormalization = %q, want %q", read.EmbeddingsNormalization, "sanitize-v1")
+	}
+	if !read.EmbeddingsIncomplete {
+		t.Error("read.EmbeddingsIncomplete = false, want true")
+	}
+	if read.EmbeddingsError != "renew build lock: lock expired" {
+		t.Errorf("read.EmbeddingsError = %q, want %q", read.EmbeddingsError, "renew build lock: lock expired")
+	}
+	if read.EmbeddingsUpdatedAt == nil || !read.EmbeddingsUpdatedAt.Equal(updatedAt) {
+		t.Errorf("read.EmbeddingsUpdatedAt = %v, want %s", read.EmbeddingsUpdatedAt, updatedAt)
+	}
+	assertStateFiles(t, read, files)
+}
+
+func TestWriteBuildState_EmbeddingsDisabledOmitsGroup(t *testing.T) {
+	f := newStateFixture(t)
+
+	// A build with embeddings disabled records no embeddings state (009
+	// data-model §4 state transitions: fields absent, existing vectors
+	// untouched): the zero-valued group plus omitempty persists none of
+	// the keys, keeping the exact pre-009 field set.
+	written, err := WriteBuildState(WriteBuildStateOptions{
+		DB: f.DBPath, Mode: ModeFull, Files: stateTestFiles(), Now: stateTestNow,
+	})
+	if err != nil {
+		t.Fatalf("WriteBuildState(%s): %v", f.DBPath, err)
+	}
+	// The returned state carries the zero-valued group the persisted
+	// document omits.
+	if written.EmbeddingsModel != "" {
+		t.Errorf("written.EmbeddingsModel = %q, want empty", written.EmbeddingsModel)
+	}
+	if written.EmbeddingsDimensions != 0 {
+		t.Errorf("written.EmbeddingsDimensions = %d, want 0", written.EmbeddingsDimensions)
+	}
+	if written.EmbeddingsNormalization != "" {
+		t.Errorf("written.EmbeddingsNormalization = %q, want empty", written.EmbeddingsNormalization)
+	}
+	if written.EmbeddingsIncomplete {
+		t.Error("written.EmbeddingsIncomplete = true, want false")
+	}
+	if written.EmbeddingsError != "" {
+		t.Errorf("written.EmbeddingsError = %q, want empty", written.EmbeddingsError)
+	}
+	if written.EmbeddingsUpdatedAt != nil {
+		t.Errorf("written.EmbeddingsUpdatedAt = %v, want nil", written.EmbeddingsUpdatedAt)
+	}
+	raw, err := os.ReadFile(stateSidecarPath(f))
+	if err != nil {
+		t.Fatalf("read sidecar: %v", err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode sidecar document: %v", err)
+	}
+	for _, key := range []string{
+		"embeddings_model",
+		"embeddings_dimensions",
+		"embeddings_normalization",
+		"embeddings_incomplete",
+		"embeddings_error",
+		"embeddings_updated_at",
+	} {
+		if _, ok := doc[key]; ok {
+			t.Errorf("persisted sidecar carries %s; want the key absent for a build that recorded no embeddings state", key)
+		}
+	}
+
+	// Reading that sidecar back yields the zero-valued group — the same
+	// decode a pre-009 sidecar produces.
+	read, err := ReadBuildState(ReadBuildStateOptions{DB: f.DBPath, Warn: io.Discard})
+	if err != nil {
+		t.Fatalf("ReadBuildState(%s): %v", f.DBPath, err)
+	}
+	if read.EmbeddingsModel != "" {
+		t.Errorf("read.EmbeddingsModel = %q, want empty", read.EmbeddingsModel)
+	}
+	if read.EmbeddingsDimensions != 0 {
+		t.Errorf("read.EmbeddingsDimensions = %d, want 0", read.EmbeddingsDimensions)
+	}
+	if read.EmbeddingsNormalization != "" {
+		t.Errorf("read.EmbeddingsNormalization = %q, want empty", read.EmbeddingsNormalization)
+	}
+	if read.EmbeddingsIncomplete {
+		t.Error("read.EmbeddingsIncomplete = true, want false")
+	}
+	if read.EmbeddingsError != "" {
+		t.Errorf("read.EmbeddingsError = %q, want empty", read.EmbeddingsError)
+	}
+	if read.EmbeddingsUpdatedAt != nil {
+		t.Errorf("read.EmbeddingsUpdatedAt = %v, want nil", read.EmbeddingsUpdatedAt)
+	}
+}
+
+func TestWriteBuildState_EmbeddingsSuccessOmitsFalseAndEmpty(t *testing.T) {
+	f := newStateFixture(t)
+	updatedAt := stateTestEmbeddingsUpdatedAt()
+
+	// The success shape of 009 data-model §4: model, dimensions,
+	// normalization marker, and updated_at are recorded while
+	// incomplete:false and error:"" are omitted by omitempty — and their
+	// absence decodes back to the explicit false and empty string.
+	written, err := WriteBuildState(WriteBuildStateOptions{
+		DB:                      f.DBPath,
+		Mode:                    ModeFull,
+		Files:                   stateTestFiles(),
+		Now:                     stateTestNow,
+		EmbeddingsModel:         "granite-embedding:30m",
+		EmbeddingsDimensions:    768,
+		EmbeddingsNormalization: "sanitize-v1",
+		EmbeddingsUpdatedAt:     &updatedAt,
+	})
+	if err != nil {
+		t.Fatalf("WriteBuildState(%s): %v", f.DBPath, err)
+	}
+	if written.EmbeddingsModel != "granite-embedding:30m" {
+		t.Errorf("written.EmbeddingsModel = %q, want %q", written.EmbeddingsModel, "granite-embedding:30m")
+	}
+	if written.EmbeddingsDimensions != 768 {
+		t.Errorf("written.EmbeddingsDimensions = %d, want 768", written.EmbeddingsDimensions)
+	}
+	if written.EmbeddingsNormalization != "sanitize-v1" {
+		t.Errorf("written.EmbeddingsNormalization = %q, want %q", written.EmbeddingsNormalization, "sanitize-v1")
+	}
+	if written.EmbeddingsIncomplete || written.EmbeddingsError != "" {
+		t.Errorf("written.EmbeddingsIncomplete = %t, written.EmbeddingsError = %q; want false and empty",
+			written.EmbeddingsIncomplete, written.EmbeddingsError)
+	}
+	if written.EmbeddingsUpdatedAt == nil || !written.EmbeddingsUpdatedAt.Equal(updatedAt) {
+		t.Errorf("written.EmbeddingsUpdatedAt = %v, want %s", written.EmbeddingsUpdatedAt, updatedAt)
+	}
+	raw, err := os.ReadFile(stateSidecarPath(f))
+	if err != nil {
+		t.Fatalf("read sidecar: %v", err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode sidecar document: %v", err)
+	}
+	for _, key := range []string{
+		"embeddings_model",
+		"embeddings_dimensions",
+		"embeddings_normalization",
+		"embeddings_updated_at",
+	} {
+		if _, ok := doc[key]; !ok {
+			t.Errorf("persisted sidecar lacks %s; want the success shape to record it", key)
+		}
+	}
+	for _, key := range []string{"embeddings_incomplete", "embeddings_error"} {
+		if _, ok := doc[key]; ok {
+			t.Errorf("persisted sidecar carries %s; want omitempty to drop the false and empty values", key)
+		}
+	}
+
+	read, err := ReadBuildState(ReadBuildStateOptions{DB: f.DBPath, Warn: io.Discard})
+	if err != nil {
+		t.Fatalf("ReadBuildState(%s): %v", f.DBPath, err)
+	}
+	if read.EmbeddingsIncomplete {
+		t.Error("read.EmbeddingsIncomplete = true, want the decoded false")
+	}
+	if read.EmbeddingsError != "" {
+		t.Errorf("read.EmbeddingsError = %q, want the decoded empty string", read.EmbeddingsError)
+	}
+}
+
 func TestWriteBuildState_ReplacesExistingSidecar(t *testing.T) {
 	f := newStateFixture(t)
 	first := stateTestFiles()
@@ -433,6 +705,64 @@ func TestWriteBuildState_RejectsInvalidOptions(t *testing.T) {
 	}
 	// Nothing was written beside the fixture's target.
 	assertAbsent(t, stateSidecarPath(f))
+}
+
+func TestReadBuildState_ToleratesPreEmbeddingsSidecar(t *testing.T) {
+	f := newStateFixture(t)
+
+	// A sidecar written before spec 009 added the embeddings group: the
+	// exact pre-009 version-1 shape, no embeddings keys. It decodes
+	// successfully — no fallback, no warning — with the embeddings group
+	// zero-valued, because the fields are optional with omitempty and
+	// the version is unchanged (009 data-model §4; research.md §5's
+	// verification).
+	sidecar := stateSidecarPath(f)
+	writeSidecarBytes(t, sidecar, `{"version":1,"last_build_at":"2026-12-05T09:30:00.123456789Z","mode":"full","files":{"T07OLD/C07OLD/2026/11/29.jsonl":{"mtime":1795946400000000123,"size":2048,"hash":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}}`)
+
+	var warnings strings.Builder
+	read, err := ReadBuildState(ReadBuildStateOptions{DB: f.DBPath, Warn: &warnings})
+	if err != nil {
+		t.Fatalf("ReadBuildState over a pre-embeddings sidecar: %v", err)
+	}
+	if read == nil {
+		t.Fatalf("ReadBuildState over a pre-embeddings sidecar returned nil; want the decoded state")
+	}
+	if warnings.Len() != 0 {
+		t.Errorf("reading a pre-embeddings sidecar warned: %s", warnings.String())
+	}
+	if read.Version != BuildStateVersion {
+		t.Errorf("read.Version = %d, want %d", read.Version, BuildStateVersion)
+	}
+	if read.Mode != ModeFull {
+		t.Errorf("read.Mode = %q, want %q", read.Mode, ModeFull)
+	}
+	assertStateFiles(t, read, map[string]FileFingerprint{
+		"T07OLD/C07OLD/2026/11/29.jsonl": {
+			ModTime: 1795946400000000123,
+			Size:    2048,
+			Hash:    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+		},
+	})
+	// The absent embeddings keys decode as the zero-valued group, which
+	// consumers interpret — never this layer.
+	if read.EmbeddingsModel != "" {
+		t.Errorf("read.EmbeddingsModel = %q, want the zero value", read.EmbeddingsModel)
+	}
+	if read.EmbeddingsDimensions != 0 {
+		t.Errorf("read.EmbeddingsDimensions = %d, want 0", read.EmbeddingsDimensions)
+	}
+	if read.EmbeddingsNormalization != "" {
+		t.Errorf("read.EmbeddingsNormalization = %q, want empty", read.EmbeddingsNormalization)
+	}
+	if read.EmbeddingsIncomplete {
+		t.Error("read.EmbeddingsIncomplete = true, want the zero value")
+	}
+	if read.EmbeddingsError != "" {
+		t.Errorf("read.EmbeddingsError = %q, want empty", read.EmbeddingsError)
+	}
+	if read.EmbeddingsUpdatedAt != nil {
+		t.Errorf("read.EmbeddingsUpdatedAt = %v, want nil", read.EmbeddingsUpdatedAt)
+	}
 }
 
 func TestReadBuildState_FallsBackToAbsent(t *testing.T) {

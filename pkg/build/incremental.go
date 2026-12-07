@@ -1,6 +1,7 @@
 package build
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -78,14 +79,41 @@ type IncrementalOptions struct {
 	// path, which has no per-file transaction granularity. Distinct from
 	// WalkOptions.OnFile, the walker's per-file observe callback.
 	OnApplyFile func(string)
+
+	// Embeddings configures the build's optional embedding pass (009
+	// FR-005, tasks T012/T030/T031). Nil or a nil Embedder means inert
+	// maintenance: changed day files' buckets are wiped of vectors — a
+	// rewritten file's edited or removed messages must not stay
+	// searchable — and the sidecar's embeddings group is marked
+	// incomplete so a later enabled build backfills the wiped rows, while
+	// an inert build with no changed files carries the group forward
+	// verbatim. When enabled, the pass runs after every changed file's
+	// messages have committed — never inside a messages transaction (009
+	// research §3): new day files embed their whole bucket, changed day
+	// files embed only the rows whose text actually changed (the
+	// per-message prior diff, US4 scenario 1) and prune the vectors of
+	// the messages they dropped or tombstoned, unchanged day files cost
+	// nothing (FR-005's no-re-embed rule), and deleted day files follow
+	// the additive-log rule — their messages, and therefore their
+	// vectors, stay (research §6). A recorded group that disagrees with
+	// the configuration — model, dimensions, or normalization marker —
+	// forces the full-rebuild fallback instead (FR-013), and a recorded
+	// incomplete pass runs the backfill scan over the archive's carried,
+	// vectorless rows (T031), on this build even when nothing else
+	// changed. The fallback path threads these options into Full.
+	Embeddings *EmbeddingsOptions
 }
 
 // IncrementalResult reports one incremental build's outcome.
 type IncrementalResult struct {
-	// Fallback reports that no live database or no readable build-state
-	// sidecar existed, so the build ran a full rebuild (temp-DB and atomic
-	// swap) and wrote a fresh ModeFull sidecar — build-incremental
-	// FR-001's and FR-006's fallback, which exits 0 through the caller.
+	// Fallback reports that the build ran a full rebuild (temp-DB and
+	// atomic swap) and wrote a fresh ModeFull sidecar. Three conditions
+	// select it: no live database or no readable build-state sidecar
+	// (build-incremental FR-001's and FR-006's fallback), and an
+	// embeddings configuration that no longer matches the sidecar's
+	// recorded group — model, dimensions, or normalization marker — whose
+	// stored vectors must be re-derived wholesale (009 FR-013). All exit
+	// 0 through the caller.
 	Fallback bool
 
 	// Full carries the fallback full rebuild's result; nil unless Fallback
@@ -113,6 +141,11 @@ type IncrementalResult struct {
 	// Users is the number of user rows stored through the metadata seam;
 	// zero when no resolver was configured or the build fell back.
 	Users int
+
+	// Embeddings reports the embedding pass's outcome (009 FR-006); nil
+	// when no pass ran — embeddings disabled — which is not incomplete.
+	// The fallback path's pass outcome lives in Full.Embeddings.
+	Embeddings *EmbedMessagesResult
 }
 
 // Incremental performs one incremental build of the Slack archive database
@@ -171,44 +204,47 @@ func Incremental(opts IncrementalOptions) (*IncrementalResult, error) {
 		}
 		// A stale sidecar without its database is no prior state: the
 		// rebuild starts from scratch, fingerprinting every file fresh.
-		return fullFallback(opts, db, warn)
+		return fullFallback(opts)
 	}
 	if prev == nil {
-		return fullFallback(opts, db, warn)
+		return fullFallback(opts)
+	}
+	// An embeddings configuration that no longer matches the sidecar's
+	// recorded group — model, dimensions, or normalization marker — cannot
+	// be reconciled incrementally: the stored vectors live in the wrong
+	// space, and re-embedding them in place would mix spaces inside one
+	// store. The full rebuild re-derives every vector under the new
+	// configuration (009 FR-013; a scan-based re-embed cannot substitute,
+	// because the additive messages table would resurrect vectors for rows
+	// the raw tree no longer carries). An empty recorded group is not
+	// drift: it is the never-embedded or pre-009 state the backfill scan
+	// covers (009 data-model §4).
+	if opts.Embeddings.enabled() && embeddingsDrifted(prev, opts.Embeddings) {
+		return fullFallback(opts)
 	}
 	return applyIncremental(opts, db, warn, prev)
 }
 
-// fullFallback runs the fallback path: fingerprint the raw tree first, then
-// a full rebuild, then the fresh ModeFull sidecar. Fingerprinting before
-// Full's populate walk is the safe ordering direction: the sidecar then
-// describes a snapshot at or before the rebuild's reads, so any file
-// changing after the fingerprint pass differs from the recorded fingerprint
-// and is re-detected — and idempotently re-applied — by the next build,
-// never silently skipped. The reverse order could record a newer
-// fingerprint than the content Full actually processed and hide the change.
-func fullFallback(opts IncrementalOptions, db string, warn io.Writer) (*IncrementalResult, error) {
-	// No prior state is trusted here, so every walked file is hashed
-	// fresh; the fingerprint pass stays symmetrical with the incremental
-	// path's through collectFingerprints's prev parameter.
-	fingerprints, walkResult, err := collectFingerprints(opts, warn, nil)
-	if err != nil {
-		return nil, fmt.Errorf("incremental build: %w", err)
-	}
+// fullFallback runs the fallback path through Full, which fingerprints the
+// raw tree before its populate walk and writes the fresh ModeFull sidecar
+// itself (009 T011 moved both into Full, so a plain full rebuild and a
+// fallback rebuild leave identical state). The fingerprint snapshot at or
+// before the rebuild's reads — the ordering this path originally pinned —
+// is Full's own guarantee now; the wrapper only marks the result as a
+// fallback for the CLI's summary and threads the embedding options through.
+func fullFallback(opts IncrementalOptions) (*IncrementalResult, error) {
 	fullResult, err := Full(FullOptions{
-		RawRoot:  opts.RawRoot,
-		DB:       opts.DB,
-		LockWait: opts.LockWait,
-		Warn:     opts.Warn,
-		Metadata: opts.Metadata,
+		RawRoot:    opts.RawRoot,
+		DB:         opts.DB,
+		LockWait:   opts.LockWait,
+		Warn:       opts.Warn,
+		Metadata:   opts.Metadata,
+		Embeddings: opts.Embeddings,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("incremental build: %w", err)
 	}
-	if _, err := WriteBuildState(WriteBuildStateOptions{DB: db, Mode: ModeFull, Files: fingerprints}); err != nil {
-		return nil, fmt.Errorf("incremental build: %w", err)
-	}
-	return &IncrementalResult{Fallback: true, Full: fullResult, Walk: *walkResult}, nil
+	return &IncrementalResult{Fallback: true, Full: fullResult, Walk: fullResult.Walk}, nil
 }
 
 // applyIncremental runs the in-place apply path against a live database and
@@ -221,11 +257,33 @@ func applyIncremental(opts IncrementalOptions, db string, warn io.Writer, prev *
 	// (FR-003's no-content-read rule for unchanged files).
 	current := make(map[string]FileFingerprint)
 	candidates := make(map[string][]rawrecord.MessageRecord)
+	// The backfill decision is made before the walk because the walk's
+	// OnFile — the one place every current file's records exist, the
+	// stat-unchanged included — is where the carried set is captured
+	// (task T031): the backfill scan must never re-embed a message the
+	// raw tree no longer carries, and file membership is exactly what the
+	// walk observes. The set is captured only on a backfill-eligible
+	// build — a prior incomplete pass, or a first-enabled build over a
+	// database that predates embeddings — so unchanged, complete trees
+	// pay nothing for it.
+	backfillNeeded := opts.Embeddings.enabled() &&
+		(prev.EmbeddingsIncomplete || prev.EmbeddingsModel == "")
+	var carried map[string]struct{}
 	walkResult, err := Walk(WalkOptions{
 		RawRoot:  opts.RawRoot,
 		LockWait: opts.LockWait,
 		Warn:     warn,
 		OnFile: func(rel string, records []rawrecord.MessageRecord) error {
+			if backfillNeeded {
+				if carried == nil {
+					carried = make(map[string]struct{})
+				}
+				for _, record := range records {
+					if !record.Deleted {
+						carried[backfillKey(record.ConversationID, record.TS)] = struct{}{}
+					}
+				}
+			}
 			abs := filepath.Join(opts.RawRoot, filepath.FromSlash(rel))
 			if prevFP, ok := prev.Files[rel]; ok {
 				if fi, statErr := os.Stat(abs); statErr == nil &&
@@ -256,9 +314,25 @@ func applyIncremental(opts IncrementalOptions, db string, warn io.Writer, prev *
 
 	// A build with nothing to apply is still a successful build: refresh
 	// the sidecar's timestamp and mode (FR-002) without touching the
-	// database.
+	// database. An unchanged tree has nothing new to embed (FR-005) — but
+	// a prior pass recorded incomplete still has unembedded work anywhere
+	// in the archive, so the backfill scan runs even here: an Ollama-down
+	// build succeeds, advances the sidecar, and leaves zero changed files
+	// behind, which makes this no-change path the recovery build's normal
+	// shape (US3 scenario 4, task T031). Only a complete, matching group
+	// takes the zero-cost carry below, where the sidecar's embeddings
+	// group carries forward verbatim from the prior sidecar.
 	if len(changed) == 0 {
-		if _, err := WriteBuildState(WriteBuildStateOptions{DB: db, Mode: ModeIncremental, Files: current}); err != nil {
+		if backfillNeeded {
+			result, err := runBackfillOnly(opts, db, warn, current, changeSet, walkResult, carried)
+			if err != nil {
+				return nil, err
+			}
+			return result, nil
+		}
+		sidecar := WriteBuildStateOptions{DB: db, Mode: ModeIncremental, Files: current}
+		carryEmbeddingsState(&sidecar, prev)
+		if _, err := WriteBuildState(sidecar); err != nil {
 			return nil, fmt.Errorf("incremental build: %w", err)
 		}
 		return &IncrementalResult{Walk: *walkResult, ChangeSet: changeSet}, nil
@@ -268,22 +342,120 @@ func applyIncremental(opts IncrementalOptions, db string, warn io.Writer, prev *
 	if err != nil {
 		return nil, fmt.Errorf("incremental build: open live database %s: %w", db, err)
 	}
+	// The per-message diff basis (US4 scenario 1): the changed files'
+	// bucket rows as they stand before this build's apply rewrites them.
+	// Captured only when the embedding pass may run — a disabled build
+	// diffs nothing — and before applyChangedFiles, the only point where
+	// the pre-apply text is still the stored text.
+	var priors map[string]map[string]store.StoredMessage
+	if opts.Embeddings.enabled() && len(changeSet.Changed) > 0 {
+		var priorErr error
+		priors, priorErr = capturePriorBuckets(st, changeSet.Changed)
+		if priorErr != nil {
+			return nil, closeLiveStore(db, fmt.Errorf("incremental build: %w", priorErr), st.Close())
+		}
+	}
 	conversations, users, applyErr := applyChangedFiles(st, opts, changed, candidates, warn)
+	// The embedding work runs after every changed file's messages have
+	// committed — never inside a messages transaction (009 research §3) —
+	// and only when the apply itself succeeded: a partial apply returns
+	// below with the pre-build sidecar intact, and the next build
+	// re-detects every unapplied file. New day files embed their whole
+	// bucket (new-file semantics); changed day files embed only the rows
+	// whose prior revision no longer matches — US4 scenario 1's exactly
+	// one — and prune the vectors of the messages they dropped or
+	// tombstoned. A disabled pass wipes each changed file's whole bucket
+	// instead (no configured dimensionality to diff with) and marks the
+	// sidecar's group incomplete for the next enabled build to backfill.
+	// Unchanged and deleted day files are absent from both plans by
+	// construction: unchanged files cost zero Ollama calls (FR-005), and
+	// deleted files follow the additive-log rule (research §6). ctx is
+	// Background for the same one-shot reason Full's pass documents; watch
+	// iterations thread their own cancellation around the builds they
+	// call.
+	var embeddings *EmbedMessagesResult
+	var wipedBuckets bool
+	if applyErr == nil {
+		switch {
+		case opts.Embeddings.enabled():
+			files := make([]embeddingDayFile, 0, len(changeSet.New)+len(changeSet.Changed))
+			for _, rel := range changeSet.New {
+				files = append(files, embeddingDayFile{rel: rel})
+			}
+			for _, rel := range changeSet.Changed {
+				// Non-nil even for a file rewritten to carry no records:
+				// changed-file semantics prunes every row the file no
+				// longer carries, and a nil current would silently select
+				// the embed-everything new-file semantics instead.
+				current := candidates[rel]
+				if current == nil {
+					current = []rawrecord.MessageRecord{}
+				}
+				files = append(files, embeddingDayFile{rel: rel, current: current, prior: priors[rel]})
+			}
+			var backfillWork []EmbedMessage
+			if backfillNeeded {
+				backfillWork, applyErr = resolveBackfillWork(context.Background(), st, opts.Embeddings, carried)
+			}
+			if applyErr == nil {
+				embeddings, applyErr = runEmbeddingPass(context.Background(), st, opts.Embeddings, files, backfillWork, warn)
+			}
+		case prev.EmbeddingsModel != "":
+			// A recorded group means vectors exist to maintain. The wipe
+			// is one bulk delete per changed file; a failure is
+			// structural and fails the build before the sidecar
+			// advances, exactly like the enabled path's prunes.
+			var wiped int64
+			wiped, applyErr = pruneDisabledDayEmbeddings(context.Background(), st, changed)
+			if applyErr == nil {
+				wipedBuckets = true
+				fmt.Fprintf(warn, "incremental build: pruned %d embeddings across %d changed day files (embeddings disabled; an enabled build backfills them)\n",
+					wiped, len(changed))
+			}
+		}
+	}
+	// The presence sweep — vectors whose message row is gone entirely —
+	// runs on every changed build regardless of the embeddings setting:
+	// pruning by message presence is setting-independent (009
+	// contracts/embeddings.md). The additive messages table means the
+	// normal build flow never creates such a vector, so this is a
+	// consistency pass for restored or hand-mended databases, costing one
+	// statement.
+	if applyErr == nil {
+		swept, sweepErr := st.DeleteOrphanEmbeddings(context.Background())
+		switch {
+		case sweepErr != nil:
+			applyErr = fmt.Errorf("incremental build: sweep orphaned embeddings: %w", sweepErr)
+		case swept > 0:
+			fmt.Fprintf(warn, "incremental build: pruned %d orphaned embeddings (message row absent)\n", swept)
+		}
+	}
 	// Close runs the WAL checkpoint on success and error paths alike
 	// (FR-004: the database stays queryable either way); a close failure
 	// after an apply failure is reported alongside it, never swallowed.
-	closeErr := st.Close()
-	switch {
-	case applyErr != nil && closeErr != nil:
-		return nil, errors.Join(applyErr, closeErr)
-	case applyErr != nil:
-		return nil, applyErr
-	case closeErr != nil:
-		return nil, fmt.Errorf("incremental build: close live database %s: %w", db, closeErr)
+	if err := closeLiveStore(db, applyErr, st.Close()); err != nil {
+		return nil, err
 	}
 	// The sidecar is written only now, after every changed file succeeded:
 	// a partial failure returned above with the pre-build sidecar intact.
-	if _, err := WriteBuildState(WriteBuildStateOptions{DB: db, Mode: ModeIncremental, Files: current}); err != nil {
+	sidecar := WriteBuildStateOptions{DB: db, Mode: ModeIncremental, Files: current}
+	switch {
+	case opts.Embeddings.enabled():
+		applyEmbeddingsState(&sidecar, opts.Embeddings, embeddings, time.Now())
+	case wipedBuckets:
+		// The disabled path wiped changed buckets, so the recorded group
+		// no longer describes the store: mark it incomplete while
+		// carrying the recorded model, dimensions, and normalization
+		// forward, so re-enabling under the same configuration backfills
+		// rather than triggering the drift rebuild (task T030).
+		markEmbeddingsIncomplete(&sidecar, prev, time.Now())
+	default:
+		// A disabled pass that wiped nothing leaves the vectors, and the
+		// state describing them, untouched: the group carries forward
+		// exactly as the no-change path carries it.
+		carryEmbeddingsState(&sidecar, prev)
+	}
+	if _, err := WriteBuildState(sidecar); err != nil {
 		return nil, fmt.Errorf("incremental build: %w", err)
 	}
 	return &IncrementalResult{
@@ -291,7 +463,60 @@ func applyIncremental(opts IncrementalOptions, db string, warn io.Writer, prev *
 		ChangeSet:     changeSet,
 		Conversations: conversations,
 		Users:         users,
+		Embeddings:    embeddings,
 	}, nil
+}
+
+// runBackfillOnly runs the no-change path's backfill repair (task T031):
+// the tree is unchanged, but the recorded pass is incomplete — or was
+// never run over this database — so the scan's carried, vectorless rows
+// re-attempt through one embedding pass. No message rows are touched and
+// no prunes run; the sidecar is written only after the store closes
+// cleanly, matching the changed-files path's ordering.
+func runBackfillOnly(
+	opts IncrementalOptions,
+	db string,
+	warn io.Writer,
+	current map[string]FileFingerprint,
+	changeSet ChangeSet,
+	walkResult *WalkResult,
+	carried map[string]struct{},
+) (*IncrementalResult, error) {
+	st, err := store.Open(db)
+	if err != nil {
+		return nil, fmt.Errorf("incremental build: open live database %s: %w", db, err)
+	}
+	work, resolveErr := resolveBackfillWork(context.Background(), st, opts.Embeddings, carried)
+	var embeddings *EmbedMessagesResult
+	if resolveErr == nil {
+		embeddings, resolveErr = runEmbeddingPass(context.Background(), st, opts.Embeddings, nil, work, warn)
+	}
+	if err := closeLiveStore(db, resolveErr, st.Close()); err != nil {
+		return nil, err
+	}
+	sidecar := WriteBuildStateOptions{DB: db, Mode: ModeIncremental, Files: current}
+	applyEmbeddingsState(&sidecar, opts.Embeddings, embeddings, time.Now())
+	if _, err := WriteBuildState(sidecar); err != nil {
+		return nil, fmt.Errorf("incremental build: %w", err)
+	}
+	return &IncrementalResult{Walk: *walkResult, ChangeSet: changeSet, Embeddings: embeddings}, nil
+}
+
+// closeLiveStore joins the live store's close with any in-flight apply
+// failure, the rule both incremental exit paths share (FR-004: the WAL
+// checkpoint runs on success and error paths alike, and a close failure
+// after an apply failure is reported alongside it, never swallowed). A
+// nil applyErr and closeErr return nil.
+func closeLiveStore(db string, applyErr, closeErr error) error {
+	switch {
+	case applyErr != nil && closeErr != nil:
+		return errors.Join(applyErr, closeErr)
+	case applyErr != nil:
+		return applyErr
+	case closeErr != nil:
+		return fmt.Errorf("incremental build: close live database %s: %w", db, closeErr)
+	}
+	return nil
 }
 
 // applyChangedFiles applies each changed day file's records into the open
@@ -371,42 +596,4 @@ func writeApplySummary(warn io.Writer, changed []string, failedIdx int, cause er
 			fmt.Fprintf(warn, "incremental build: %s: not attempted\n", rel)
 		}
 	}
-}
-
-// collectFingerprints walks the raw tree and returns the current
-// fingerprint map plus the walk's counts. With prev nil every walked file
-// is hashed (a fresh full map, the fallback path's need); with prev
-// non-nil a file whose stat matches its recorded fingerprint is carried
-// forward without reading content, so unchanged files cost stat(2) alone
-// (FR-003). The records themselves are discarded — this pass classifies,
-// it never applies.
-func collectFingerprints(opts IncrementalOptions, warn io.Writer, prev *BuildState) (map[string]FileFingerprint, *WalkResult, error) {
-	current := make(map[string]FileFingerprint)
-	walkResult, err := Walk(WalkOptions{
-		RawRoot:  opts.RawRoot,
-		LockWait: opts.LockWait,
-		Warn:     warn,
-		OnFile: func(rel string, _ []rawrecord.MessageRecord) error {
-			abs := filepath.Join(opts.RawRoot, filepath.FromSlash(rel))
-			if prev != nil {
-				if prevFP, ok := prev.Files[rel]; ok {
-					if fi, statErr := os.Stat(abs); statErr == nil &&
-						fi.ModTime().UnixNano() == prevFP.ModTime && fi.Size() == prevFP.Size {
-						current[rel] = prevFP
-						return nil
-					}
-				}
-			}
-			fp, fpErr := FingerprintFile(abs)
-			if fpErr != nil {
-				return fpErr
-			}
-			current[rel] = fp
-			return nil
-		},
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	return current, walkResult, nil
 }

@@ -47,10 +47,15 @@
 // database for writing creates the schema if absent and applies
 // pending migrations idempotently in order; reopening an
 // already-current database applies nothing and preserves data.
-// Opening read-only MUST NOT migrate and MUST refuse a version
-// mismatch in either direction — a database older or newer than
-// the binary knows — so a reader never serves a schema it does not
-// understand. Creating the FTS5 virtual table doubles as the
+// Opening read-only MUST NOT migrate and MUST refuse a database
+// newer than the binary knows, so a reader never serves a schema it
+// does not understand. An older database is valid: schema versions
+// grow by adding optional features, so a database that predates a
+// migration opens and serves everything it has, and the feature the
+// missing tables would back surfaces per-query — the embeddings
+// store reports its absent table as ErrNoSuchTable, which the
+// serving path degrades per FR-011 — rather than failing the open.
+// Creating the FTS5 virtual table doubles as the
 // driver's FTS5 availability check: a driver without FTS5 fails
 // migration loudly rather than silently degrading to unindexed
 // search.

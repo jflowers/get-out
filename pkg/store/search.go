@@ -122,12 +122,45 @@ func validateTimeBound(kind, bound string) error {
 	return nil
 }
 
+// messageFilterPredicates renders SearchOptions' optional message-row
+// filters as SQL text plus the arguments to bind to them, in the fixed
+// order conversation, user, since (inclusive), until (exclusive). The
+// values travel exclusively as bound parameters; each predicate uses the
+// canonical ts text's lexicographic comparison, which canonical
+// seconds.microseconds ordering makes exact. Both filtered read paths —
+// full-text searchSQL and the embeddings scan — render through this one
+// helper so the two paths cannot disagree about what a filter means
+// (SC-004).
+func messageFilterPredicates(opts SearchOptions) (string, []any) {
+	filters := []struct {
+		active bool
+		sql    string
+		value  string
+	}{
+		{opts.ConversationID != "", "messages.conversation_id = ?", opts.ConversationID},
+		{opts.UserID != "", "messages.user_id = ?", opts.UserID},
+		{opts.Since != "", "messages.ts >= ?", opts.Since},
+		{opts.Until != "", "messages.ts < ?", opts.Until},
+	}
+	var predicates strings.Builder
+	var args []any
+	for _, filter := range filters {
+		if !filter.active {
+			continue
+		}
+		predicates.WriteString("\n  AND ")
+		predicates.WriteString(filter.sql)
+		args = append(args, filter.value)
+	}
+	return predicates.String(), args
+}
+
 // searchSQL renders the full search statement for matchExpr and opts:
 // searchSelectSQL, then the allowlist scope (one bound placeholder per
-// allowlisted ID, never interpolation), the shared deleted exclusion, each
-// present filter as a bound-parameter predicate, and searchOrderSQL. The
-// returned arguments match the rendered placeholders in order — the MATCH
-// expression first, then scope and filter values, then the paging window.
+// allowlisted ID, never interpolation), the shared deleted exclusion, the
+// optional filters, and searchOrderSQL. The returned arguments match the
+// rendered placeholders in order — the MATCH expression first, then scope
+// and filter values, then the paging window.
 func (v *View) searchSQL(matchExpr string, opts SearchOptions, limit, offset int) (string, []any) {
 	var where strings.Builder
 	where.WriteString(searchSelectSQL)
@@ -140,24 +173,9 @@ func (v *View) searchSQL(matchExpr string, opts SearchOptions, limit, offset int
 	where.WriteString("\n  AND ")
 	where.WriteString(deletedExclusionSQL)
 
-	filters := []struct {
-		active bool
-		sql    string
-		value  string
-	}{
-		{opts.ConversationID != "", "messages.conversation_id = ?", opts.ConversationID},
-		{opts.UserID != "", "messages.user_id = ?", opts.UserID},
-		{opts.Since != "", "messages.ts >= ?", opts.Since},
-		{opts.Until != "", "messages.ts < ?", opts.Until},
-	}
-	for _, filter := range filters {
-		if !filter.active {
-			continue
-		}
-		where.WriteString("\n  AND ")
-		where.WriteString(filter.sql)
-		args = append(args, filter.value)
-	}
+	filterSQL, filterArgs := messageFilterPredicates(opts)
+	where.WriteString(filterSQL)
+	args = append(args, filterArgs...)
 
 	where.WriteString(searchOrderSQL)
 	args = append(args, limit, offset)
@@ -196,75 +214,100 @@ func fts5PhraseQuery(query string) (string, error) {
 	return rendered.String(), nil
 }
 
+// messageRowScan decodes one row of any query projecting
+// messageColumnsSQL into a Message (design decision 14's read shape). It
+// is a struct rather than inline locals so queries that select additional
+// columns alongside the projection — View.GetMessagesByIDs prepends
+// messages.id — decode through the same field order and post-scan
+// promotion: one definition of the projection's decode, so two read paths
+// cannot drift about what a column means (SC-004). Nullable columns go
+// through sql.NullString so SQL NULL stays distinct from empty text and
+// "never edited" stays distinct from an empty edit object; the JSON
+// columns decode through encoding/json.
+type messageRowScan struct {
+	message     Message
+	threadTS    sql.NullString
+	userID      sql.NullString
+	text        sql.NullString
+	edited      sql.NullString
+	redacted    bool
+	categories  string
+	reactions   string
+	files       string
+	attachments string
+}
+
+// dests returns the scan destinations for messageColumnsSQL's columns, in
+// projection order.
+func (m *messageRowScan) dests() []any {
+	return []any{
+		&m.message.ConversationID,
+		&m.message.TS,
+		&m.threadTS,
+		&m.userID,
+		&m.text,
+		&m.redacted,
+		&m.categories,
+		&m.edited,
+		&m.reactions,
+		&m.files,
+		&m.attachments,
+	}
+}
+
+// finish promotes the scanned nullable columns onto the Message and
+// decodes the JSON columns, failing on a malformed payload.
+func (m *messageRowScan) finish() error {
+	if m.threadTS.Valid {
+		ts := m.threadTS.String
+		m.message.ThreadTS = &ts
+	}
+	if m.userID.Valid {
+		id := m.userID.String
+		m.message.UserID = &id
+	}
+	if m.text.Valid {
+		body := m.text.String
+		m.message.Text = &body
+	}
+	m.message.Redacted = m.redacted
+	if err := json.Unmarshal([]byte(m.categories), &m.message.RedactionCategories); err != nil {
+		return fmt.Errorf("decode redaction_categories: %w", err)
+	}
+	if m.edited.Valid {
+		var metadata Edited
+		if err := json.Unmarshal([]byte(m.edited.String), &metadata); err != nil {
+			return fmt.Errorf("decode edited: %w", err)
+		}
+		m.message.Edited = &metadata
+	}
+	if err := json.Unmarshal([]byte(m.reactions), &m.message.Reactions); err != nil {
+		return fmt.Errorf("decode reactions: %w", err)
+	}
+	if err := json.Unmarshal([]byte(m.files), &m.message.Files); err != nil {
+		return fmt.Errorf("decode files: %w", err)
+	}
+	if err := json.Unmarshal([]byte(m.attachments), &m.message.Attachments); err != nil {
+		return fmt.Errorf("decode attachments: %w", err)
+	}
+	return nil
+}
+
 // scanMessageRows decodes the message rows of any query projecting
 // messageColumnsSQL — search results, thread parents and replies — into
-// Message values (design decision 14's read shape). Nullable columns go
-// through sql.NullString so SQL NULL stays distinct from empty text and
-// "never edited" stays distinct from an empty edit object; the JSON columns
-// decode through encoding/json. An empty result is a nil slice.
+// Message values, through the shared messageRowScan. An empty result is a
+// nil slice.
 func scanMessageRows(rows *sql.Rows) ([]Message, error) {
 	var results []Message
 	for rows.Next() {
-		var (
-			threadTS    sql.NullString
-			userID      sql.NullString
-			text        sql.NullString
-			edited      sql.NullString
-			redacted    bool
-			categories  string
-			reactions   string
-			files       string
-			attachments string
-		)
-		var message Message
-		if err := rows.Scan(
-			&message.ConversationID,
-			&message.TS,
-			&threadTS,
-			&userID,
-			&text,
-			&redacted,
-			&categories,
-			&edited,
-			&reactions,
-			&files,
-			&attachments,
-		); err != nil {
+		var scan messageRowScan
+		if err := rows.Scan(scan.dests()...); err != nil {
 			return nil, fmt.Errorf("scan message row: %w", err)
 		}
-		if threadTS.Valid {
-			ts := threadTS.String
-			message.ThreadTS = &ts
+		if err := scan.finish(); err != nil {
+			return nil, err
 		}
-		if userID.Valid {
-			id := userID.String
-			message.UserID = &id
-		}
-		if text.Valid {
-			body := text.String
-			message.Text = &body
-		}
-		message.Redacted = redacted
-		if err := json.Unmarshal([]byte(categories), &message.RedactionCategories); err != nil {
-			return nil, fmt.Errorf("decode redaction_categories: %w", err)
-		}
-		if edited.Valid {
-			var metadata Edited
-			if err := json.Unmarshal([]byte(edited.String), &metadata); err != nil {
-				return nil, fmt.Errorf("decode edited: %w", err)
-			}
-			message.Edited = &metadata
-		}
-		if err := json.Unmarshal([]byte(reactions), &message.Reactions); err != nil {
-			return nil, fmt.Errorf("decode reactions: %w", err)
-		}
-		if err := json.Unmarshal([]byte(files), &message.Files); err != nil {
-			return nil, fmt.Errorf("decode files: %w", err)
-		}
-		if err := json.Unmarshal([]byte(attachments), &message.Attachments); err != nil {
-			return nil, fmt.Errorf("decode attachments: %w", err)
-		}
-		results = append(results, message)
+		results = append(results, scan.message)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate message rows: %w", err)

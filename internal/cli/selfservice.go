@@ -1532,6 +1532,17 @@ func runDoctorChecks(w io.Writer, home, goos string) *doctor {
 		d.runServerSuite(doctorSettings.Settings)
 	}
 
+	// 009 FR-015: the embeddings check runs whenever the embeddings
+	// section is present and enabled — its own gate, never a role gate,
+	// because its consumers (get-out build's embedding pass, serve's
+	// semantic_search) are not role-gated commands either. When the
+	// section is absent or disabled, no embeddings pass or fail is
+	// counted at all — the same silence the disabled Ollama sensitivity
+	// filter gets (FR-010's precedent).
+	if doctorSettings.Embeddings != nil && doctorSettings.Embeddings.Enabled {
+		d.runEmbeddingsSuite(doctorSettings.Settings)
+	}
+
 	// T019: Old directory warning
 	oldDir := filepath.Join(home, ".config", "get-out")
 	if _, err := os.Stat(oldDir); err == nil {
@@ -1686,6 +1697,64 @@ func (d *doctor) runServerSuite(settings *config.Settings) {
 	// gating): no row at all, the same silence the disabled Ollama filter
 	// gets.
 	d.checkMCPConfig(settings.Server.MCPAccessConfig)
+}
+
+// runEmbeddingsSuite runs the embeddings check (009 FR-015, research.md
+// §8): when the embeddings section is enabled, Ollama must be reachable
+// and the configured embedding model available on the endpoint the build
+// embeds through. The probe mirrors the collector suite's Ollama check —
+// the same newOllamaClient seam, the same Ping-then-ModelAvailable
+// sequence, bounded at 5 seconds — with embeddings-specific labels and
+// remediations: the embedding model the build needs, and the rebuild
+// that backfills the sidecar's incomplete set once the endpoint is
+// healthy (a failed pass left embeddingsIncomplete, which the next
+// build re-attempts). The suite's gate is the embeddings section alone,
+// never a role section, because get-out build and get-out serve are not
+// role-gated commands; when the section is absent or disabled the
+// caller runs nothing, so no pass or fail is counted (FR-015's
+// no-check rule, the disabled sensitivity filter's precedent).
+func (d *doctor) runEmbeddingsSuite(settings *config.Settings) {
+	d.section("Embeddings")
+
+	// LoadSettings applies the section defaults for a present section, so
+	// these fallbacks cover only the degraded-load path (a failed load
+	// reconstructs defaults without the section) and hand-edited files a
+	// library caller might bypass validation with — the same defensive
+	// shape the collector suite's Ollama check takes.
+	endpoint := settings.Embeddings.Endpoint
+	if endpoint == "" {
+		endpoint = config.DefaultEmbeddingsEndpoint
+	}
+	model := settings.Embeddings.Model
+	if model == "" {
+		model = config.DefaultEmbeddingsModel
+	}
+
+	client := newOllamaClient(endpoint, model)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := client.Ping(ctx); err != nil {
+		d.fail(fmt.Sprintf("Embeddings: Ollama not reachable at %s", endpoint))
+		d.hint("Start Ollama: ollama serve")
+		d.hint("Then rebuild to backfill incomplete embeddings: get-out build")
+		return
+	}
+	d.pass(fmt.Sprintf("Embeddings: Ollama OK (%s)", endpoint))
+
+	available, err := client.ModelAvailable(ctx)
+	if err != nil {
+		d.fail(fmt.Sprintf("Embeddings model: error checking %q — %s", model, err.Error()))
+		return
+	}
+	if !available {
+		d.fail(fmt.Sprintf("Embeddings model: %q not found", model))
+		d.hint("Pull the model: ollama pull " + model)
+		d.hint("Then rebuild to backfill incomplete embeddings: get-out build")
+		return
+	}
+	d.pass(fmt.Sprintf("Embeddings model: OK (%s)", model))
 }
 
 // checkConfigDir checks check 1 — config directory existence, permissions, and secret backend.

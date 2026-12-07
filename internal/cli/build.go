@@ -14,6 +14,7 @@ import (
 
 	"github.com/jflowers/get-out/pkg/build"
 	"github.com/jflowers/get-out/pkg/config"
+	"github.com/jflowers/get-out/pkg/ollama"
 )
 
 // Build-trigger defaults (build-trigger FR-002/FR-005): the debounce
@@ -136,6 +137,11 @@ func runBuild(flags *buildFlags) error {
 		return err
 	}
 
+	// The embedding options are shared by every build mode below (009
+	// T013): watch iterations, incremental applies, and full rebuilds
+	// embed under the same configured model.
+	embeddings := resolveEmbeddingsOptions(res.Settings)
+
 	if flags.watch {
 		interval, err := time.ParseDuration(flags.watchInterval)
 		if err != nil {
@@ -150,21 +156,22 @@ func runBuild(flags *buildFlags) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return build.RunWatch(ctx, build.WatchOptions{
-			Interval: interval,
-			RawRoot:  paths.RawRoot,
-			DB:       paths.DB,
-			LockWait: lockTimeout,
-			Metadata: metadata,
+			Interval:   interval,
+			RawRoot:    paths.RawRoot,
+			DB:         paths.DB,
+			LockWait:   lockTimeout,
+			Metadata:   metadata,
+			Embeddings: embeddings,
 		})
 	}
 
-	return runBuildOnce(flags, paths, metadata, lockTimeout, out, errOut)
+	return runBuildOnce(flags, paths, metadata, lockTimeout, embeddings, out, errOut)
 }
 
 // runBuildOnce runs a single one-shot pass — full or incremental —
 // under the build lock and prints the summary to out and warnings to
 // errOut.
-func runBuildOnce(flags *buildFlags, paths *build.PathResult, metadata build.MetadataResolver, lockTimeout time.Duration, out, errOut io.Writer) error {
+func runBuildOnce(flags *buildFlags, paths *build.PathResult, metadata build.MetadataResolver, lockTimeout time.Duration, embeddings *build.EmbeddingsOptions, out, errOut io.Writer) error {
 	// AcquireLock's contended-timeout error already names the lock
 	// file and the holding PID.
 	lock, err := build.AcquireLock(build.LockOptions{
@@ -183,11 +190,22 @@ func runBuildOnce(flags *buildFlags, paths *build.PathResult, metadata build.Met
 		}
 	}()
 
+	// FR-003's heartbeat: the embedding pass renews the held lock after
+	// every completed batch and at least every 30 seconds, so a slow
+	// Ollama never outlives the lockTimeout a contending build waits.
+	// build.lockTimeout is already floored at twice the heartbeat when
+	// embeddings are enabled (T002), so no interval is wired here — the
+	// heartbeat is not a configuration surface.
+	if embeddings != nil {
+		embeddings.RenewLock = lock.Renew
+	}
+
 	if flags.incremental {
 		result, err := build.Incremental(build.IncrementalOptions{
-			RawRoot:  paths.RawRoot,
-			DB:       paths.DB,
-			Metadata: metadata,
+			RawRoot:    paths.RawRoot,
+			DB:         paths.DB,
+			Metadata:   metadata,
+			Embeddings: embeddings,
 		})
 		if err != nil {
 			return err
@@ -198,13 +216,21 @@ func runBuildOnce(flags *buildFlags, paths *build.PathResult, metadata build.Met
 			fmt.Fprintln(out, "build: fingerprint sidecar missing or stale — fell back to full rebuild")
 		}
 		printBuildWalkNotes(result.Walk, out)
+		// The fallback path's embedding outcome lives on the nested full
+		// result; the apply path's lives directly on the result.
+		emb := result.Embeddings
+		if result.Fallback && result.Full != nil {
+			emb = result.Full.Embeddings
+		}
+		printBuildEmbeddingsNotes(emb, out)
 		return nil
 	}
 
 	result, err := build.Full(build.FullOptions{
-		RawRoot:  paths.RawRoot,
-		DB:       paths.DB,
-		Metadata: metadata,
+		RawRoot:    paths.RawRoot,
+		DB:         paths.DB,
+		Metadata:   metadata,
+		Embeddings: embeddings,
 	})
 	if err != nil {
 		return err
@@ -212,7 +238,24 @@ func runBuildOnce(flags *buildFlags, paths *build.PathResult, metadata build.Met
 	fmt.Fprintf(out, "build: full rebuild complete: %d day files, %d records, %d conversations, %d users → %s\n",
 		result.Walk.DayFiles, result.Walk.Records, result.Conversations, result.Users, paths.DB)
 	printBuildWalkNotes(result.Walk, out)
+	printBuildEmbeddingsNotes(result.Embeddings, out)
 	return nil
+}
+
+// printBuildEmbeddingsNotes reports the embedding pass's outcome to out so
+// the operator sees what the vectors did (009 FR-006): counts on success,
+// and the incomplete marker with its content-free cause when the Ollama
+// path degraded — the build still exited 0 and the sidecar records the
+// incompleteness the next build backfills. A nil result means no pass ran
+// (embeddings disabled) and nothing is reported.
+func printBuildEmbeddingsNotes(result *build.EmbedMessagesResult, out io.Writer) {
+	if result == nil {
+		return
+	}
+	fmt.Fprintf(out, "build: embeddings: %d embedded, %d skipped as contentless\n", result.Embedded, result.Skipped)
+	if result.Incomplete {
+		fmt.Fprintf(out, "build: embeddings incomplete: %s — the failed batch's messages stay unembedded for the next build to re-attempt\n", result.Error)
+	}
 }
 
 // printBuildWalkNotes reports a walk's non-zero skip counters to out so
@@ -251,6 +294,29 @@ func resolveBuildLockTimeout(settings *config.Settings) (time.Duration, error) {
 		return defaultBuildLockTimeout, nil
 	}
 	return parseBuildDuration(val)
+}
+
+// resolveEmbeddingsOptions derives pkg/build's embedding options from the
+// settings' optional embeddings section (009 T013): an absent section or
+// enabled:false keeps the feature inert (nil), and a present enabled
+// section — already defaulted and validated by LoadSettings, including the
+// cross-field build.lockTimeout floor — constructs the production
+// ollama.Embedder over the configured endpoint and model. The client
+// satisfies build.Embedder directly; no flags exist for these values
+// because the settings section is the single configuration surface (009
+// data-model §3).
+func resolveEmbeddingsOptions(settings *config.Settings) *build.EmbeddingsOptions {
+	cfg := settings.Embeddings
+	if cfg == nil || !cfg.Enabled {
+		return nil
+	}
+	client := ollama.NewClient(cfg.Endpoint, cfg.Model)
+	return &build.EmbeddingsOptions{
+		Embedder:   client,
+		Model:      cfg.Model,
+		Dimensions: cfg.Dimensions,
+		BatchSize:  cfg.BatchSize,
+	}
 }
 
 // parseBuildDuration parses a build-trigger duration string, rejecting

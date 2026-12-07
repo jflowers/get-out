@@ -201,6 +201,36 @@ type ThreadResponse struct {
 	Pagination Pagination `json:"pagination"`
 }
 
+// PresentedSearchResult is one semantic_search hit: the presented message
+// — identical per-message rendering to search_messages (untrusted-content
+// pipeline, author names, permalinks, redaction state) — plus the
+// additive similarity score (009 contracts/semantic-search.md). Embedding
+// PresentedMessage keeps the result's JSON the message shape with one
+// added field, so consumers read both tools' results uniformly.
+type PresentedSearchResult struct {
+	PresentedMessage
+
+	// Score is the hit's cosine similarity — the dot product of the
+	// L2-normalized query and document vectors, in [-1, 1]; higher is
+	// more similar. The scan's deterministic ordering (descending score,
+	// ascending message-id tie-break) is preserved as given.
+	Score float64 `json:"score"`
+}
+
+// SemanticSearchResponse is the envelope of the semantic_search tool
+// (009 contracts/semantic-search.md): the ranked page of presented hits
+// plus paging metadata, sharing SearchResponse's shape so consumers page
+// both tools uniformly. The envelope carries no total count — like
+// search_messages, has_more comes from the one-row probe and next_offset
+// advances only past the rows actually returned.
+type SemanticSearchResponse struct {
+	// Results is the page of hits, most-similar first.
+	Results []PresentedSearchResult `json:"results"`
+
+	// Pagination describes this page and how to fetch the next.
+	Pagination Pagination `json:"pagination"`
+}
+
 // PresentMessage renders one store message as a PresentedMessage
 // (mcp-presentation FR-002 and FR-003) using the response's resolved
 // display names. Redaction state and categories pass through from the
@@ -506,6 +536,57 @@ func (p *Presenter) PresentThread(v *store.View, parent store.Message, replies [
 	return &ThreadResponse{
 		Parent:     presentedParent,
 		Replies:    presented[:k],
+		Pagination: pagePagination(k, len(presented), offset, more),
+	}, nil
+}
+
+// PresentSemanticSearch assembles the semantic_search response envelope
+// (009 contracts/semantic-search.md) from one fetched page of scored
+// hits. messages and scores are parallel — messages[i]'s similarity is
+// scores[i], the invariant the handler establishes when it pairs
+// hydrated rows with their scan scores, and a length mismatch is a
+// caller bug that fails the assembly rather than silently mis-pairing.
+// The handler trims the page before hydrating (the probe row is scored
+// by the scan but never hydrated); the trim here is the defensive
+// idempotence every assembly applies, and rows over-fetched past the
+// resolved limit still count as proof of more rows. Author display names
+// resolve once for the whole response, the 256 KiB cap truncates to whole
+// results with paging metadata that advances past exactly the rows
+// returned, and an offset above the paging contract's cap returns zero
+// rows without error — each following PresentSearch's contract exactly.
+// The error return carries only the size measurement's marshal; the
+// assembly never fails for content.
+func (p *Presenter) PresentSemanticSearch(v *store.View, messages []store.Message, scores []float64, spec PageSpec) (*SemanticSearchResponse, error) {
+	limit, offset, servable := normalizePage(spec.Limit, spec.Offset)
+	if !servable {
+		// The offset exceeds the paging contract's cap: zero rows, no
+		// error, and no further pages to fetch (mcp-presentation FR-004).
+		return &SemanticSearchResponse{Results: []PresentedSearchResult{}}, nil
+	}
+	if len(messages) != len(scores) {
+		return nil, fmt.Errorf("present semantic search response: %d messages paired with %d scores", len(messages), len(scores))
+	}
+	names := p.ResolveUserNames(v, messageAuthorIDs(messages))
+	presented := make([]PresentedSearchResult, 0, len(messages))
+	for i, m := range messages {
+		presented = append(presented, PresentedSearchResult{
+			PresentedMessage: p.PresentMessage(m, names),
+			Score:            scores[i],
+		})
+	}
+	presented, more := trimFetched(presented, limit, spec.MoreRows)
+	render := func(k int) ([]byte, error) {
+		return json.Marshal(&SemanticSearchResponse{
+			Results:    presented[:k],
+			Pagination: pagePagination(k, len(presented), offset, more),
+		})
+	}
+	k, err := fitPage(len(presented), render)
+	if err != nil {
+		return nil, fmt.Errorf("present semantic search response: %w", err)
+	}
+	return &SemanticSearchResponse{
+		Results:    presented[:k],
 		Pagination: pagePagination(k, len(presented), offset, more),
 	}, nil
 }

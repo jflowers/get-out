@@ -13,7 +13,11 @@ import (
 // Build-state sidecar naming and schema (SC-012: named domain values rather
 // than raw literals). The sidecar's shape is build-incremental FR-002's
 // contract: version, last_build_at, mode, and a files map from raw-root-
-// relative day-file path to fingerprint.
+// relative day-file path to fingerprint. Spec 009's optional semantic search
+// adds a second, all-optional group on top — the embeddings completeness
+// fields of its data-model §4 — carried with omitempty so the schema
+// version stays 1: a build that records no embeddings state, and a sidecar
+// written before the group existed, both keep the four-field shape above.
 const (
 	// sidecarSuffix is the filename suffix of a database's build-state
 	// sidecar, appended to the target database's base name. For the
@@ -28,7 +32,10 @@ const (
 	// FR-002 pins. WriteBuildState always stamps it; ReadBuildState
 	// treats a sidecar carrying any other version as unsupported —
 	// absent, with a warning — rather than guessing at a foreign schema
-	// (FR-006).
+	// (FR-006). Spec 009's embeddings completeness fields are additive
+	// and optional with omitempty, so they stay inside version 1 with no
+	// bump: a pre-009 sidecar decodes with a zero-valued embeddings
+	// group, and a build recording none persists the pre-009 field set.
 	BuildStateVersion = 1
 )
 
@@ -89,9 +96,13 @@ type FileFingerprint struct {
 
 // BuildState is the decoded content of a database's build-state sidecar
 // (build-incremental FR-002): which build kind last completed, when, and
-// the fingerprints of every day file that build processed. ReadBuildState
-// returns it; WriteBuildState stamps and persists it. A zero value is not
-// a valid sidecar — Version MUST be BuildStateVersion.
+// the fingerprints of every day file that build processed, plus the
+// optional embeddings completeness group spec 009's data-model §4 adds.
+// ReadBuildState returns it; WriteBuildState stamps and persists it. A
+// zero value is not a valid sidecar — Version MUST be BuildStateVersion —
+// but a zero-valued embeddings group is: it is the decoded form of every
+// sidecar written before the group existed or by a build with no
+// embedding pass to record.
 type BuildState struct {
 	// Version is the sidecar schema version. WriteBuildState always
 	// stamps BuildStateVersion; ReadBuildState accepts nothing else
@@ -112,6 +123,59 @@ type BuildState struct {
 	// build successfully processed (FR-002); a sidecar that recorded no
 	// day files decodes a nil map.
 	Files map[string]FileFingerprint `json:"files"`
+
+	// EmbeddingsModel records the embedding model the recorded build's
+	// embedding pass attempted — e.g. "granite-embedding:30m" (009
+	// data-model §4). The sidecar persists and restores it verbatim; an
+	// incremental build compares it against the current
+	// EmbeddingsConfig and re-embeds everything on mismatch. Empty means
+	// no embeddings state is recorded: a build with embeddings disabled,
+	// or a sidecar written before the group existed.
+	EmbeddingsModel string `json:"embeddings_model,omitempty"`
+
+	// EmbeddingsDimensions records the vector dimensionality the
+	// recorded build's embedding pass attempted. Like EmbeddingsModel it
+	// exists to be compared: a mismatch with the current configuration
+	// triggers a full re-embed on the next build. Zero means no
+	// embeddings state is recorded.
+	EmbeddingsDimensions int `json:"embeddings_dimensions,omitempty"`
+
+	// EmbeddingsNormalization records the pkg/sanitize version marker
+	// the embedding pass normalized input text under — "sanitize-v1" —
+	// so a future sanitization change is detectable: a sidecar marker
+	// differing from the compiled-in version triggers a full re-embed on
+	// the next build (009 FR-013; spec-review iteration-2 finding 10).
+	// Empty means no embeddings state is recorded.
+	EmbeddingsNormalization string `json:"embeddings_normalization,omitempty"`
+
+	// EmbeddingsIncomplete records that at least one embedding batch of
+	// the recorded build failed — Ollama unreachable or returning
+	// unexpected dimensions (009 FR-006), or a build-lock renewal
+	// failure (009 FR-003's fail-soft rule: the build stops issuing
+	// embedding batches, completes the non-embedding tables, and marks
+	// incomplete with the cause; the build.lockTimeout floor that keeps
+	// renewal viable — twice the heartbeat interval, at least 60 s with
+	// embeddings enabled — is enforced fail-closed by Settings.Validate
+	// at load time, not here). Present vectors stay searchable; the
+	// next incremental build backfills the missing ones. A pre-009
+	// sidecar decodes this false next to an empty EmbeddingsModel, and
+	// consumers treat that zero-valued group as unknown — the model
+	// mismatch already forces the re-embed that backfill needs.
+	EmbeddingsIncomplete bool `json:"embeddings_incomplete,omitempty"`
+
+	// EmbeddingsError records the cause accompanying
+	// EmbeddingsIncomplete: the error condition only — model name,
+	// dimensions, condition, and counts, never Slack content, per 009
+	// FR-006's no-content rule. Empty when the embedding pass completed
+	// or no embeddings state is recorded.
+	EmbeddingsError string `json:"embeddings_error,omitempty"`
+
+	// EmbeddingsUpdatedAt is the RFC 3339 timestamp of the recorded
+	// embedding pass's completion. A pointer so that "no embedding pass
+	// recorded" — disabled, or a pre-009 sidecar — is representable as
+	// nil and omitted by omitempty rather than confused with the zero
+	// time.
+	EmbeddingsUpdatedAt *time.Time `json:"embeddings_updated_at,omitempty"`
 }
 
 // WriteBuildStateOptions configures WriteBuildState (AP-001).
@@ -139,6 +203,44 @@ type WriteBuildStateOptions struct {
 	// rebuild of an empty database, build-full-rebuild FR-010) and is
 	// written as an empty JSON object.
 	Files map[string]FileFingerprint
+
+	// EmbeddingsModel is the embedding model the completing build's
+	// embedding pass attempted, persisted verbatim as
+	// BuildState.EmbeddingsModel. It leads the embeddings completeness
+	// group (009 data-model §4), which is caller-owned and passes
+	// through exactly as Files does — WriteBuildState persists and
+	// restores these fields, never computes them — and is
+	// all-or-nothing by convention: a build that ran no embedding pass
+	// leaves every group field zero, and omitempty then persists none
+	// of the embeddings keys, keeping the pre-009 sidecar shape. Zero
+	// means no embeddings state is recorded. See the BuildState field
+	// docs for each field's consumer semantics.
+	EmbeddingsModel string
+
+	// EmbeddingsDimensions is the vector dimensionality attempted;
+	// zero means no embeddings state is recorded.
+	EmbeddingsDimensions int
+
+	// EmbeddingsNormalization is the pkg/sanitize version marker the
+	// pass normalized input under; empty means no embeddings state is
+	// recorded.
+	EmbeddingsNormalization string
+
+	// EmbeddingsIncomplete marks a pass with at least one failed batch;
+	// false means either a completed pass or no embeddings state
+	// recorded — the caller sets the distinguishing fields alongside.
+	EmbeddingsIncomplete bool
+
+	// EmbeddingsError is the content-free cause accompanying
+	// EmbeddingsIncomplete; empty when the pass completed or none was
+	// recorded.
+	EmbeddingsError string
+
+	// EmbeddingsUpdatedAt is the embedding pass's completion time; nil
+	// means no embeddings state is recorded. It is not stamped from Now:
+	// the embedding pass finishes at its own moment, which the caller —
+	// typically through its own injected clock — supplies.
+	EmbeddingsUpdatedAt *time.Time
 
 	// Now reports the build completion time WriteBuildState stamps as
 	// last_build_at. When nil, time.Now applies. Injectable so tests pin
@@ -185,8 +287,13 @@ type ReadBuildStateOptions struct {
 // WriteBuildState stamps the mechanical fields itself — Version is always
 // BuildStateVersion and LastBuildAt the injected clock's now in UTC —
 // while the caller supplies the semantic ones: Mode MUST be ModeFull or
-// ModeIncremental, and Files MUST hold a fingerprint for every day file
-// the build successfully processed. It returns the state as persisted.
+// ModeIncremental, Files MUST hold a fingerprint for every day file the
+// build successfully processed, and the embeddings completeness group
+// passes through verbatim from the options — a zero-valued group persists
+// no embeddings keys, so a build with embeddings disabled keeps the
+// pre-009 sidecar shape. Version stays BuildStateVersion: 009's embeddings
+// fields are additive and optional, not a schema version bump. It returns
+// the state as persisted.
 func WriteBuildState(opts WriteBuildStateOptions) (*BuildState, error) {
 	if opts.DB == "" {
 		return nil, errors.New("build state: database path is empty")
@@ -211,10 +318,16 @@ func WriteBuildState(opts WriteBuildStateOptions) (*BuildState, error) {
 		now = time.Now
 	}
 	state := &BuildState{
-		Version:     BuildStateVersion,
-		LastBuildAt: now().UTC(),
-		Mode:        opts.Mode,
-		Files:       files,
+		Version:                 BuildStateVersion,
+		LastBuildAt:             now().UTC(),
+		Mode:                    opts.Mode,
+		Files:                   files,
+		EmbeddingsModel:         opts.EmbeddingsModel,
+		EmbeddingsDimensions:    opts.EmbeddingsDimensions,
+		EmbeddingsNormalization: opts.EmbeddingsNormalization,
+		EmbeddingsIncomplete:    opts.EmbeddingsIncomplete,
+		EmbeddingsError:         opts.EmbeddingsError,
+		EmbeddingsUpdatedAt:     opts.EmbeddingsUpdatedAt,
 	}
 	payload, err := json.Marshal(state)
 	if err != nil {
@@ -250,8 +363,14 @@ func WriteBuildState(opts WriteBuildStateOptions) (*BuildState, error) {
 // error, after emitting one warning naming the sidecar and the problem —
 // a build MUST NOT fail solely because its sidecar is corrupt; the caller
 // falls back to a full rebuild. A present, valid sidecar decodes with
-// Files exactly as written. The only hard error is an empty database
-// path: a programming error upstream of every fallback.
+// Files exactly as written, and with the embeddings completeness group
+// exactly as written too: a version-1 sidecar from before spec 009 added
+// the group decodes successfully with the group zero-valued — the fields
+// are optional with omitempty, so their absence is the old shape, not
+// corruption, and no version bump separates the two (009 data-model §4).
+// Consumers decide what a zero-valued group means; the sidecar layer
+// never does. The only hard error is an empty database path: a
+// programming error upstream of every fallback.
 func ReadBuildState(opts ReadBuildStateOptions) (*BuildState, error) {
 	if opts.DB == "" {
 		return nil, errors.New("build state: database path is empty")

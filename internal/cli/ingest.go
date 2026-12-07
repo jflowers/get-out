@@ -356,14 +356,17 @@ func wireIngestBuildTrigger(flags *ingestFlags, opts *ingest.Options, startup *i
 		opts.Stderr = os.Stderr
 	}
 
-	// NewDebouncer enforces the 1s debounce floor.
+	// NewDebouncer enforces the 1s debounce floor. The embedding options
+	// ride along so a trigger-built database matches a manually built one
+	// vector for vector (009 FR-014, T013).
 	debouncer, err := build.NewDebouncer(build.DebouncerOptions{
-		Window:   debounce,
-		RawRoot:  paths.RawRoot,
-		DB:       paths.DB,
-		LockWait: lockTimeout,
-		Warn:     opts.Stderr,
-		Metadata: metadata,
+		Window:     debounce,
+		RawRoot:    paths.RawRoot,
+		DB:         paths.DB,
+		LockWait:   lockTimeout,
+		Warn:       opts.Stderr,
+		Metadata:   metadata,
+		Embeddings: resolveEmbeddingsOptions(startup.settings),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("ingest: %w", err)

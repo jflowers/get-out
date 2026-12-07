@@ -6,7 +6,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
+	"time"
+
+	"github.com/jflowers/get-out/pkg/rawrecord"
 )
 
 // FingerprintFile computes the change-detection fingerprint of the file at
@@ -126,4 +130,37 @@ func CompareFiles(current map[string]FileFingerprint, prev *BuildState) ChangeSe
 	sort.Strings(cs.Unchanged)
 	sort.Strings(cs.Deleted)
 	return cs
+}
+
+// fingerprintTree walks the raw tree and returns every day file's current
+// fingerprint plus the walk's counts — the cold pass a full rebuild runs
+// before its populate walk (build-incremental FR-001's fallback ordering:
+// the sidecar Full writes then describes a snapshot at or before the
+// rebuild's reads, so a file changing between this pass and the populate
+// walk differs from the recorded fingerprint and is re-detected by the
+// next build, never silently skipped). The records themselves are
+// discarded — this pass classifies, it never applies. A file skipped
+// because its shared lock could not be acquired stays out of the map, so
+// the sidecar never records it as processed and the next build picks it
+// up.
+func fingerprintTree(rawRoot string, lockWait time.Duration, warn io.Writer) (map[string]FileFingerprint, *WalkResult, error) {
+	current := make(map[string]FileFingerprint)
+	walkResult, err := Walk(WalkOptions{
+		RawRoot:  rawRoot,
+		LockWait: lockWait,
+		Warn:     warn,
+		OnFile: func(rel string, _ []rawrecord.MessageRecord) error {
+			abs := filepath.Join(rawRoot, filepath.FromSlash(rel))
+			fp, fpErr := FingerprintFile(abs)
+			if fpErr != nil {
+				return fpErr
+			}
+			current[rel] = fp
+			return nil
+		},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return current, walkResult, nil
 }

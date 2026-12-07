@@ -9,12 +9,15 @@ import (
 	"github.com/jflowers/get-out/pkg/store"
 )
 
-// This file is the untrusted-content sanitization test surface of
+// This file is the untrusted-content framing test surface of
 // openspec/changes/treat-slack-content-as-untrusted-in-mcp tasks 1.1
-// through 1.3: every blocked codepoint class, invalid-UTF-8 replacement,
-// CR/CRLF normalization, international-text preservation, rune-boundary
-// truncation, delimiter-substring escaping, and the wiring of the whole
-// pipeline through Presenter.PresentMessage.
+// through 1.3: rune-boundary truncation, delimiter-substring escaping, and
+// the wiring of the whole pipeline through Presenter.PresentMessage. The
+// normalization cases themselves — blocked codepoint classes, invalid-UTF-8
+// replacement, CR/CRLF normalization, international-text preservation —
+// moved to pkg/sanitize's own test surface with the shared authority
+// (009 FR-013, spec-review iteration-2 finding 5); the delegation through
+// sanitizeUntrustedString is exercised by the pipeline tests below.
 
 // untrustedBody returns the content between the untrusted-content
 // delimiters, failing the test when the framing is not the exact shape
@@ -53,110 +56,6 @@ func untrustedFramedJSON(t *testing.T, body string) string {
 		t.Fatalf("marshal framed body: %v", err)
 	}
 	return string(blob)
-}
-
-// TestSanitizeUntrustedString_BlockedCodepointsRemoved covers
-// mcp-untrusted-content FR-002 and FR-003: every codepoint in the
-// blocklists — the ASCII control ranges, DEL, the bidi overrides and
-// isolates, and the zero-width characters — is removed, with the range
-// edges pinned so a widened or narrowed blocklist fails the test.
-func TestSanitizeUntrustedString_BlockedCodepointsRemoved(t *testing.T) {
-	blocked := []rune{
-		0x00, 0x01, 0x08, // 0x00-0x08 edges
-		0x0B, 0x0C, // VT, FF
-		0x0E, 0x0F, 0x1F, // 0x0E-0x1F edges
-		0x7F,                                   // DEL
-		0x202A, 0x202B, 0x202C, 0x202D, 0x202E, // bidi overrides
-		0x2066, 0x2067, 0x2068, 0x2069, // bidi isolates
-		0x200B, 0x200C, 0x200D, // ZWSP, ZWNJ, ZWJ
-		0xFEFF, // BOM / zero-width no-break space
-	}
-	for _, r := range blocked {
-		in := "a" + string(r) + "b"
-		if got := sanitizeUntrustedString(in); got != "ab" {
-			t.Errorf("sanitizeUntrustedString(%q) = %q, want \"ab\" (blocked U+%04X removed)", in, got, r)
-		}
-	}
-}
-
-// TestSanitizeUntrustedString_PreservedCodepoints covers
-// mcp-untrusted-content FR-002 and FR-003: newline and horizontal tab
-// survive the control pass, and legitimate international text — CJK,
-// Arabic, emoji, combining marks — passes through unchanged because none
-// of it is in the blocklists.
-func TestSanitizeUntrustedString_PreservedCodepoints(t *testing.T) {
-	cases := []struct {
-		name string
-		in   string
-	}{
-		{"newline preserved", "line1\nline2"},
-		{"tab preserved", "a\tb\tc"},
-		{"printable ASCII preserved", "hello world 123 !@#"},
-		{"CJK preserved", "你好，世界"},
-		{"Arabic preserved", "مرحبا بالعالم"},
-		{"emoji preserved", "👍 🎉"},
-		{"combining mark preserved", "e\u0301"},
-		{"replacement character preserved", "already\uFFFDclean"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := sanitizeUntrustedString(tc.in); got != tc.in {
-				t.Errorf("sanitizeUntrustedString(%q) = %q, want the input unchanged", tc.in, got)
-			}
-		})
-	}
-}
-
-// TestSanitizeUntrustedString_InvalidUTF8Replaced covers
-// mcp-untrusted-content FR-002: each run of invalid UTF-8 bytes becomes
-// U+FFFD before any other rule, and the output is always valid UTF-8.
-// Valid multibyte sequences are untouched.
-func TestSanitizeUntrustedString_InvalidUTF8Replaced(t *testing.T) {
-	cases := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{"lone invalid byte", "a\xffb", "a\uFFFDb"},
-		{"adjacent invalid bytes are one run", "\xff\xfe", "\uFFFD"},
-		{"truncated multibyte sequence", "ok\xe2\x82", "ok\uFFFD"},
-		{"valid multibyte untouched", "héllo", "héllo"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := sanitizeUntrustedString(tc.in)
-			if got != tc.want {
-				t.Errorf("sanitizeUntrustedString(%q) = %q, want %q", tc.in, got, tc.want)
-			}
-			if !utf8.ValidString(got) {
-				t.Errorf("sanitizeUntrustedString(%q) = %q is not valid UTF-8", tc.in, got)
-			}
-		})
-	}
-}
-
-// TestSanitizeUntrustedString_CRLFNormalized covers
-// mcp-untrusted-content FR-002: a CRLF pair becomes a single newline, a
-// lone CR becomes a newline, and a plain LF is untouched.
-func TestSanitizeUntrustedString_CRLFNormalized(t *testing.T) {
-	cases := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{"mixed CR and CRLF", "a\r\nb\rc", "a\nb\nc"},
-		{"CRLF becomes one LF", "a\r\nb", "a\nb"},
-		{"consecutive CRLF pairs", "a\r\n\r\nb", "a\n\nb"},
-		{"lone CR becomes LF", "a\rb", "a\nb"},
-		{"LF untouched", "a\nb", "a\nb"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := sanitizeUntrustedString(tc.in); got != tc.want {
-				t.Errorf("sanitizeUntrustedString(%q) = %q, want %q", tc.in, got, tc.want)
-			}
-		})
-	}
 }
 
 // TestTruncateToBytes_RuneBoundaries covers mcp-untrusted-content FR-004:

@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/jflowers/get-out/pkg/config"
+	"github.com/jflowers/get-out/pkg/ollama"
 	"github.com/jflowers/get-out/pkg/store"
 )
 
@@ -113,6 +115,21 @@ type Options struct {
 	// rule); writes are best-effort, and a failed or blocked write is
 	// contained by the audit logger, never propagated to a tool caller.
 	AuditSink io.Writer
+
+	// Embeddings is the optional semantic-search section
+	// (Settings.Embeddings) the server consumes (009 FR-001). Nil, or a
+	// section with Enabled false, leaves the feature inert: New
+	// constructs no embedder and no embeddings store, the five query
+	// tools serve normally, and semantic_search returns its structured
+	// not-enabled error (FR-011). When Enabled is true, New builds the
+	// query embedder from Endpoint and Model and the embeddings read
+	// surface guarding Dimensions. Like DataDir, New does not re-apply
+	// the loader's defaults — a present-but-unfilled section is the
+	// loader's applyDefaults to complete; validation of the values the
+	// loader performs (Settings.Validate) is trusted here, and a
+	// malformed Dimensions from a library caller that bypassed the
+	// loader fails construction naming the field.
+	Embeddings *config.EmbeddingsConfig
 }
 
 // Server is a validated, open read-only archive server (design decision 1):
@@ -121,9 +138,11 @@ type Options struct {
 // profile name New's resolution pinned at construction, the audit sink
 // Options injected for the per-serve audit logger, and the resolved
 // database path for error provenance. It owns no transport
-// and no tools in this slice — task 2.2 adds stdio serving and tasks 3.3
-// through 3.7 add the five tool handlers, all composed over View. The zero
-// value is not usable; New is the only constructor.
+// and no tools in this slice — task 2.2 adds stdio serving, tasks 3.3
+// through 3.7 add the five tool handlers composed over View, and 009 adds
+// semantic_search composed over the View plus the server-scoped embeddings
+// surfaces below. The zero value is not usable; New is the only
+// constructor.
 type Server struct {
 	// store is the read-only database handle. The store's Close is
 	// idempotent, so Server.Close may be called any number of times.
@@ -166,6 +185,47 @@ type Server struct {
 	// carried so Close and lifecycle errors can name the database
 	// (FR-001's path-naming discipline).
 	dbPath string
+
+	// embedder embeds semantic_search queries through the configured
+	// Ollama endpoint. Nil when embeddings are not enabled (009 FR-001):
+	// semantic_search then returns its structured not-enabled error and
+	// the five query tools serve normally (FR-011). Non-nil embedders
+	// hold no database handle and stay usable across Close.
+	embedder QueryEmbedder
+
+	// embeddings is the read surface over message_embeddings, sharing
+	// the read-only store handle the view reads, so it surfaces the same
+	// closed-store errors after Close. Nil when embeddings are not
+	// enabled. An embeddings store over a pre-embeddings database
+	// (user_version 1, no message_embeddings table) still constructs and
+	// reports its absent table per query — ErrNoSuchTable — which
+	// semantic_search translates into the FR-011 unavailable condition.
+	embeddings store.EmbeddingsStore
+
+	// allowlist is the conversation-ID snapshot New resolved for the
+	// view, carried separately because the embeddings scan is not a View
+	// method and takes the allowlist directly; by construction the two
+	// are the same set, so the scan's authorization cannot drift from
+	// the view's (FR-008).
+	allowlist []string
+}
+
+// QueryEmbedder embeds one sanitized query text into the vector space
+// semantic_search scores stored message vectors against. It is the slice
+// of *ollama.Client's surface the serving path uses — Embed — as an
+// interface so construction and tests share one seam: New injects the
+// real client, built with no automatic retries because the serve path
+// bounds each embed with its own 30-second deadline and leaves retrying
+// to the MCP caller (FR-012), and tests inject a deterministic fake. The
+// interface is defined here, at its consumer's wiring point rather than
+// in pkg/ollama, so the client stays ignorant of the serving path.
+type QueryEmbedder interface {
+	// Embed returns the vector for text, honoring ctx. The caller
+	// sanitizes text before it reaches the embedder (FR-013); the
+	// returned vector's length MUST match the stored vectors'
+	// dimensionality, which the scan enforces with a structured
+	// DimensionMismatchError.
+	Embed(ctx context.Context, text string) ([]float32, error)
 }
 
 // New validates the server's effective configuration, opens the archive
@@ -247,7 +307,30 @@ func New(opts Options) (*Server, error) {
 		}
 		return nil, fmt.Errorf("construct view over %s: %w", resolved, err)
 	}
-	return &Server{store: st, view: view, presenter: presenter, profile: resolution.profile, auditSink: opts.AuditSink, dbPath: resolved}, nil
+	// Semantic search is optional (009 FR-001): a server built without
+	// an enabled embeddings section serves the five query tools while
+	// semantic_search degrades per FR-011. When the section is present
+	// and enabled, New constructs the query embedder — the real Ollama
+	// client, built with no automatic retries because the serve path
+	// bounds each embed with its own deadline (FR-012) — and the
+	// embeddings read surface over the same read-only store the view
+	// reads. The loader validated the section; a malformed Dimensions
+	// from a library caller that bypassed the loader fails here at
+	// construction, naming the operation, with the just-opened store
+	// closed.
+	var embedder QueryEmbedder
+	var embeddings store.EmbeddingsStore
+	if opts.Embeddings != nil && opts.Embeddings.Enabled {
+		embedder = ollama.NewClient(opts.Embeddings.Endpoint, opts.Embeddings.Model, ollama.WithEmbedRetries(0))
+		embeddings, err = store.NewBLOBEmbeddingsStore(st, opts.Embeddings.Dimensions)
+		if err != nil {
+			if closeErr := st.Close(); closeErr != nil {
+				return nil, errors.Join(fmt.Errorf("construct embeddings store over %s: %w", resolved, err), closeErr)
+			}
+			return nil, fmt.Errorf("construct embeddings store over %s: %w", resolved, err)
+		}
+	}
+	return &Server{store: st, view: view, presenter: presenter, profile: resolution.profile, auditSink: opts.AuditSink, dbPath: resolved, embedder: embedder, embeddings: embeddings, allowlist: resolution.allowlist}, nil
 }
 
 // View returns the server's allowlist-gated read surface — the only query

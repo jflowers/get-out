@@ -277,15 +277,18 @@ func tamperUserVersion(t testing.TB, path string, version int) {
 	}
 }
 
-// TestNew_VersionMismatchRefusedInBothDirections pins FR-001's
-// version-mismatch scenario at the New boundary, in both directions the
-// store's gate names: a database stamped older than the binary's migrations
-// and one stamped newer. The tampering runs through a raw writable
-// connection over a schema-correct, cleanly closed database, so the version
-// gate is the only check that can refuse it — and New must refuse it with
+// TestNew_AcceptsOlderVersionRefusesNewer pins the version-skew rule at
+// the New boundary (009 contracts/embeddings.md, spec-review finding 11):
+// a database stamped newer than the binary's migrations is refused with
 // the store's reason (naming both versions) wrapped in the database path,
-// never migrating it and never serving it.
-func TestNew_VersionMismatchRefusedInBothDirections(t *testing.T) {
+// never migrating it and never serving it, while an older database is
+// valid and constructs the server — optional features whose tables are
+// missing degrade per-query (the embeddings store's ErrNoSuchTable), so
+// serve starts normally on a pre-change database (FR-011) and the five
+// existing tools keep serving. The tampering runs through a raw writable
+// connection over a schema-correct, cleanly closed database, so the
+// version gate is the only check that can refuse the newer case.
+func TestNew_AcceptsOlderVersionRefusesNewer(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "slack.db")
 	s, err := store.Open(path)
 	if err != nil {
@@ -300,33 +303,36 @@ func TestNew_VersionMismatchRefusedInBothDirections(t *testing.T) {
 		t.Fatalf("resolve %s: %v", path, err)
 	}
 
-	cases := []struct {
-		name      string
-		version   int
-		direction string
-	}{
-		{"older than the binary", 0, "older"},
-		{"newer than the binary", expected + 98, "newer"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			tamperUserVersion(t, path, tc.version)
+	t.Run("older than the binary constructs the server", func(t *testing.T) {
+		tamperUserVersion(t, path, 0)
 
-			_, err := New(Options{DBPath: path})
-			if err == nil {
-				t.Fatalf("New() succeeded with user_version %d, want the mismatch refused", tc.version)
+		server, err := New(Options{DBPath: path})
+		if err != nil {
+			t.Fatalf("New() on a database with user_version 0: want success, got: %v", err)
+		}
+		if err := server.Close(); err != nil {
+			t.Fatalf("close server constructed over an older database: %v", err)
+		}
+	})
+
+	t.Run("newer than the binary is refused", func(t *testing.T) {
+		version := expected + 98
+		tamperUserVersion(t, path, version)
+
+		_, err := New(Options{DBPath: path})
+		if err == nil {
+			t.Fatalf("New() succeeded with user_version %d, want the mismatch refused", version)
+		}
+		for _, want := range []string{
+			resolved,
+			fmt.Sprintf("database schema version is %d", version),
+			fmt.Sprintf("newer than the version %d this binary expects", expected),
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("New() error = %q, want it to name %q", err.Error(), want)
 			}
-			for _, want := range []string{
-				resolved,
-				fmt.Sprintf("database schema version is %d", tc.version),
-				fmt.Sprintf("%s than the version %d this binary expects", tc.direction, expected),
-			} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("New() error = %q, want it to name %q", err.Error(), want)
-				}
-			}
-		})
-	}
+		}
+	})
 }
 
 // TestNew_TraversalDatabasePathRejectedBeforeFilesystemTouch pins FR-001's

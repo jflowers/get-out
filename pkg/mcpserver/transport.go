@@ -111,6 +111,19 @@ var errImmediateShutdown = errors.New("second shutdown signal, tool call cancell
 // this context when the window expires or a second signal arrives.
 type ToolHandler[In, Out any] func(ctx context.Context, view *store.View, presenter *Presenter, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, Out, error)
 
+// ServerToolHandler is ToolHandler's server-scoped variant: the handler
+// receives the Server itself rather than just its View and Presenter. It
+// exists for the one tool whose dependencies live on the server rather
+// than in a message query path — semantic_search, which embeds the query
+// through the server's configured embeddings client and scans the
+// server's embeddings store before hydrating its hits through the same
+// allowlist-gated View every other tool reads (FR-007). The
+// server-scoped surface stays the exception: the View rule (mcp-server
+// FR-003) still governs every message read, and handlers that need only
+// a View keep ToolHandler's narrower, more testable shape. Error
+// semantics and ctx rules are ToolHandler's.
+type ServerToolHandler[In, Out any] func(ctx context.Context, srv *Server, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, Out, error)
+
 // toolRegistration is one registry entry: the tool definition plus the
 // generic-adapter closure that binds it (with in-flight tracking, the
 // shutdown dispatch gate, and the per-invocation audit line) to an SDK
@@ -124,8 +137,9 @@ type toolRegistration struct {
 
 // The package-level tool registry is the one deliberate exception to the
 // convention pack's no-mutable-package-state rule (CS-007), and it exists for
-// a merge-topology reason: the five tool handlers land as tasks 3.3-3.7, each
-// in its own file developed in a parallel worktree, and none of them may edit
+// a merge-topology reason: the tool handlers land one file per tool (the
+// five query tools as tasks 3.3-3.7, semantic_search with 009), each
+// developed in its own worktree, and none of them may edit
 // a shared file to be seen by the server. Each per-tool file therefore
 // registers itself from its init function — the same pattern database/sql
 // drivers and image formats use — and serve binds whatever the registry holds
@@ -137,39 +151,42 @@ var (
 	registryNames = map[string]struct{}{}
 )
 
-// RegisterTool registers tool and its typed handler for every server this
-// package serves. It is the registration surface the per-tool files use; the
-// exact shape Phase 3 files follow is:
+// RegisterServerTool registers tool and its server-scoped typed handler
+// for every server this package serves. It is the registration primitive
+// carrying the validation, in-flight tracking, and shutdown gating;
+// RegisterTool is its View-and-Presenter form. The exact shape a
+// server-scoped per-tool file follows is:
 //
 //	func init() {
-//	    RegisterTool(&mcp.Tool{
-//	        Name:        "search_messages",
-//	        Description: "full-text search over archived messages",
-//	    }, handleSearchMessages)
+//	    RegisterServerTool(&mcp.Tool{
+//	        Name:        "semantic_search",
+//	        Description: "semantic search over archived messages",
+//	    }, handleSemanticSearch)
 //	}
 //
-//	func handleSearchMessages(ctx context.Context, view *store.View, presenter *Presenter, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, searchOutput, error) {
-//	    // validate in, translate to a View call, shape the response
+//	func handleSemanticSearch(ctx context.Context, srv *Server, req *mcp.CallToolRequest, in semanticSearchInput) (*mcp.CallToolResult, semanticSearchOutput, error) {
+//	    // validate in, embed and scan through the server's embeddings
+//	    // surface, hydrate and present through the View and Presenter
 //	}
 //
-// with the input and output structs and the handler living entirely in that
-// file. Registration is expected during package init; nothing in this package
-// re-reads the registry until a Server serves, so registrations racing with
-// an active serve are not ordered.
+// with the input and output structs and the handler living entirely in
+// that file. Registration is expected during package init; nothing in
+// this package re-reads the registry until a Server serves, so
+// registrations racing with an active serve are not ordered.
 //
-// RegisterTool panics — like database/sql.Register and the SDK's own
-// mcp.AddTool — on a registration bug: a nil tool or handler, a duplicate
-// tool name, or a definition the SDK rejects (an invalid name, or an In type
-// whose JSON Schema cannot be inferred). These are programming errors best
-// caught at init time with the offending tool named, not at first serve. The
-// panics are raised while no registry lock is held, so a recovered panic
-// cannot leave the registry deadlocked.
-func RegisterTool[In, Out any](tool *mcp.Tool, handler ToolHandler[In, Out]) {
+// RegisterServerTool panics — like database/sql.Register and the SDK's
+// own mcp.AddTool — on a registration bug: a nil tool or handler, a
+// duplicate tool name, or a definition the SDK rejects (an invalid name,
+// or an In type whose JSON Schema cannot be inferred). These are
+// programming errors best caught at init time with the offending tool
+// named, not at first serve. The panics are raised while no registry lock
+// is held, so a recovered panic cannot leave the registry deadlocked.
+func RegisterServerTool[In, Out any](tool *mcp.Tool, handler ServerToolHandler[In, Out]) {
 	if tool == nil {
-		panic("mcpserver: RegisterTool called with a nil tool")
+		panic("mcpserver: RegisterServerTool called with a nil tool")
 	}
 	if handler == nil {
-		panic(fmt.Sprintf("mcpserver: RegisterTool called for tool %q with a nil handler", tool.Name))
+		panic(fmt.Sprintf("mcpserver: RegisterServerTool called for tool %q with a nil handler", tool.Name))
 	}
 
 	reg := toolRegistration{
@@ -191,7 +208,7 @@ func RegisterTool[In, Out any](tool *mcp.Tool, handler ToolHandler[In, Out]) {
 					return nil, zero, err
 				}
 				defer finish()
-				result, out, handlerErr := handler(dispatchCtx, srv.View(), srv.Presenter(), req, input)
+				result, out, handlerErr := handler(dispatchCtx, srv, req, input)
 				// Exactly one line per invocation regardless of outcome
 				// (mcp-profiles-FR-004): success, handler validation
 				// error, not-found, and store failure all land here, once.
@@ -213,8 +230,40 @@ func RegisterTool[In, Out any](tool *mcp.Tool, handler ToolHandler[In, Out]) {
 	reg.bind(mcp.NewServer(&mcp.Implementation{Name: registrationValidatorName}, nil), nil, nil, nil)
 
 	if !addRegistration(tool.Name, reg) {
-		panic(fmt.Sprintf("mcpserver: RegisterTool: tool %q is already registered", tool.Name))
+		panic(fmt.Sprintf("mcpserver: RegisterServerTool: tool %q is already registered", tool.Name))
 	}
+}
+
+// RegisterTool registers tool and its typed handler — the View-and-
+// Presenter form — for every server this package serves. It is the
+// registration surface the per-tool files use; the exact shape they
+// follow is:
+//
+//	func init() {
+//	    RegisterTool(&mcp.Tool{
+//	        Name:        "search_messages",
+//	        Description: "full-text search over archived messages",
+//	    }, handleSearchMessages)
+//	}
+//
+//	func handleSearchMessages(ctx context.Context, view *store.View, presenter *Presenter, req *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, searchOutput, error) {
+//	    // validate in, translate to a View call, shape the response
+//	}
+//
+// with the input and output structs and the handler living entirely in
+// that file. RegisterTool delegates to RegisterServerTool with an adapter
+// that opens the server-scoped handler's narrower View-and-Presenter
+// surface, so both forms share one registration, in-flight tracking, and
+// shutdown path. It panics under the same conditions RegisterServerTool
+// does, including on a nil ToolHandler — the adapter would otherwise
+// defer that panic to the first dispatch.
+func RegisterTool[In, Out any](tool *mcp.Tool, handler ToolHandler[In, Out]) {
+	if handler == nil {
+		panic(fmt.Sprintf("mcpserver: RegisterTool called for tool %q with a nil handler", tool.Name))
+	}
+	RegisterServerTool(tool, func(ctx context.Context, srv *Server, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, Out, error) {
+		return handler(ctx, srv.View(), srv.Presenter(), req, input)
+	})
 }
 
 // addRegistration appends reg to the package registry under the registry

@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 // seedMessage inserts one message row through raw SQL so lifecycle tests
@@ -393,76 +395,127 @@ func TestOpenReadOnly_RefusesDatabaseNeedingWALRecovery(t *testing.T) {
 	}
 }
 
-// TestOpenReadOnly_RefusesVersionMismatchInBothDirections pins the version
-// gate of design decision 13: a read-only open never migrates and refuses a
-// schema version older or newer than the binary expects, naming both
-// versions, and leaves the database byte-for-byte unmodified.
-func TestOpenReadOnly_RefusesVersionMismatchInBothDirections(t *testing.T) {
+// TestOpenReadOnly_AcceptsOlderVersionRefusesNewer pins the version-skew
+// rule (009 contracts/embeddings.md, spec-review finding 11): a read-only
+// open never migrates, refuses only a schema version newer than the binary
+// expects — naming both versions and leaving the file byte-for-byte
+// unmodified — and accepts an older database, whose missing
+// optional-feature tables surface per-query as ErrNoSuchTable instead of
+// failing the open (FR-011).
+func TestOpenReadOnly_AcceptsOlderVersionRefusesNewer(t *testing.T) {
 	expected, err := currentSchemaVersion()
 	if err != nil {
 		t.Fatalf("load embedded migrations: %v", err)
 	}
 
-	cases := []struct {
-		name    string
-		version int
-	}{
-		{"older than the binary", 0},
-		{"newer than the binary", expected + 98},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			path := filepath.Join(dir, "store.db")
+	t.Run("older than the binary opens and degrades per-query", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "store.db")
 
-			s, err := Open(path)
-			if err != nil {
-				t.Fatalf("open writable store: %v", err)
-			}
-			if err := s.Close(); err != nil {
-				t.Fatalf("close writable store: %v", err)
-			}
+		// Build a genuine version-1 database — the state a pre-embeddings
+		// binary leaves behind — by applying only the embedded 0001 script
+		// through the real loader, not a paraphrase of it.
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatalf("open raw connection: %v", err)
+		}
+		initScript, err := fs.ReadFile(migrationsFS, "migrations/0001_init.sql")
+		if err != nil {
+			t.Fatalf("read embedded 0001_init.sql: %v", err)
+		}
+		v1 := fstest.MapFS{"migrations/0001_init.sql": &fstest.MapFile{Data: initScript}}
+		if err := migrateFS(db, v1); err != nil {
+			t.Fatalf("build a version-1 database from the embedded 0001 script: %v", err)
+		}
+		seedVersionOneRows(t, db)
+		if err := db.Close(); err != nil {
+			t.Fatalf("close the version-1 database: %v", err)
+		}
 
-			// Tamper the stored version through a raw writable connection;
-			// the value is an int from this test, never caller text.
-			raw, err := sql.Open("sqlite", path)
-			if err != nil {
-				t.Fatalf("open raw connection: %v", err)
-			}
-			if _, err := raw.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, tc.version)); err != nil {
-				t.Fatalf("stamp tampered user_version: %v", err)
-			}
-			if err := raw.Close(); err != nil {
-				t.Fatalf("close raw connection: %v", err)
-			}
+		before := fileChecksum(t, path)
 
-			before := fileChecksum(t, path)
+		ro, err := OpenReadOnly(path)
+		if err != nil {
+			t.Fatalf("read-only open of a version-1 database: want success, got: %v", err)
+		}
+		defer ro.Close()
 
-			ro, err := OpenReadOnly(path)
-			if err == nil {
-				ro.Close()
-				t.Fatalf("read-only open with stored version %d: want an error, got nil", tc.version)
-			}
-			if !strings.Contains(err.Error(), strconv.Itoa(tc.version)) ||
-				!strings.Contains(err.Error(), strconv.Itoa(expected)) {
-				t.Errorf("error must name the stored version %d and the expected version %d, got: %v", tc.version, expected, err)
-			}
-			if ro != nil {
-				t.Errorf("failed read-only open must return a nil store")
-			}
+		// The v1 tables still serve: the five existing tools' surface is
+		// intact on a pre-embeddings database.
+		var messages int
+		if err := ro.db.QueryRow(`SELECT count(*) FROM messages`).Scan(&messages); err != nil {
+			t.Fatalf("query messages on a version-1 database: %v", err)
+		}
+		if messages != 1 {
+			t.Errorf("messages on a version-1 database = %d, want 1 (the seeded row)", messages)
+		}
 
-			if after := fileChecksum(t, path); !bytes.Equal(before[:], after[:]) {
-				t.Errorf("refused read-only open modified the database file")
-			}
-			// SQLite's read machinery may create or initialize the
-			// shared-memory index — a transient cache of the (empty) WAL,
-			// not the database — but nothing may be written through the
-			// write-ahead log itself.
-			if walInfo, err := os.Stat(sidecarPath(path, "-wal")); err == nil && walInfo.Size() != 0 {
-				t.Errorf("refused read-only open wrote %d bytes to the write-ahead log; want 0", walInfo.Size())
-			}
-		})
-	}
+		// The optional embeddings feature degrades per-query, never at
+		// open: the absent table surfaces as ErrNoSuchTable (FR-011).
+		embeddings, err := NewBLOBEmbeddingsStore(ro, 2)
+		if err != nil {
+			t.Fatalf("construct embeddings store over a read-only version-1 store: %v", err)
+		}
+		if _, err := embeddings.Count(context.Background()); !errors.Is(err, ErrNoSuchTable) {
+			t.Errorf("Count on a database without message_embeddings = %v, want an error wrapping ErrNoSuchTable", err)
+		}
+
+		if after := fileChecksum(t, path); !bytes.Equal(before[:], after[:]) {
+			t.Errorf("read-only open of an older database modified the database file")
+		}
+	})
+
+	t.Run("newer than the binary is refused", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "store.db")
+
+		s, err := Open(path)
+		if err != nil {
+			t.Fatalf("open writable store: %v", err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("close writable store: %v", err)
+		}
+
+		// Tamper the stored version through a raw writable connection;
+		// the value is an int from this test, never caller text.
+		raw, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatalf("open raw connection: %v", err)
+		}
+		if _, err := raw.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, expected+98)); err != nil {
+			t.Fatalf("stamp tampered user_version: %v", err)
+		}
+		if err := raw.Close(); err != nil {
+			t.Fatalf("close raw connection: %v", err)
+		}
+
+		before := fileChecksum(t, path)
+
+		ro, err := OpenReadOnly(path)
+		if err == nil {
+			ro.Close()
+			t.Fatalf("read-only open with stored version %d: want an error, got nil", expected+98)
+		}
+		if !strings.Contains(err.Error(), strconv.Itoa(expected+98)) ||
+			!strings.Contains(err.Error(), strconv.Itoa(expected)) {
+			t.Errorf("error must name the stored version %d and the expected version %d, got: %v", expected+98, expected, err)
+		}
+		if ro != nil {
+			t.Errorf("failed read-only open must return a nil store")
+		}
+
+		if after := fileChecksum(t, path); !bytes.Equal(before[:], after[:]) {
+			t.Errorf("refused read-only open modified the database file")
+		}
+		// SQLite's read machinery may create or initialize the
+		// shared-memory index — a transient cache of the (empty) WAL,
+		// not the database — but nothing may be written through the
+		// write-ahead log itself.
+		if walInfo, err := os.Stat(sidecarPath(path, "-wal")); err == nil && walInfo.Size() != 0 {
+			t.Errorf("refused read-only open wrote %d bytes to the write-ahead log; want 0", walInfo.Size())
+		}
+	})
 }
 
 // TestClose_ReturnsBusyCheckpointError pins store-schema FR-008's
