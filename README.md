@@ -1,24 +1,70 @@
 # get-out
 
-A CLI tool to export Slack messages (DMs, groups, channels) to a local archive (Drive removal Phase 0 — see Breaking Change notice below).
+A two-host Slack archive for AI agents: the collector (M1) streams and redacts
+message history; the archive host (lap1) ingests it append-only, indexes it
+into SQLite, and serves it read-only over MCP.
+
+## Architecture
+
+get-out runs as two roles on two hosts: the **collector** on M1, the host with
+the signed-in Slack session in Chrome, and the **server** on lap1, the archive
+host:
+
+```text
+collector -> POST /ingest -> raw/ -> build -> slack.db -> serve (MCP)
+```
+
+- **collect** (M1): incremental Chrome DevTools Protocol streaming of Slack
+  history, redacted before push
+- **ingest** (lap1): loopback-only append to the `raw/` JSONL tree — the sole
+  writer to `raw/`
+- **build** (lap1): rebuilds `slack.db`, the derived SQLite index, from `raw/`
+- **serve** (lap1): read-only MCP (Model Context Protocol) server over stdio
+  for local agents
+
+The collector reaches `ingest` through an SSH local forward, so no ingest port
+is exposed on the LAN. A single host can hold both roles by running `init`
+once per role — see [Both Roles on One Host](#both-roles-on-one-host).
 
 ## Features
 
-> **Breaking Change (2026-12-03, #19 Drive removal Phase 0):** `get-out export`, `auth login`, `list`, `discover`, `service install/uninstall` and Google Drive/OAuth integration have been removed. Existing Docs in Drive are untouched (owner's decision). Replacement `collect`/`status`/MCP pipeline lands in #20-#27 under epic #18. Orphaned credentials (`~/.get-out/credentials.json`, `token.json` 0600, OS keychain entries) and the v1 checkpoint (`~/.get-out/export-index.json`, replaced by `collector-state.json`) should be manually deleted — `doctor` warns and `init` shows migration notes. If you installed the v1 background service, remove it manually (its hourly job now fails): on macOS run `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.jflowers.get-out.plist`, then delete that plist and `~/.local/bin/get-out-wrapper.sh`; on Linux run `systemctl --user disable --now get-out.timer`, delete `~/.config/systemd/user/get-out.service`, `get-out.timer`, and the wrapper, then run `systemctl --user daemon-reload`. `doctor` detects the leftovers and prints these commands.
+- **Incremental collection**: [`get-out collect`](#collect-messages) streams
+  DMs, group messages, and channels over Chrome DevTools Protocol, follows
+  inline threads, and resumes from an ack-gated checkpoint
+  (`collector-state.json`); `--full` re-streams from oldest and
+  `--conversation` narrows the pass
+- **Redaction before push**: every record is classified and redacted by
+  Granite Guardian (via Ollama) on the collector host before it leaves
+- **Push over an SSH tunnel**: batches POST to the ingest receiver with 5xx
+  retries, and stable exit codes (0-7) drive launchd alerting
+- **Append-only ingest**:
+  [`get-out ingest`](#ingest-receiver-get-out-ingest-24) is the sole writer to
+  the `raw/` JSONL tree: loopback-only bind, day-bucketed files, fsync and
+  per-day-file locking, deduplication by content hash, and an optional
+  debounced rebuild trigger
+- **Rebuildable SQLite index**:
+  [`get-out build`](#rebuild-the-database-get-out-build) turns `raw/` into
+  `slack.db` via a temp-database atomic swap, with fingerprint-sidecar
+  incremental builds and a `--watch` timer; the `raw/` tree remains the
+  source of truth
+- **Read-only MCP serving**:
+  [`get-out serve`](#serve-the-archive-to-mcp-clients-get-out-serve-30) exposes
+  five tools over stdio with per-agent conversation allowlists (fail-closed),
+  untrusted-content delimiters, and a per-tool-call stderr audit log
+- **Role-aware self-service**: [`init`](#1-initialize-configuration) provisions
+  each host's role, [`doctor`](#health-checks-get-out-doctor) runs
+  role-specific health suites, [`status`](#check-status-get-out-status) reports
+  per-conversation freshness read-only, and
+  [`setup-browser`](#browser-setup-wizard) drives the Chrome/Slack credential
+  wizard
 
-- **Role-aware v2 CLI**: `init` selects each host's role (collector/server) and writes validated settings; `doctor` runs role-specific health suites; `status` reports per-conversation freshness from the collector checkpoint or `slack.db`
-- **Browser-based extraction**: Access DMs and private group messages via Chrome DevTools Protocol
-- **API-based extraction**: Access public/private channels via Slack bot token
-- **Pre-export validation**: Verifies Slack session before starting exports
-- **Name resolution**: Converts Slack user IDs to real names in exported documents
-- **People discovery**: Auto-populate user mappings from configured conversations
-- **Sensitivity filtering**: Paused in Phase 0 — markdown/sensitivity layer removed with `pkg/exporter` in #19; reintroduced in #22 with JSONL enrichment (Ollama + Granite Guardian)
+> **Breaking Change (2026-12-03, #19 Drive removal Phase 0):** `get-out export`, `auth login`, `list`, `discover`, `service install/uninstall` and Google Drive/OAuth integration have been removed. Existing Docs in Drive are untouched (owner's decision). Replacement `collect`/`status`/MCP pipeline lands in #20-#27 under epic #18. Orphaned credentials (`~/.get-out/credentials.json`, `token.json` 0600, OS keychain entries) and the v1 checkpoint (`~/.get-out/export-index.json`, replaced by `collector-state.json`) should be manually deleted — `doctor` warns and `init` shows migration notes. If you installed the v1 background service, remove it manually (its hourly job now fails): on macOS run `launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.jflowers.get-out.plist`, then delete that plist and `~/.local/bin/get-out-wrapper.sh`; on Linux run `systemctl --user disable --now get-out.timer`, delete `~/.config/systemd/user/get-out.service`, `get-out.timer`, and the wrapper, then run `systemctl --user daemon-reload`. `doctor` detects the leftovers and prints these commands.
 
 ## Prerequisites
 
-1. **Go 1.24+** - For building the binary
-2. **Chrome/Chromium** running with remote debugging enabled (for browser mode)
-3. **Slack workspace access** - Active session in browser or bot token
+1. **Go 1.25+** - For building the binary
+2. **Chrome/Chromium** - Collector host only; [`get-out setup-browser`](#browser-setup-wizard) launches it with a dedicated profile and remote debugging enabled
+3. **Slack workspace access** - Collector host only; an active session signed into Slack in that Chrome profile
 
 ## Installation
 
@@ -51,6 +97,218 @@ go build -o get-out ./cmd/get-out
 # Verify installation
 ./get-out --help
 ```
+
+## Setup
+
+Each host fills one role and sets up independently: install the binary, run
+`init` for that host's role, verify with `doctor`, then run the commands the
+role owns. The full flag references live in [Configuration](#configuration)
+and [Usage](#usage); this section is the per-host path through them.
+
+### Collector Host (M1)
+
+The collector host — M1 in the [architecture](#architecture) above — is the
+machine with the signed-in Slack session. It streams message history out of
+Chrome, redacts each record, and pushes the results to the archive over an
+SSH tunnel.
+
+**Prerequisites:**
+
+- **Chrome with remote debugging** — run
+  [`get-out setup-browser`](#browser-setup-wizard) once. It creates the
+  dedicated profile at `~/.get-out/chrome-data/` and launches Chrome with
+  remote debugging enabled.
+- **An active Slack session** — sign into Slack in that Chrome profile.
+  `collect` extracts the session's credentials at runtime; an expired
+  session surfaces as exit code 4.
+- **Conversation scope** — [`conversations.json`](#2-conversationsjson) in
+  the config directory, listing the conversations to collect with
+  `"export": true`.
+- **SSH key access to the archive host** — `collect` opens its tunnel by
+  spawning `ssh -N -L` non-interactively, so the key must work without a
+  password prompt.
+- **Ollama serving the Granite Guardian model** — required only when the
+  `ollama` section of `settings.json` enables redaction; see
+  `config/settings.json.example`.
+
+**Initialize the role:**
+
+```bash
+get-out init --role collector \
+  --ingest-endpoint https://lap1.example.com/ingest \
+  --ssh-target lap1
+```
+
+`--ingest-endpoint` is an HTTPS URL naming the archive host. Its port — 8765
+when the URL omits one — must match the port the archive's ingest receiver
+binds, and its path is the ingest path. `--ssh-target` takes an
+`[user@]host[:port]` target and defaults to `lap1`. Interactive `init`
+prompts for the same fields; non-interactive use requires `--role`. See
+[Initialize Configuration](#1-initialize-configuration) for every flag.
+
+**Verify with [`get-out doctor`](#health-checks-get-out-doctor):**
+
+```bash
+get-out doctor
+```
+
+With a `collector` section in `settings.json`, the collector suite runs:
+Chrome debug port reachable, Slack tab open, Slack token valid (via the
+`setup-browser` credential path), Ollama reachable with the model present
+(only when `ollama.enabled` is true), SSH reach to `collector.sshTarget`
+(default `lap1`), and ingest health at the endpoint's `/healthz`.
+
+**Run collection:**
+
+```bash
+get-out collect
+```
+
+One pass streams every conversation in scope, redacts each record, and
+pushes it to the archive. The checkpoint advances only after the archive
+acks, so an interrupted pass resumes without loss. Schedule the pass with
+launchd — see [Schedule with launchd](#schedule-with-launchd-every-15-minutes)
+— and watch freshness with [`get-out status`](#check-status-get-out-status).
+Full flag reference: [Collect Messages](#collect-messages).
+
+### Server Host (lap1)
+
+The server host — lap1 in the architecture above — is the archive machine.
+It receives raw records append-only, indexes them into `slack.db`, and
+serves that database read-only to local agents over MCP.
+
+**Prerequisites:**
+
+- **A writable `dataDir`** — default `~/.get-out/data`, holding the `raw/`
+  tree and `slack.db`. Create it before the first `doctor` run
+  (`mkdir -p ~/.get-out/data`); the ingest receiver also creates it on
+  startup.
+- **A loopback `ingestBind`** — default `127.0.0.1:8080`. The receiver binds
+  loopback only, and the collector reaches it through the SSH tunnel.
+- **An SSH server accepting the collector's key** — the tunnel lands on
+  this host's loopback.
+- **A profile map for agents** — `mcp-profiles.json` (owner-only `0600`)
+  named by `server.mcpAccessConfig`; see
+  [Per-Agent Profiles](#per-agent-profiles---profile-31).
+
+**Initialize the role:**
+
+```bash
+get-out init --role server --ingest-bind 127.0.0.1:8765
+```
+
+`init` seeds `server.dataDir` (`~/.get-out/data`), `server.ingestBind`
+(`127.0.0.1:8080`), and `server.mcpAccessConfig`; each also has a flag
+(`--data-dir`, `--ingest-bind`, `--mcp-config`). Passing
+`--ingest-bind 127.0.0.1:8765` aligns the configured bind with the
+receiver's default port, so `doctor`'s listening check, a bare
+`get-out ingest`, and the collector's endpoint port all agree on 8765. See
+[Initialize Configuration](#1-initialize-configuration) for every flag.
+
+**Verify with [`get-out doctor`](#health-checks-get-out-doctor):**
+
+```bash
+get-out doctor
+```
+
+With a `server` section in `settings.json`, the server suite runs:
+`server.dataDir` present and writable, ingest listening on
+`server.ingestBind`, `slack.db` present and fresh, and the MCP access
+config parseable when configured.
+
+**Run the archive:** three commands own the server side, and their flags
+must agree with the settings `init` wrote — `doctor` probes the configured
+`ingestBind`, and `build` and `serve` resolve the configured `dataDir`:
+
+```bash
+# The ingest receiver — the sole writer to raw/. --archive-root matches
+# server.dataDir (the receiver's own default is ~/.get-out); --build runs
+# a debounced incremental slack.db rebuild after each ingested batch.
+get-out ingest --archive-root ~/.get-out/data --build
+```
+
+- [`get-out ingest`](#ingest-receiver-get-out-ingest-24) — the long-running
+  receiver. Keep it running; it drains in-flight requests on
+  `SIGINT`/`SIGTERM` and exits 0.
+- [`get-out build`](#rebuild-the-database-get-out-build) — rebuilds
+  `slack.db` from `raw/`. With `ingest --build` above, debounced
+  incremental builds run automatically; `get-out build --watch` is the
+  standalone alternative — see [Build triggers](#build-triggers).
+- [`get-out serve`](#serve-the-archive-to-mcp-clients-get-out-serve-30) —
+  the read-only MCP server. `serve` runs per agent, launched by that
+  agent's MCP client (opencode, for example) as its own
+  `get-out serve --profile <name>` process over stdio — there is no daemon
+  to start.
+
+**Connect an agent (opencode):** opencode reads servers from
+`opencode.json`/`opencode.jsonc` under `mcp.servers`, launches each one
+itself, and speaks MCP over the process's stdin/stdout — no URL, socket, or
+network listener to configure. stdout is the MCP wire; every diagnostic —
+the per-tool-call audit log included — goes to stderr. Place the config
+globally at `~/.config/opencode/opencode.jsonc` or per project at
+`<project>/opencode.json`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "get-out": {
+        "type": "local",
+        "command": [
+          "get-out",
+          "serve",
+          "--profile", "herdr"
+        ]
+      }
+    }
+  }
+}
+```
+
+With no `--db`, the server opens `<server.dataDir>/slack.db` — the database
+[`get-out build`](#rebuild-the-database-get-out-build) maintains from `raw/`.
+Swap the `command` array for the `--db` and `--allowlist` forms:
+
+```jsonc
+// --db override — an explicit database path (overrides server.dataDir):
+"command": ["get-out", "serve", "--db", "/data/archive/slack.db",
+            "--profile", "herdr"]
+
+// --allowlist debugging — one-off IDs that skip the profile map entirely:
+"command": ["get-out", "serve", "--allowlist", "C06SERVA,C06SERVB"]
+```
+
+The audit log emits one line per tool call. opencode discards a launched
+server's stderr by default, so persist the trail by redirecting it
+(`2>> ~/.get-out/serve-audit.log`) or through a process supervisor — see
+[Audit Log](#audit-log) for the line's fields and delivery behavior.
+
+`--profile` resolves its conversation list once at startup through the
+five-step allowlist precedence chain documented in
+[Per-Agent Profiles](#per-agent-profiles---profile-31). Each serve process
+serves exactly one profile: to connect several agents, add one entry per
+profile — the multi-entry pattern and the connection check live in
+[Configure opencode](#configure-opencode) and
+[Verify on lap1](#verify-on-lap1).
+
+### Both Roles on One Host
+
+A single host can hold both roles — the common case while developing. Run
+`init` once per role, in either order. Each run writes only the chosen
+role's section and leaves the other role's section byte-equal, and the
+merged settings must validate before anything is written:
+
+```bash
+get-out init --role collector \
+  --ingest-endpoint https://127.0.0.1:8765/ingest --ssh-target localhost
+get-out init --role server --ingest-bind 127.0.0.1:8765
+```
+
+On a dual-role host, `doctor` runs both suites — labeled `── Collector ──`
+and `── Server ──` — and [`get-out status`](#check-status-get-out-status)
+prints both blocks; `status --source collector|server` restricts the report
+to one.
 
 ## Configuration
 
@@ -700,7 +958,7 @@ Rows are sorted by conversation ID, display names come from `conversations.json`
 
 ### Global Flags
 
-```
+```text
 --config string      Config directory path (default "~/.get-out")
 --no-keyring         Disable OS keychain; store secrets in plaintext files (0600)
 --chrome-port int    Chrome DevTools Protocol port (default 9222)
@@ -729,13 +987,13 @@ Each JSONL line is one raw `MessageRecord` (message, thread reply, edit revision
 
 ### Sensitivity Filtering (removed in #19 — `sensitivity.go` deleted with markdown layer; reintroduced in #22 with JSONL enrichment)
 
-> Sensitivity filtering is paused in Phase 0. The Ollama client (`pkg/ollama/`) remains for doctor checks; filtering logic returns in #22.
+> Sensitivity filtering returned in #22 as redaction-before-push: when the `ollama` section of `settings.json` enables it, `collect` classifies every record through Granite Guardian (via Ollama) and redacts sensitive text before the record leaves the collector host — see [Collect Messages](#collect-messages).
 
 
 
 ## Project Structure
 
-```
+```text
 get-out/
 ├── cmd/get-out/          # CLI entry point
 ├── internal/cli/         # Command implementations
@@ -745,7 +1003,10 @@ get-out/
 │   ├── exitcodes.go      # stable exit codes 0/1/2/3/4/5/6/7 for launchd (007)
 │   ├── helpers.go        # Shared formatting helpers
 │   ├── spinner.go        # Progress spinner used by collect's streaming loop
-│   └── status.go         # Show collector checkpoint status (read-only, exit 0)
+│   ├── status.go         # Show collector checkpoint status (read-only, exit 0)
+│   ├── ingest.go         # Ingest receiver command — thin cobra wrapper over pkg/ingest (#24)
+│   ├── build.go          # Build command — thin cobra wrapper over pkg/build (get-out-build-rebuild-slack-db-from-raw)
+│   └── serve.go          # Serve command — read-only MCP server over stdio, thin wrapper over pkg/mcpserver (#30)
 ├── pkg/
 │   ├── chrome/           # Chrome DevTools Protocol client
 │   ├── slackapi/         # Slack API client (browser + bot modes)
@@ -755,6 +1016,9 @@ get-out/
 │   ├── ingest/           # Append-only ingest receiver — sole writer to raw/ (#24)
 │   ├── push/             # HTTP POST /ingest bare-array client with retries (007)
 │   ├── tunnel/           # SSH local-forward manager: probe-or-spawn ssh -N -L (007)
+│   ├── build/            # SQLite slack.db rebuild pipeline from the raw/ tree (get-out-build-rebuild-slack-db-from-raw)
+│   ├── store/            # SQLite + FTS5 persistence layer for slack.db
+│   ├── mcpserver/        # Read-only MCP server over stdio — five tools over the store's View (#30, #31)
 │   ├── ollama/           # Ollama REST API client and Granite Guardian classifier
 │   ├── parser/           # Slack mrkdwn, user/person resolution (Docs-neutral)
 │   ├── config/           # Configuration loading
@@ -762,6 +1026,7 @@ get-out/
 │   └── models/           # Shared domain types
 ├── config/               # Example configuration files (gitignored except examples)
 │   ├── settings.json     # Application settings (Slack workspace URL, etc.) with optional `collector` (M1) and `server` (lap1) sections — see `config/settings.json.example`
+│   ├── mcp-profiles.json # Per-agent conversation allowlists for `get-out serve` — see `config/mcp-profiles.json.example`
 │   ├── conversations.json # Collector scope — export-enabled entries drive collect
 │   └── people.json       # User ID to name mappings
 └── specs/                # Feature specifications
@@ -814,18 +1079,19 @@ The `Gaze quality report` step requires an `OPENCODE_API_KEY` secret set in the 
 
 ## How It Works
 
-### Browser Mode (for DMs/Groups)
+### Browser Mode (DMs, groups, and channels)
 
 1. Connects to Chrome via DevTools Protocol (port 9222)
 2. Finds active Slack tab and extracts `xoxc` token from localStorage
 3. Extracts `xoxd` cookie for authentication
 4. Makes authenticated API calls to Slack's internal endpoints
 
-### API Mode (for Channels)
+### API Mode (not used in v2)
 
-1. Uses `xoxb` bot token (configured via environment or config)
-2. Makes standard Slack API calls
-3. Requires bot to be installed in the workspace
+`pkg/slackapi` retains a bot-token (`xoxb`) client, but no v2 command
+configures or uses one: `collect` streams channels, DMs, and groups
+through the browser session above, and `settings.json` carries no
+bot-token field.
 
 ### Collection Process
 
