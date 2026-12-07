@@ -523,6 +523,8 @@ from two records interleaved.
   failure, when the listen host is not loopback, or
   when the archive root is not writable.
 
+  > **Superseded by:** `openspec/changes/ingest-ignores-server-datadir-and-server` — the unconditional `--archive-root` (`~/.get-out`) and `--addr` (`127.0.0.1:8765`) defaults documented above are superseded by that change's unified chains (FR-001 archive-root chain: flag > `server.dataDir` > `GET_OUT_ARCHIVE_ROOT` > default; FR-003 bind chain: flag > `server.ingestBind` > `ingest.DefaultAddr`). The path guards this FR defines (absolute, symlink-clean, loopback, writable) are unchanged.
+
 - **FR-016**: On startup the system MUST log the
   listening address and archive root at info level, and
   MUST handle `SIGINT`/`SIGTERM` with graceful shutdown:

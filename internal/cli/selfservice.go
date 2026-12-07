@@ -86,7 +86,7 @@ type initFlags struct {
 	// default is applied by the builder.
 	DataDir string
 	// IngestBind feeds server.ingestBind (loopback host, port 1-65535). The
-	// 127.0.0.1:8080 default is applied by the builder.
+	// 127.0.0.1:8765 default is applied by the builder.
 	IngestBind string
 	// MCPAccessConfig feeds server.mcpAccessConfig (no ".." traversal).
 	// Empty means MCP access is not configured and is valid at init (FR-003).
@@ -137,7 +137,7 @@ Role provisioning:
                                    ~/.get-out/collector-state)
     --data-dir <path>             server.dataDir (default ~/.get-out/data)
     --ingest-bind <host:port>     server.ingestBind — loopback only
-                                   (default 127.0.0.1:8080)
+                                   (default 127.0.0.1:8765)
     --mcp-config <path>           server.mcpAccessConfig (empty = MCP
                                    access not configured)
 
@@ -183,7 +183,7 @@ func init() {
 	f.StringVar(&initFlagValues.SSHTarget, "ssh-target", "", "collector.sshTarget: SSH tunnel target [user@]host[:port] (default lap1)")
 	f.StringVar(&initFlagValues.StateDir, "state-dir", "", "collector.stateDir: collector state directory (default ~/.get-out/collector-state)")
 	f.StringVar(&initFlagValues.DataDir, "data-dir", "", "server.dataDir: server data directory (default ~/.get-out/data)")
-	f.StringVar(&initFlagValues.IngestBind, "ingest-bind", "", "server.ingestBind: loopback host:port for the ingest receiver (default 127.0.0.1:8080)")
+	f.StringVar(&initFlagValues.IngestBind, "ingest-bind", "", "server.ingestBind: loopback host:port for the ingest receiver (default 127.0.0.1:8765)")
 	f.StringVar(&initFlagValues.MCPAccessConfig, "mcp-config", "", "server.mcpAccessConfig: path to the MCP access config (empty = not configured)")
 	rootCmd.AddCommand(initCmd)
 }
@@ -2328,7 +2328,7 @@ func fileTypeLabel(m os.FileMode) string {
 // the configured loopback bind (FR-009). A plain TCP dial through the
 // dialFunc seam (Decision 5) answers "listening"; the 2s budget FR-009
 // pins bounds it. An empty bind falls back to the default
-// 127.0.0.1:8080, mirroring the collector suite's unset-value pattern:
+// 127.0.0.1:8765, mirroring the collector suite's unset-value pattern:
 // the check runs on the default, it never skips. A refused dial is a
 // fail naming the bind — the receiver not running is the server role's
 // core fault — with the start hint.
@@ -2622,8 +2622,8 @@ func launchChrome(profilePath string, port int, slackURL string) (*exec.Cmd, err
 // ---------------------------------------------------------------------------
 
 var setupBrowserCmd = &cobra.Command{
-	Use:   "setup-browser",
-	Short: "Launch Chrome with the dedicated ~/.get-out/chrome-data profile and verify Slack setup",
+	Use:          "setup-browser",
+	Short:        "Launch Chrome with the dedicated ~/.get-out/chrome-data profile and verify Slack setup",
 	SilenceUsage: true,
 	Long: `Run a 5-step wizard to launch Chrome and verify your Slack session is ready for export.
 

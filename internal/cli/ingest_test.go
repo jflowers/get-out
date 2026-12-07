@@ -70,9 +70,48 @@ func freeLoopbackPort(t *testing.T) string {
 	return addr
 }
 
+// waitForIngestHealth polls GET http://<addr>/healthz with the caller's
+// client until the receiver answers, returning nil as soon as it does: the
+// receiver is up — and signal.NotifyContext has installed the SIGTERM
+// handler, so killing the test process afterward cannot trigger the default
+// disposition. When done is non-nil, each poll first checks whether the
+// command already exited and fails the test with its error instead of
+// waiting out the deadline; a nil done skips that check. At the 3s deadline
+// the last poll error is returned, leaving the failure message to the
+// caller so each test can name what the address under test is.
+func waitForIngestHealth(t *testing.T, client *http.Client, addr string, done <-chan error) error {
+	t.Helper()
+	base := "http://" + addr
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("ingest exited before becoming healthy on %s: %v", addr, err)
+		default:
+		}
+		resp, err := client.Get(base + "/healthz")
+		if err == nil {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func TestIngestCmd_ServesAndDrainsOnSIGTERM(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-listener SIGTERM drain test in -short mode (TC-011; the full CI run covers it)")
+	}
 	addr := freeLoopbackPort(t)
 	root := t.TempDir()
+	// The startup settings load (ingest-server-paths FR-002) reads the
+	// config directory; an empty temp dir falls through to defaults and
+	// keeps the test off the operator's real ~/.get-out (design Risk 4).
+	withConfigDir(t, t.TempDir())
 
 	cmd := newIngestCmd()
 	cmd.SetArgs([]string{"--addr", addr, "--archive-root", root})
@@ -85,21 +124,11 @@ func TestIngestCmd_ServesAndDrainsOnSIGTERM(t *testing.T) {
 	client := &http.Client{Timeout: 2 * time.Second}
 	base := "http://" + addr
 
-	// The receiver is up once healthz answers — which also guarantees
-	// signal.NotifyContext has installed the SIGTERM handler, so killing
-	// the test process below cannot trigger the default disposition.
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		resp, err := client.Get(base + "/healthz")
-		if err == nil {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("ingest never became healthy on %s: %v", addr, err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	// The receiver is up once healthz answers — which also guarantees the
+	// SIGTERM handler is installed before the kill below (waitForIngestHealth).
+	// nil done: this wait is a plain poll with no early-exit check.
+	if err := waitForIngestHealth(t, client, addr, nil); err != nil {
+		t.Fatalf("ingest never became healthy on %s: %v", addr, err)
 	}
 
 	// One valid record through the whole path: cobra flags → Options →
@@ -147,9 +176,184 @@ func TestIngestCmd_ServesAndDrainsOnSIGTERM(t *testing.T) {
 	}
 }
 
+// TestIngestCmd_ListensOnServerIngestBind pins ingest-server-paths FR-003's
+// first scenario end to end: with server.ingestBind in settings.json and no
+// --addr flag, the receiver listens on the settings address. dataDir is
+// pinned alongside so the archive root stays hermetic, and HOME is
+// redirected so even a regression that fell through to the default layers
+// could not touch the operator's real ~/.get-out (design Risk 4).
+func TestIngestCmd_ListensOnServerIngestBind(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-listener settings-bind test in -short mode (TC-011; the full CI run covers it)")
+	}
+	addr := freeLoopbackPort(t)
+	root := t.TempDir()
+	cfgDir := t.TempDir()
+	withConfigDir(t, cfgDir)
+	writeSettingsFile(t, cfgDir, map[string]any{
+		"server": map[string]any{
+			"ingestBind": addr,
+			"dataDir":    root,
+		},
+	})
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GET_OUT_ARCHIVE_ROOT", root)
+
+	cmd := newIngestCmd()
+	cmd.SetArgs([]string{}) // no flags: the settings drive both chains
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Execute() }()
+
+	// healthz answering on the settings address is the FR-003 assertion —
+	// and, per waitForIngestHealth, an early command exit fails the wait
+	// with its error.
+	client := &http.Client{Timeout: 2 * time.Second}
+	if err := waitForIngestHealth(t, client, addr, done); err != nil {
+		t.Fatalf("ingest never became healthy on the settings address %s: %v", addr, err)
+	}
+
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ingest returned an error after SIGTERM: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ingest did not exit within 5s of SIGTERM")
+	}
+}
+
+// TestIngestCmd_WritesToServerDataDir pins the archive-root half of bug
+// #148 end to end — the half TestIngestCmd_ListensOnServerIngestBind
+// cannot see. Run settings-driven with NO flags, the receiver's raw/ writes
+// must land under server.dataDir, asserted through the durable effect (the
+// posted record's day file) rather than through the resolution seam, so
+// the RunE → ingest.Options.ArchiveRoot hop is the thing under test. Every
+// seam test (TestResolveIngestPaths_*, TestServerRolePathsConvergence) and
+// the trigger wiring bypass RunE's opts construction; a one-line regression
+// there (ArchiveRoot: flags.archiveRoot, the inert cobra default under the
+// open gate) still starts and listens fine on the settings address and
+// would pass the entire suite minus this test — reintroducing exactly the
+// ingest-vs-build/serve divergence (issue #148) this change exists to fix.
+// The bind half of the same bug has its guard (the healthz-on-settings-
+// address assertion); this is the root half's. The negative check proves
+// the settings layer won: the inert flag-default root
+// (config.DefaultConfigDir() under the redirected HOME) must hold no raw/
+// tree.
+func TestIngestCmd_WritesToServerDataDir(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-listener settings-root test in -short mode (TC-011; the full CI run covers it)")
+	}
+	addr := freeLoopbackPort(t)
+	dataDir := t.TempDir()
+	cfgDir := t.TempDir()
+	withConfigDir(t, cfgDir)
+	writeSettingsFile(t, cfgDir, map[string]any{
+		"server": map[string]any{
+			"ingestBind": addr,
+			"dataDir":    dataDir,
+		},
+	})
+	// HOME is redirected before newIngestCmd so the inert --archive-root
+	// flag default (config.DefaultConfigDir()) binds inside the temp home:
+	// hermetic, and assertable as the must-not-win root below.
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	// The environment layer is emptied (an empty value is unset for the
+	// chain) so server.dataDir is the only layer that can produce the
+	// archive root — a settings consultation that silently regressed falls
+	// through to the redirected-home default, which the negative check
+	// catches, rather than being rescued by GET_OUT_ARCHIVE_ROOT.
+	t.Setenv("GET_OUT_ARCHIVE_ROOT", "")
+	inertRoot := defaultConfigDir() // == the inert flag default newIngestCmd binds
+
+	cmd := newIngestCmd()
+	cmd.SetArgs([]string{}) // no flags: the settings drive both chains
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Execute() }()
+
+	// healthz answering on the settings address asserts the bind chain —
+	// and, per waitForIngestHealth, an early command exit fails the wait
+	// with its error.
+	client := &http.Client{Timeout: 2 * time.Second}
+	base := "http://" + addr
+	if err := waitForIngestHealth(t, client, addr, done); err != nil {
+		t.Fatalf("ingest never became healthy on the settings address %s: %v", addr, err)
+	}
+
+	// One valid record through the whole settings-driven path: no flags →
+	// startup settings load → unified chain → Options → server → append →
+	// fsync.
+	wire := ingestRecordFixture(t)
+	resp, err := client.Post(base+"/ingest", "application/json",
+		strings.NewReader("["+string(wire)+"]"))
+	if err != nil {
+		t.Fatalf("POST /ingest: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /ingest status = %d body = %s", resp.StatusCode, body)
+	}
+	if got, want := strings.TrimSpace(string(body)),
+		`{"accepted":1,"duplicate":0,"rejected":0,"errors":[]}`; got != want {
+		t.Errorf("POST /ingest body = %s, want %s", got, want)
+	}
+
+	// SIGTERM cancels the command's context; the server drains and Execute
+	// returns nil (FR-016) — and the drain guarantee (in-flight writes
+	// complete before shutdown returns) is what makes the day-file read
+	// below deterministic.
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("send SIGTERM: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ingest returned an error after SIGTERM: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ingest did not exit within 5s of SIGTERM")
+	}
+
+	// (a) Positive half: the posted record is durable under
+	// <server.dataDir>/raw/… — Options.ArchiveRoot came from the settings
+	// layer, not the inert flag default.
+	dayFile := filepath.Join(dataDir, "raw", "T06DDJ2UH2M", "C06DDJ2UH2M",
+		"2024", "04", "05.jsonl")
+	data, err := os.ReadFile(dayFile)
+	if err != nil {
+		t.Fatalf("read day file under server.dataDir: %v", err)
+	}
+	if string(data) != string(wire)+"\n" {
+		t.Errorf("day file = %q, want the posted record as one line under server.dataDir", data)
+	}
+
+	// (b) Negative half: the inert flag-default root received no raw/ tree.
+	// A RunE regression that wires Options.ArchiveRoot from
+	// flags.archiveRoot (the cobra default, inert under the open gate)
+	// writes the record here instead — failing (a) above and this check.
+	if _, err := os.Stat(filepath.Join(inertRoot, "raw")); err == nil {
+		t.Errorf("raw/ tree exists under the inert flag-default root %s: the archive root did not come from server.dataDir", inertRoot)
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("stat inert flag-default raw root %s: %v", inertRoot, err)
+	}
+}
+
 func TestIngestCmd_StartupValidationFailureIsAnError(t *testing.T) {
 	// A non-loopback address fails validation before any socket is
 	// opened; the error return is the exit-1 path (contracts/cli.md).
+	// The empty config dir keeps the startup settings load (FR-002) on
+	// defaults instead of the operator's real ~/.get-out.
+	withConfigDir(t, t.TempDir())
 	cmd := newIngestCmd()
 	cmd.SetArgs([]string{"--addr", "0.0.0.0:8765", "--archive-root", t.TempDir()})
 	cmd.SilenceUsage = true
@@ -203,6 +407,9 @@ func TestIngestCmd_FlagDefaults(t *testing.T) {
 // before any settings load, lock acquisition, port bind, or server
 // construction — the check is the RunE's first statement.
 func TestIngestCmd_BuildDebounceRequiresBuild(t *testing.T) {
+	// Empty config dir: with the fail-fast check first, no settings load
+	// runs; hermetic even if that ordering ever regresses (design Risk 4).
+	withConfigDir(t, t.TempDir())
 	cmd := newIngestCmd()
 	cmd.SetArgs([]string{"--build-debounce", "45s", "--archive-root", t.TempDir()})
 	cmd.SilenceUsage = true
@@ -231,8 +438,17 @@ func TestIngestCmd_BuildDebounceRequiresBuild(t *testing.T) {
 func TestWireIngestBuildTrigger_WiresOnBatch(t *testing.T) {
 	withConfigDir(t, t.TempDir()) // no settings.json: defaults apply
 
+	// The trigger consumes the startup load's result (FR-002) in the
+	// explicit-flag position: the closed gate pins the passed root as the
+	// flag layer, so the wiring runs against the temp archive and never
+	// the machine's settings/env/default layers.
+	startup, err := loadIngestSettings(true, configDir)
+	if err != nil {
+		t.Fatalf("loadIngestSettings() error = %v", err)
+	}
+
 	opts := ingest.Options{}
-	debouncer, err := wireIngestBuildTrigger(&ingestFlags{archiveRoot: t.TempDir()}, &opts)
+	debouncer, err := wireIngestBuildTrigger(&ingestFlags{archiveRoot: t.TempDir()}, &opts, startup)
 	if err != nil {
 		t.Fatalf("wireIngestBuildTrigger() error = %v", err)
 	}
@@ -254,6 +470,18 @@ func TestWireIngestBuildTrigger_FiresRealBuild(t *testing.T) {
 	// debouncer's warning through opts.Stderr.
 	fixture := seedBuildArchive(t, `{"lockTimeout": "100ms"}`)
 
+	// The startup load reads the seeded settings.json (server.dataDir
+	// pinned to the fixture root, lockTimeout 100ms) exactly as the RunE
+	// would. No --archive-root is passed, so the consultation gate stays
+	// open and the trigger must resolve the root from the settings layer
+	// of the unified chain (ingest-server-paths FR-001) — pinned here
+	// end to end: the startup line below must name the fixture's
+	// database, not the flag decoy's.
+	startup, err := loadIngestSettings(false, configDir)
+	if err != nil {
+		t.Fatalf("loadIngestSettings() error = %v", err)
+	}
+
 	// Capture the wiring's user-facing output through the Options writer
 	// seams (AP-003): the startup line must land on opts.Stdout —
 	// reverting to a bare fmt.Printf would leave stdoutBuf empty and
@@ -262,9 +490,11 @@ func TestWireIngestBuildTrigger_FiresRealBuild(t *testing.T) {
 	// the test polls the contents.
 	stdoutBuf := &lockedBuffer{}
 	stderrBuf := &lockedBuffer{}
+	// The inert cobra flag value is a decoy: with the gate open it must
+	// not reach the chain, or the trigger would build the wrong tree.
+	flags := &ingestFlags{archiveRoot: t.TempDir(), buildDebounce: "1s"}
 	opts := ingest.Options{Stdout: stdoutBuf, Stderr: stderrBuf}
-	debouncer, err := wireIngestBuildTrigger(
-		&ingestFlags{archiveRoot: fixture.ArchiveRoot, buildDebounce: "1s"}, &opts)
+	debouncer, err := wireIngestBuildTrigger(flags, &opts, startup)
 	if err != nil {
 		t.Fatalf("wireIngestBuildTrigger() error = %v", err)
 	}
@@ -376,8 +606,14 @@ func TestIngest_BuildDebounceFlagOverriddenFloor(t *testing.T) {
 	}
 
 	withConfigDir(t, t.TempDir())
+	// Explicit-flag position: the closed gate pins the temp root, keeping
+	// this debounce-focused test off the machine's default layers.
+	startup, err := loadIngestSettings(true, configDir)
+	if err != nil {
+		t.Fatalf("loadIngestSettings() error = %v", err)
+	}
 	_, err = wireIngestBuildTrigger(
-		&ingestFlags{archiveRoot: t.TempDir(), buildDebounce: "500ms"}, &ingest.Options{})
+		&ingestFlags{archiveRoot: t.TempDir(), buildDebounce: "500ms"}, &ingest.Options{}, startup)
 	if err == nil {
 		t.Fatal("wireIngestBuildTrigger() accepted a 500ms debounce, want the 1s minimum enforced")
 	}

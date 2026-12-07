@@ -1902,29 +1902,29 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 	)
 
 	tests := []struct {
-		name         string
-		settingsJSON func(cfgDir string) string
-		extraFiles   map[string]string // extra cfgDir fixtures (e.g. a fresh slack.db)
-		chromeUp     bool              // serve HTTP on the Chrome debug port vs closed port 1
-		wantPass     int               // exact pass/warn/fail counts per §2.5
-		wantWarn     int               //
-		wantFail     int               //
-		wantOllamaPing int             // expected calls into the fake Ollama client
-		wantIngestGet  int             // expected calls into the fake ingest getter
-		wantDialed   []string          // expected dialFunc address sequence
-		wantOutput   []string
-		notOutput    []string
+		name           string
+		settingsJSON   func(cfgDir string) string
+		extraFiles     map[string]string // extra cfgDir fixtures (e.g. a fresh slack.db)
+		chromeUp       bool              // serve HTTP on the Chrome debug port vs closed port 1
+		wantPass       int               // exact pass/warn/fail counts per §2.5
+		wantWarn       int               //
+		wantFail       int               //
+		wantOllamaPing int               // expected calls into the fake Ollama client
+		wantIngestGet  int               // expected calls into the fake ingest getter
+		wantDialed     []string          // expected dialFunc address sequence
+		wantOutput     []string
+		notOutput      []string
 	}{
 		{
 			// All six collector checks pass (Ollama enabled → C4 emits its
 			// reachability and model rows; the other checks one row each).
-			name:         "all collector checks pass with ollama enabled",
-			settingsJSON: staticSettings(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": true}}`),
-			chromeUp:     true,
-			wantPass:     11, // 4 baseline + Chrome, Slack tab, token, Ollama, model, SSH, ingest
-			wantWarn:     0,
-			wantFail:     0,
-			wantDialed:   []string{"lap1:22"},
+			name:           "all collector checks pass with ollama enabled",
+			settingsJSON:   staticSettings(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": true}}`),
+			chromeUp:       true,
+			wantPass:       11, // 4 baseline + Chrome, Slack tab, token, Ollama, model, SSH, ingest
+			wantWarn:       0,
+			wantFail:       0,
+			wantDialed:     []string{"lap1:22"},
 			wantOllamaPing: 1,
 			wantIngestGet:  1,
 			wantOutput: []string{
@@ -1943,13 +1943,13 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			// passes — and the token check is skipped with them; the
 			// Chrome failure is the suite's only fail, so runDoctor's exit
 			// condition (failCount > 0) holds.
-			name:         "chrome down skips slack tab and token as warns",
-			settingsJSON: staticSettings(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": true}}`),
-			chromeUp:     false,
-			wantPass:     8, // 4 baseline + Ollama, model, SSH, ingest
-			wantWarn:     2, // Slack tab skipped, Slack token skipped
-			wantFail:     1, // Chrome unreachable
-			wantDialed:   []string{"lap1:22"},
+			name:           "chrome down skips slack tab and token as warns",
+			settingsJSON:   staticSettings(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": true}}`),
+			chromeUp:       false,
+			wantPass:       8, // 4 baseline + Ollama, model, SSH, ingest
+			wantWarn:       2, // Slack tab skipped, Slack token skipped
+			wantFail:       1, // Chrome unreachable
+			wantDialed:     []string{"lap1:22"},
 			wantOllamaPing: 1,
 			wantIngestGet:  1,
 			wantOutput: []string{
@@ -1962,13 +1962,13 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 		{
 			// Edge Case 5 (FR-010): ollama.enabled == false → no Ollama or
 			// model rows at all and the Ollama seam is never reached.
-			name:         "ollama disabled emits no ollama rows",
-			settingsJSON: staticSettings(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": false}}`),
-			chromeUp:     true,
-			wantPass:     9, // 4 baseline + Chrome, Slack tab, token, SSH, ingest
-			wantWarn:     0,
-			wantFail:     0,
-			wantDialed:   []string{"lap1:22"},
+			name:           "ollama disabled emits no ollama rows",
+			settingsJSON:   staticSettings(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": false}}`),
+			chromeUp:       true,
+			wantPass:       9, // 4 baseline + Chrome, Slack tab, token, SSH, ingest
+			wantWarn:       0,
+			wantFail:       0,
+			wantDialed:     []string{"lap1:22"},
 			wantOllamaPing: 0,
 			wantIngestGet:  1,
 			notOutput:      []string{"Ollama:", "Sensitivity model:", "── Collector ──"},
@@ -1978,12 +1978,12 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			// loads with sshTarget defaulted to lap1 (no ollama section at
 			// all — the MISSING half of Edge Case 5) and the empty
 			// ingestEndpoint warns, never fails.
-			name:         "empty collector section defaults ssh target and warns on unset ingest",
-			settingsJSON: staticSettings(`{"collector": {}}`),
-			chromeUp:     true,
-			wantPass:     8, // 4 baseline + Chrome, Slack tab, token, SSH
-			wantWarn:     1, // no ingestEndpoint configured
-			wantFail:     0,
+			name:           "empty collector section defaults ssh target and warns on unset ingest",
+			settingsJSON:   staticSettings(`{"collector": {}}`),
+			chromeUp:       true,
+			wantPass:       8, // 4 baseline + Chrome, Slack tab, token, SSH
+			wantWarn:       1, // no ingestEndpoint configured
+			wantFail:       0,
 			wantDialed:     []string{"lap1:22"},
 			wantOllamaPing: 0,
 			wantIngestGet:  0,
@@ -1998,24 +1998,24 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			// render their T006 section labels, and the server suite's S1-S3
 			// run against a real data dir (the cfgDir itself, holding a fresh
 			// slack.db) with S2 satisfied through the faked dial — the
-			// default bind 127.0.0.1:8080 is the second dial after lap1:22.
+			// default bind 127.0.0.1:8765 is the second dial after lap1:22.
 			name: "dual role config labels both suites",
 			settingsJSON: func(cfgDir string) string {
 				return fmt.Sprintf(`{"collector": {}, "server": {"dataDir": %q}}`, cfgDir)
 			},
-			extraFiles: map[string]string{"slack.db": "{}"},
-			chromeUp:   true,
-			wantPass:   11, // 4 baseline + Chrome, tab, token, SSH + data dir, ingest listening, slack.db
-			wantWarn:   1,  // no ingestEndpoint configured (collector)
-			wantFail:   0,
-			wantDialed:   []string{"lap1:22", "127.0.0.1:8080"},
+			extraFiles:     map[string]string{"slack.db": "{}"},
+			chromeUp:       true,
+			wantPass:       11, // 4 baseline + Chrome, tab, token, SSH + data dir, ingest listening, slack.db
+			wantWarn:       1,  // no ingestEndpoint configured (collector)
+			wantFail:       0,
+			wantDialed:     []string{"lap1:22", "127.0.0.1:8765"},
 			wantOllamaPing: 0,
 			wantIngestGet:  0,
 			wantOutput: []string{
 				"── Collector ──",
 				"── Server ──",
 				"Data dir:",
-				"Ingest receiver: listening on 127.0.0.1:8080",
+				"Ingest receiver: listening on 127.0.0.1:8765",
 				"slack.db: present and fresh",
 			},
 			notOutput: []string{"No role configured"},
@@ -2158,9 +2158,9 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 // live 127.0.0.1:0 listener for the listening cases, a bound-then-released
 // port for the deterministic refusal — so the production dialFunc stays in
 // place and the check's real dial behavior is what runs. The default-bind
-// resolution ("" → 127.0.0.1:8080) is covered by the direct suite test
+// resolution ("" → 127.0.0.1:8765) is covered by the direct suite test
 // below, where the dialFunc seam is faked: dialing the machine's actual
-// 8080 from the matrix would not be hermetic. The baseline fixtures pin
+// 8765 from the matrix would not be hermetic. The baseline fixtures pin
 // the baseline at exactly 4 passes and 0 warns/fails, so every case's
 // counts are exact.
 func TestRunDoctorServerMatrix(t *testing.T) {
@@ -2442,7 +2442,7 @@ func TestRunDoctorServerMatrix(t *testing.T) {
 				t.Fatal(err)
 			}
 			files := map[string]string{
-				"settings.json": "", // filled below once bind is known
+				"settings.json":      "", // filled below once bind is known
 				"conversations.json": `{"conversations":[{"id":"C123ABCDEFG","name":"general","type":"channel","mode":"browser","export":true}]}`,
 				"people.json":        `{"people":[]}`,
 			}
@@ -2554,7 +2554,7 @@ func TestRunServerSuite_DataDirTraversalGuard(t *testing.T) {
 
 // TestRunServerSuite_MCPTraversalGuardAndDefaultBind covers the S4
 // point-of-use traversal guard plus the S2 default-bind resolution: an
-// empty ingestBind dials DefaultServerIngestBind (127.0.0.1:8080), never
+// empty ingestBind dials DefaultServerIngestBind (127.0.0.1:8765), never
 // skips, and a traversing mcpAccessConfig fails without a ReadFile probe.
 func TestRunServerSuite_MCPTraversalGuardAndDefaultBind(t *testing.T) {
 	dataDir := t.TempDir()
@@ -2604,7 +2604,7 @@ func TestRunDoctorDualRoleExitIndependence(t *testing.T) {
 	}
 	settings := fmt.Sprintf(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "server": {"dataDir": %q}}`, dir)
 	files := map[string]string{
-		"settings.json":     settings,
+		"settings.json":      settings,
 		"conversations.json": `{"conversations":[{"id":"C123ABCDEFG","name":"general","type":"channel","mode":"browser","export":true}]}`,
 		"people.json":        `{"people":[]}`,
 		"slack.db":           "{}",
@@ -2667,7 +2667,7 @@ func TestRunDoctorDualRoleExitIndependence(t *testing.T) {
 	for _, sub := range []string{
 		"Ingest: health check failed",
 		"Data dir:",
-		"Ingest receiver: listening on 127.0.0.1:8080",
+		"Ingest receiver: listening on 127.0.0.1:8765",
 		"slack.db: present and fresh",
 	} {
 		if !strings.Contains(out, sub) {

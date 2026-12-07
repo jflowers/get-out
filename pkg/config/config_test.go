@@ -1599,7 +1599,7 @@ func TestServerDefaults(t *testing.T) {
 			name:        "empty server section gets field defaults",
 			data:        `{"server": {}}`,
 			wantDataDir: "~/.get-out/data",
-			wantBind:    "127.0.0.1:8080",
+			wantBind:    "127.0.0.1:8765",
 			wantMCP:     "",
 		},
 		{
@@ -1613,7 +1613,7 @@ func TestServerDefaults(t *testing.T) {
 			name:        "explicit dataDir kept with ingestBind default",
 			data:        `{"server": {"dataDir": "/srv/get-out"}}`,
 			wantDataDir: "/srv/get-out",
-			wantBind:    "127.0.0.1:8080",
+			wantBind:    "127.0.0.1:8765",
 			wantMCP:     "",
 		},
 	}

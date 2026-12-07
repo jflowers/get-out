@@ -183,7 +183,7 @@ serves that database read-only to local agents over MCP.
   tree and `slack.db`. Create it before the first `doctor` run
   (`mkdir -p ~/.get-out/data`); the ingest receiver also creates it on
   startup.
-- **A loopback `ingestBind`** — default `127.0.0.1:8080`. The receiver binds
+- **A loopback `ingestBind`** — default `127.0.0.1:8765`. The receiver binds
   loopback only, and the collector reaches it through the SSH tunnel.
 - **An SSH server accepting the collector's key** — the tunnel lands on
   this host's loopback.
@@ -198,7 +198,7 @@ get-out init --role server --ingest-bind 127.0.0.1:8765
 ```
 
 `init` seeds `server.dataDir` (`~/.get-out/data`), `server.ingestBind`
-(`127.0.0.1:8080`), and `server.mcpAccessConfig`; each also has a flag
+(`127.0.0.1:8765`), and `server.mcpAccessConfig`; each also has a flag
 (`--data-dir`, `--ingest-bind`, `--mcp-config`). Passing
 `--ingest-bind 127.0.0.1:8765` aligns the configured bind with the
 receiver's default port, so `doctor`'s listening check, a bare
@@ -216,15 +216,18 @@ With a `server` section in `settings.json`, the server suite runs:
 `server.ingestBind`, `slack.db` present and fresh, and the MCP access
 config parseable when configured.
 
-**Run the archive:** three commands own the server side, and their flags
-must agree with the settings `init` wrote — `doctor` probes the configured
-`ingestBind`, and `build` and `serve` resolve the configured `dataDir`:
+**Run the archive:** three commands own the server side, and all three read
+the same `settings.json` — `ingest`, `build`, and `serve` resolve the
+configured `dataDir` (and `ingest` the configured `ingestBind`) without
+flags, so one `server` section converges them on the same `raw/` tree and
+`slack.db`; `doctor` probes the configured `ingestBind`:
 
 ```bash
-# The ingest receiver — the sole writer to raw/. --archive-root matches
-# server.dataDir (the receiver's own default is ~/.get-out); --build runs
-# a debounced incremental slack.db rebuild after each ingested batch.
-get-out ingest --archive-root ~/.get-out/data --build
+# The ingest receiver — the sole writer to raw/. With the server section
+# init wrote, it listens on server.ingestBind and archives under
+# server.dataDir; --build runs a debounced incremental slack.db rebuild
+# after each ingested batch.
+get-out ingest --build
 ```
 
 - [`get-out ingest`](#ingest-receiver-get-out-ingest-24) — the long-running
@@ -394,7 +397,7 @@ Application-wide settings:
     },
     "server": {
         "dataDir": "~/.get-out/data",
-        "ingestBind": "127.0.0.1:8080"
+        "ingestBind": "127.0.0.1:8765"
     }
 }
 ```
@@ -404,7 +407,7 @@ Application-wide settings:
 - `logLevel`: Logging verbosity (`DEBUG`, `INFO`, `WARN`, `ERROR`)
 - `ollama` (optional): Sensitivity filtering config — `enabled`, `endpoint`, `model`. See `config/settings.json.example`.
 - `collector` (optional, M1): Collector role settings — `ingestEndpoint` (HTTPS URL), `sshTarget` (`[user@]host[:port]`), `stateDir` (resume directory). When absent the collector role is inert. See `config/settings.json.example`.
-- `server` (optional, lap1): Server role settings — `dataDir` (contains `raw/` and `slack.db`), `ingestBind` (loopback-only `127.0.0.1:8080`), `mcpAccessConfig` (MCP access config path). When absent the server role is inert. See `config/settings.json.example`.
+- `server` (optional, lap1): Server role settings — `dataDir` (contains `raw/` and `slack.db`; `ingest`, `build`, and `serve` all resolve it, each overridable by flag — see the resolution chains under each command), `ingestBind` (loopback-only `127.0.0.1:8765`, the ingest bind), `mcpAccessConfig` (MCP access config path). When absent the server role is inert. See `config/settings.json.example`.
 - `build` (optional): Database rebuild settings — `debounceInterval` (default `"30s"`, minimum `1s`) and `lockTimeout` (default `"5s"`, must be positive). See `config/settings.json.example`.
 
 All fields are optional. CLI flags override settings values. Existing `settings.json` files from earlier releases load with warnings rather than errors when they contain removed legacy keys (for example `slackBotToken`, `googleCredentialsFile`, `googleDriveFolderId`); remove the stale keys when convenient and re-run `get-out doctor` to confirm the hygiene warning is gone.
@@ -456,7 +459,8 @@ them durably to the local archive's `raw/` tree — one JSONL line per record,
 fsync'd, under a per-day-file lock. It is the sole writer to `raw/`.
 
 ```bash
-# Start with defaults: listens on 127.0.0.1:8765, archive at ~/.get-out
+# Start with no server section in settings.json: listens on 127.0.0.1:8765,
+# archive at ~/.get-out (a server section supplies both — see below)
 get-out ingest
 
 # Custom archive root, address, larger batches, with metrics
@@ -467,6 +471,26 @@ get-out ingest --archive-root /data/archive --addr 127.0.0.1:9090 \
 The collector reaches the receiver through an SSH tunnel — no port is
 exposed on the LAN. The host component of `--addr` must be `127.0.0.1`
 (anything else fails at startup).
+
+`ingest` loads `settings.json` at startup (via `--config`, default
+`~/.get-out`) and resolves its paths and address through the same settings
+`build` and `serve` use. A missing settings file falls through to the layers
+below; a file that exists but is unreadable, malformed, or fails validation
+fails startup (exit 3) naming the settings path. Each resolution chain, from
+highest to lowest precedence:
+
+- **Archive root** — `--archive-root` flag > settings `server.dataDir` >
+  `GET_OUT_ARCHIVE_ROOT` environment variable > `~/.get-out`. This is the
+  same chain, resolver, and traversal/containment guards `build` uses, so
+  the receiver's `raw/` writes and `build`'s rebuild targets cannot diverge.
+  A `server` section present in settings always carries a `dataDir`
+  (load-time default `~/.get-out/data`); passing `--archive-root` skips the
+  settings layer for the root only.
+- **Listen address** — `--addr` flag > settings `server.ingestBind` >
+  `127.0.0.1:8765`. Each flag gates its own setting — an explicit
+  `--archive-root` does not close the `ingestBind` consultation and vice
+  versa — and an invalid `server.ingestBind` fails at settings validation
+  before the listener opens.
 
 Posting a batch (schema from `pkg/rawrecord`):
 
@@ -485,12 +509,14 @@ curl -s -X POST http://127.0.0.1:8765/ingest \
 # {"accepted":0,"duplicate":2,"rejected":0,"errors":[{"index":0,...,"code":"duplicate"},...]}
 ```
 
-Flags: `--addr` (loopback only), `--archive-root` (default `~/.get-out`),
-`--max-request-bytes` (default 10 MiB; larger bodies get `413`), `--metrics`
-(optional Prometheus counters at `GET /metrics`), `--build` (notify a
-debounced incremental `slack.db` build after every successfully ingested
-batch) and `--build-debounce` (Go duration string, default `30s`, minimum
-`1s`; requires `--build`) — see
+Flags: `--addr` (loopback only; overrides `server.ingestBind`, which overrides
+the `127.0.0.1:8765` default), `--archive-root` (overrides `server.dataDir`,
+`GET_OUT_ARCHIVE_ROOT`, and the `~/.get-out` default), `--max-request-bytes`
+(default 10 MiB; larger bodies get `413`), `--metrics` (optional Prometheus
+counters at `GET /metrics`), `--build` (notify a debounced incremental
+`slack.db` build after every successfully ingested batch, targeting the same
+resolved archive root) and `--build-debounce` (Go duration string, default
+`30s`, minimum `1s`; requires `--build`) — see
 [Rebuild the Database](#rebuild-the-database-get-out-build). Records rejected by
 schema validation, the classifier guard (unredacted records without
 classifier proof), or path checks are counted in `rejected` with per-record
@@ -537,11 +563,16 @@ after a bounded 10s drain — a stuck transaction is force-rolled-back with a
 warning naming the in-flight file), `--watch-interval` (Go duration string,
 default `5m`, minimum `10s`).
 
-The archive root resolves as settings `server.dataDir` >
-`GET_OUT_ARCHIVE_ROOT` env > `~/.get-out`. Builds serialize on
-`slack.db.lock`, which carries the holder PID; a contended build waits up
-to `build.lockTimeout` (default `5s`) and then exits non-zero naming the
-lock file and PID.
+The archive root resolves through the same chain `ingest` uses, minus its
+`--archive-root` flag layer: settings `server.dataDir` >
+`GET_OUT_ARCHIVE_ROOT` env > `~/.get-out`. `build` loads the same
+`settings.json` (a missing file falls through; an unreadable or invalid one
+fails startup), and `--raw-root` / `--db` override the derived paths under
+that root while every path still passes the shared traversal and containment
+guards — a root one server-role command rejects, the others reject too.
+Builds serialize on `slack.db.lock`, which carries the holder PID; a
+contended build waits up to `build.lockTimeout` (default `5s`) and then
+exits non-zero naming the lock file and PID.
 
 Exit codes: `0` success, `2` flag-parse errors, `1` structural failure —
 lock-contention timeout, invalid sidecar, or walk/build failure. Builds are
@@ -557,7 +588,8 @@ Two ways to keep `slack.db` fresh:
   debouncer after every successfully ingested batch; bursts coalesce and
   one incremental build runs per debounce window (`--build-debounce`,
   default `30s` from settings `build.debounceInterval`, minimum `1s`). The
-  build targets exactly ingest's `--archive-root`.
+  build targets exactly ingest's resolved archive root — flag or chain — so
+  it rebuilds the tree the receiver writes to.
 - **Watch timer** — `get-out build --watch` applies incremental passes
   every `--watch-interval` (default `5m`, minimum `10s`).
 
@@ -613,9 +645,10 @@ get-out serve --db /data/archive/slack.db --profile researcher
 get-out serve --db ~/.get-out/data/slack.db --allowlist C06SERVA,C06SERVB
 ```
 
-- `--db` — path to the archive database. Omit it when `server.dataDir`
-  is set in `settings.json`; the server then opens
-  `<server.dataDir>/slack.db`.
+- `--db` — path to the archive database, overriding the derived
+  `<server.dataDir>/slack.db` path. Omit it when a `server` section is set
+  in `settings.json` — a present section always carries a `dataDir`
+  (load-time default `~/.get-out/data`).
 - `--profile` — profile name selecting the allowlist from the profile
   map file that `server.mcpAccessConfig` names (see Per-Agent Profiles
   below).
@@ -624,7 +657,11 @@ get-out serve --db ~/.get-out/data/slack.db --allowlist C06SERVA,C06SERVB
 
 `serve` loads the same `settings.json` as the rest of get-out (via
 `--config`, default `~/.get-out`), so malformed settings or legacy
-credential-bearing keys fail startup with exit 1. The command blocks
+credential-bearing keys fail startup with exit 1. With a `server` section
+present, `ingest`, `build`, and `serve` resolve their paths from it
+together — the archive root `ingest` writes to, the raw tree and database
+`build` rebuilds, and the database `serve` opens all land under one
+`server.dataDir` with no flags. The command blocks
 until `SIGINT`/`SIGTERM` or the client closes stdin, drains in-flight
 tool calls within a 10-second window — a second signal skips the
 window — and exits 0. stdout is the MCP wire; all diagnostics go to

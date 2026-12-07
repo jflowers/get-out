@@ -40,13 +40,14 @@ const DirPerm fs.FileMode = 0o700
 // overrides and no config layer, reading the real process environment.
 type PathOptions struct {
 	// ArchiveRoot is an explicit archive root that wins over the
-	// config/env/default chain. The ingest CLI sets it so the debounced
-	// build trigger targets exactly the root the ingest receiver writes
-	// to (build-trigger FR-002): ingest's --archive-root resolves
-	// independently from build's config chain, and divergence would have
-	// the trigger building the wrong tree. Like the other flag-shaped
-	// layers, a '~' prefix is not expanded — flag values arrive
-	// shell-expanded.
+	// config/env/default chain. The ingest CLI sets it only when
+	// --archive-root was explicitly passed, so the debounced build
+	// trigger targets exactly the root the ingest receiver writes to
+	// (build-trigger FR-002, ingest-server-paths FR-001); without an
+	// explicit flag, ingest leaves it empty and resolves through the
+	// same chain below, matching a standalone build. Like the other
+	// flag-shaped layers, a '~' prefix is not expanded — flag values
+	// arrive shell-expanded.
 	ArchiveRoot string
 
 	// RawRoot is the --raw-root flag value: the path to the raw/ tree. When
