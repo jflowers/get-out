@@ -19,5 +19,12 @@
     "build": {
         "debounceInterval": "30s",
         "lockTimeout": "5s"
+    },
+    "embeddings": {
+        "enabled": false,
+        "model": "granite-embedding:30m",
+        "endpoint": "http://localhost:11434",
+        "dimensions": 384,
+        "batchSize": 16
     }
 }

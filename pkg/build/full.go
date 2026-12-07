@@ -1,11 +1,13 @@
 package build
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"syscall"
 	"time"
 
@@ -117,6 +119,16 @@ type FullOptions struct {
 	// 2.2) plugs in here without touching the populate loop.
 	Metadata MetadataResolver
 
+	// Embeddings configures the rebuild's optional embedding pass (009
+	// FR-002, task T011). Nil or a nil Embedder means the feature is
+	// inert: no vectors are written and the sidecar records no embeddings
+	// state. When enabled, the pass runs against the temp database after
+	// every message batch has committed and before the swap — never
+	// inside a messages transaction — so a slow or dead Ollama delays
+	// nothing but the swap and never corrupts the live database (009
+	// research §3, FR-006).
+	Embeddings *EmbeddingsOptions
+
 	// StatDevice reports the stat(2) device holding the file at path, the
 	// lookup behind FR-004's same-filesystem verification. It is
 	// injectable so tests can drive the device-mismatch rejection; when
@@ -141,6 +153,13 @@ type FullResult struct {
 	// Users is the number of user rows stored through the metadata seam;
 	// zero when no resolver was configured.
 	Users int
+
+	// Embeddings reports the embedding pass's outcome (009 FR-006): the
+	// counts, the incomplete flag, and the content-free cause the
+	// build-state sidecar records. Nil when no pass ran — embeddings
+	// disabled — which is not incomplete: no vectors were attempted, so
+	// none are missing.
+	Embeddings *EmbedMessagesResult
 }
 
 // Full rebuilds the target database from the raw tree in one pass: it walks
@@ -198,6 +217,18 @@ type FullResult struct {
 // the temp file rather than corrupting either build's work. An empty or
 // missing raw tree is a successful rebuild of an empty, valid database:
 // schema migrated, zero rows (FR-010).
+//
+// Full also leaves the build-state sidecar (009 T011): a fingerprint pass
+// over the raw tree runs before the populate walk — the snapshot-at-or-before
+// ordering that keeps a mid-rebuild file change re-detectable — and the
+// swapped-in database is described by a fresh ModeFull sidecar carrying those
+// fingerprints, so a follow-up incremental over an unchanged tree applies
+// nothing. When EmbeddingsOptions enables the embedding pass, it runs against
+// the temp database between the populate walk and the close-and-swap, after
+// every message batch has committed and never inside a messages transaction
+// (009 FR-002, research §3): vectors reach the live database only through
+// the swap, and an Ollama outage degrades the pass — warned, recorded
+// incomplete in the sidecar, never a failed rebuild (009 FR-006).
 func Full(opts FullOptions) (*FullResult, error) {
 	if opts.RawRoot == "" {
 		return nil, errors.New("full rebuild: raw root is empty")
@@ -225,6 +256,24 @@ func Full(opts FullOptions) (*FullResult, error) {
 		return nil, fmt.Errorf("full rebuild: %w", err)
 	}
 
+	// The fingerprint pass runs before the populate walk — the safe
+	// ordering direction build-incremental's fallback pinned: the sidecar
+	// then describes a snapshot at or before the rebuild's reads, so any
+	// file changing after this pass differs from the recorded fingerprint
+	// and is re-detected by the next build, never silently skipped. The
+	// reverse order could record a newer fingerprint than the content the
+	// populate walk actually processed and hide the change. Full writes
+	// the sidecar itself (009 T011) so a plain full rebuild leaves the
+	// state a follow-up incremental needs to see an unchanged tree.
+	warn := opts.Warn
+	if warn == nil {
+		warn = os.Stderr
+	}
+	fingerprints, _, err := fingerprintTree(opts.RawRoot, opts.LockWait, warn)
+	if err != nil {
+		return nil, fullFailure(nil, temp, fmt.Errorf("full rebuild: %w", err))
+	}
+
 	// The temp database exists now, so every failure path below must clean
 	// up its footprint and leave the live database untouched (FR-003).
 	st, err := store.Open(temp)
@@ -234,6 +283,37 @@ func Full(opts FullOptions) (*FullResult, error) {
 	result, err := populateTemp(st, opts)
 	if err != nil {
 		return nil, fullFailure(st, temp, err)
+	}
+	// The embedding pass runs after every message batch has committed and
+	// before the close-and-swap, against the temp database a reader has
+	// never seen: vectors reach the live database only through the swap,
+	// so an Ollama outage delays nothing but this pass and a mid-pass
+	// process death leaves the live database untouched (009 FR-002,
+	// FR-006, research §3). ctx is Background by the one-shot build's
+	// design — the default SIGINT disposition terminates the process
+	// mid-pass and the never-swapped temp database is cleaned up as
+	// debris; watch iterations thread their own cancellation around the
+	// builds they call. The walked files arrive sorted for a
+	// deterministic embed order (fingerprint maps do not iterate
+	// deterministically).
+	if opts.Embeddings.enabled() {
+		rels := make([]string, 0, len(fingerprints))
+		for rel := range fingerprints {
+			rels = append(rels, rel)
+		}
+		sort.Strings(rels)
+		files := make([]embeddingDayFile, 0, len(rels))
+		for _, rel := range rels {
+			files = append(files, embeddingDayFile{rel: rel})
+		}
+		// A pass failure here is structural (malformed path, store read
+		// or prune failure); the Ollama path degrades through the result
+		// and never fails the rebuild (FR-006). A fresh database holds
+		// no vector to backfill, so the pass carries no repair work.
+		result.Embeddings, err = runEmbeddingPass(context.Background(), st, opts.Embeddings, files, nil, warn)
+		if err != nil {
+			return nil, fullFailure(st, temp, fmt.Errorf("full rebuild: %w", err))
+		}
 	}
 	// Close runs the WAL checkpoint; a temp database that cannot be
 	// checkpointed self-containedly must not be swapped (FR-004).
@@ -253,6 +333,20 @@ func Full(opts FullOptions) (*FullResult, error) {
 	// cleaned-up failure: there is no temp footprint left and nothing to
 	// roll back (FR-004's crash-durability rule).
 	if err := fsyncDir(targetDir); err != nil {
+		return nil, fmt.Errorf("full rebuild: %w", err)
+	}
+	// The ModeFull sidecar records the fingerprints this rebuild applied
+	// under and, when a pass ran, its embeddings completeness group —
+	// the state the next incremental builds on (009 data-model §4,
+	// T011). It is written after the swap, the same position the
+	// incremental fallback always wrote it from: a failure here reports
+	// a sidecar gap with the database already live, and the next build's
+	// missing-sidecar fallback is the recovery.
+	sidecar := WriteBuildStateOptions{DB: db, Mode: ModeFull, Files: fingerprints}
+	if opts.Embeddings.enabled() {
+		applyEmbeddingsState(&sidecar, opts.Embeddings, result.Embeddings, time.Now())
+	}
+	if _, err := WriteBuildState(sidecar); err != nil {
 		return nil, fmt.Errorf("full rebuild: %w", err)
 	}
 	return result, nil

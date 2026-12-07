@@ -120,9 +120,19 @@ func Open(path string) (*Store, error) {
 // writes — not the schema, not the file mode, not a shared-memory index —
 // so it works with no write permission on the file or its directory, which
 // is how the serving path of get-out runs (design decision 13). A database
-// whose schema version differs from the version this binary expects — older
-// or newer — is refused with an error naming both versions, so a reader
-// never serves a schema it does not understand. A database that requires
+// whose schema version is newer than the version this binary expects — a
+// binary downgraded below the database it faces — is refused with an error
+// naming both versions, so a reader never serves a schema it does not
+// understand. A database with an older version is valid and opens: schema
+// versions grow only by adding optional features, so a pre-embeddings
+// database (user_version 1) serves every v1 table while the feature the
+// missing migration's tables would back degrades at query time — the
+// embeddings store surfaces its absent table as ErrNoSuchTable, which the
+// serving path translates into semantic_search's FR-011 unavailable
+// condition — never an open failure (009 contracts/embeddings.md,
+// spec-review finding 11: refusing older databases would break US3's
+// optional-feature guarantee and regress the five existing tools on
+// pre-change databases). A database that requires
 // WAL recovery — a non-empty write-ahead log with no valid shared-memory
 // index, as an unclean shutdown leaves — is refused with a clear error
 // rather than served; open the database writable once to recover it
@@ -162,10 +172,15 @@ func OpenReadOnly(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("open store read-only: %w", err)
 	}
-	if stored < expected {
-		db.Close()
-		return nil, fmt.Errorf("open store read-only: database schema version is %d, older than the version %d this binary expects; open the database writable to migrate it", stored, expected)
-	}
+	// Only a newer schema is refused. An older database is valid: schema
+	// versions grow by adding optional features, and the feature a missing
+	// migration would have added degrades at query time — the embeddings
+	// store reports its absent table as ErrNoSuchTable, which the serving
+	// path maps to semantic_search's FR-011 unavailable condition —
+	// instead of failing the open. Refusing older databases would break
+	// US3's optional-feature guarantee and regress the five existing tools
+	// on pre-change databases (009 contracts/embeddings.md, spec-review
+	// finding 11).
 	if stored > expected {
 		db.Close()
 		return nil, fmt.Errorf("open store read-only: database schema version is %d, newer than the version %d this binary expects; upgrade get-out to read it", stored, expected)

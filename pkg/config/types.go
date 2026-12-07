@@ -51,6 +51,55 @@ const DefaultBuildDebounceInterval = "30s"
 // by time.ParseDuration at the use site.
 const DefaultBuildLockTimeout = "5s"
 
+// DefaultEmbeddingsModel is the default Ollama model for semantic-search
+// embeddings (data-model.md §3). It is deliberately a separate constant
+// from DefaultOllamaModel: the sensitivity filter (granite-guardian) and
+// the embedding pipeline (granite-embedding) are independent opt-in
+// surfaces — research.md §4 rejects conflating them — so neither default
+// can move the other by sharing a name.
+const DefaultEmbeddingsModel = "granite-embedding:30m"
+
+// DefaultEmbeddingsEndpoint is the default Ollama REST API base URL for
+// embedding requests. The value matches DefaultOllamaEndpoint because both
+// target the same loopback Ollama on lap1, but the constants stay separate
+// for the same section-independence reason as the models; the embeddings
+// endpoint must remain loopback-only per FR-001, and validation rejects
+// any non-loopback value.
+const DefaultEmbeddingsEndpoint = "http://localhost:11434"
+
+// DefaultEmbeddingsDimensions is the default embedding vector width in
+// float32 values — the output width of granite-embedding:30m. The stored
+// BLOB is 4*Dimensions bytes (data-model.md §1).
+const DefaultEmbeddingsDimensions = 384
+
+// DefaultEmbeddingsBatchSize is the default number of texts embedded per
+// Ollama request (data-model.md §3), bounding request size and lock
+// heartbeat cadence per completed batch.
+const DefaultEmbeddingsBatchSize = 16
+
+// MaxEmbeddingsDimensions is the maximum accepted value of
+// EmbeddingsConfig.Dimensions. Data-model.md §1 constrains the stored
+// dimensions column to 1..4096 and sizes the vector BLOB at
+// 4*dimensions bytes, so anything wider is rejected at the config
+// boundary rather than at write time.
+const MaxEmbeddingsDimensions = 4096
+
+// MaxEmbeddingsBatchSize is the maximum accepted value of
+// EmbeddingsConfig.BatchSize, bounding how many texts a single Ollama
+// embed request carries.
+const MaxEmbeddingsBatchSize = 128
+
+// MinEmbeddingsBuildLockTimeout is the minimum build.lockTimeout required
+// when embeddings are enabled: twice the 30-second interval at which
+// pkg/build heartbeat-renews the build lock while embedding batches are
+// in flight, so the lock outlasts a missed renewal (FR-003). The floor is
+// inclusive — every statement of the concrete number in the spec pins the
+// minimum at 60 s, with "exceeds twice the heartbeat interval" as the
+// derivation from the 30 s heartbeat. pkg/config cannot import pkg/build
+// (import cycle), so the floor is stated here as a duration while the
+// heartbeat itself lives in pkg/build.
+const MinEmbeddingsBuildLockTimeout = 60 * time.Second
+
 // OllamaConfig holds configuration for the Ollama-based sensitivity classifier.
 // When present and Enabled is true, sensitivity filtering is active for local
 // markdown exports.
@@ -134,6 +183,45 @@ type BuildConfig struct {
 	LockTimeout string `json:"lockTimeout,omitempty"`
 }
 
+// EmbeddingsConfig holds configuration for the optional semantic-search
+// embedding pipeline (data-model.md §3). The section is optional — when
+// the embeddings key is absent from settings.json the feature is inert:
+// builds embed nothing, doctor runs no embeddings check, and
+// semantic_search reports unavailable (FR-001). It mirrors the
+// CollectorConfig/ServerConfig/BuildConfig pattern: LoadSettings applies
+// the section defaults when the key is present, and Settings.Validate
+// delegates to Validate only then.
+type EmbeddingsConfig struct {
+	// Enabled controls whether builds embed messages and serve exposes
+	// semantic_search. Default: false (the feature must be explicitly
+	// opted into).
+	Enabled bool `json:"enabled"`
+
+	// Model is the Ollama embedding model name. It MUST be non-empty
+	// when Enabled is true; the section default (applied by LoadSettings
+	// for a present section) is "granite-embedding:30m".
+	Model string `json:"model,omitempty"`
+
+	// Endpoint is the Ollama REST API base URL for embedding requests.
+	// When non-empty it MUST be an http or https URL whose host is
+	// loopback (localhost, any 127.0.0.0/8 address, or ::1) with no
+	// userinfo and no whitespace; sanitized Slack text is POSTed to this
+	// endpoint, so FR-001 rejects any non-loopback host with an error
+	// naming it. The section default is "http://localhost:11434".
+	Endpoint string `json:"endpoint,omitempty"`
+
+	// Dimensions is the embedding vector width in float32 values (the
+	// stored BLOB is 4*Dimensions bytes). Set values MUST fall within
+	// 1..4096; 0 means unset, and the section default of 384 applies at
+	// load time.
+	Dimensions int `json:"dimensions,omitempty"`
+
+	// BatchSize is the number of texts embedded per Ollama request. Set
+	// values MUST fall within 1..128; 0 means unset, and the section
+	// default of 16 applies at load time.
+	BatchSize int `json:"batchSize,omitempty"`
+}
+
 // Settings is the root structure for settings.json.
 // It contains application-wide configuration options.
 type Settings struct {
@@ -159,19 +247,24 @@ type Settings struct {
 	// When nil, the section is inert; the build and ingest commands
 	// still run on their built-in defaults.
 	Build *BuildConfig `json:"build,omitempty"`
+
+	// Embeddings configuration for the optional semantic-search pipeline
+	// (optional). When nil or Enabled is false, embeddings are inert.
+	Embeddings *EmbeddingsConfig `json:"embeddings,omitempty"`
 }
 
 // DefaultSettings returns settings with default values.
 //
-// The optional role sections (Collector, Server, Build) and the Ollama
-// filter are intentionally nil. LoadSettings unmarshals into this value,
-// so a pre-populated section would survive a settings.json that omits
-// the key — breaking the CC-FR-001/CC-FR-002 contract that an absent
-// section leaves the role inert. Section field defaults (SSHTarget,
-// StateDir, DataDir, IngestBind, DebounceInterval, LockTimeout) are
-// applied per present section at load time by the applyDefaults helpers
-// from the Default* constants; Ollama stays nil because the sensitivity
-// filter is opt-in.
+// The optional role sections (Collector, Server, Build, Embeddings) and
+// the Ollama filter are intentionally nil. LoadSettings unmarshals into
+// this value, so a pre-populated section would survive a settings.json
+// that omits the key — breaking the CC-FR-001/CC-FR-002 contract that an
+// absent section leaves the role inert. Section field defaults (SSHTarget,
+// StateDir, DataDir, IngestBind, DebounceInterval, LockTimeout, and the
+// embeddings Model/Endpoint/Dimensions/BatchSize) are applied per present
+// section at load time by the applyDefaults helpers from the Default*
+// constants; Ollama and Embeddings stay nil because both features are
+// opt-in.
 func DefaultSettings() *Settings {
 	return &Settings{
 		SlackWorkspaceURL: "https://app.slack.com",
@@ -183,11 +276,15 @@ func DefaultSettings() *Settings {
 // rules: the collector section (CC-FR-001) for ingestEndpoint HTTPS
 // shape, sshTarget allow-list, and stateDir traversal, the server
 // section (CC-FR-002) for ingestBind loopback/port shape plus dataDir
-// and mcpAccessConfig traversal, and the build section for parseable,
-// positive debounceInterval and lockTimeout durations. Absent sections
-// are inert and valid. It does not fill defaults — sections straight
-// from LoadSettings carry them — and the top-level slackWorkspaceUrl
-// shape check stays in LoadSettings rather than being duplicated here.
+// and mcpAccessConfig traversal, the build section for parseable,
+// positive debounceInterval and lockTimeout durations, and the
+// embeddings section for its data-model.md §3 shape. Absent sections
+// are inert and valid. When embeddings are enabled, Validate also
+// enforces the cross-field build.lockTimeout floor (>= 60 s, FR-003,
+// spec-review iteration-3 finding 3). It does not fill defaults —
+// sections straight from LoadSettings carry them — and the top-level
+// slackWorkspaceUrl shape check stays in LoadSettings rather than being
+// duplicated here.
 func (s *Settings) Validate() error {
 	if s.Collector != nil {
 		if err := s.Collector.Validate(); err != nil {
@@ -203,6 +300,53 @@ func (s *Settings) Validate() error {
 		if err := s.Build.Validate(); err != nil {
 			return fmt.Errorf("build: %w", err)
 		}
+	}
+	if s.Embeddings != nil {
+		if err := s.Embeddings.Validate(); err != nil {
+			return err
+		}
+		// The lock floor reads the sibling build section, so it runs
+		// here rather than inside EmbeddingsConfig.Validate — and only
+		// when the feature is actually on (data-model.md §3).
+		if s.Embeddings.Enabled {
+			if err := s.validateEmbeddingsLockFloor(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// validateEmbeddingsLockFloor enforces the cross-field lock floor from
+// spec-review iteration-3 finding 3 (FR-003): when embeddings are
+// enabled, build.lockTimeout must be at least MinEmbeddingsBuildLockTimeout
+// — twice the 30 s interval at which pkg/build heartbeat-renews the
+// build lock while embedding batches are in flight — so the lock
+// outlasts a missed renewal and a contending build never takes it
+// mid-write. The floor is inclusive: the concrete minimum is stated as
+// ">= 60 s" everywhere the spec pins a number (FR-003, data-model.md §3
+// and its validation summary, plan.md), with "exceeds twice the
+// heartbeat interval" as the derivation from the 30 s heartbeat. The
+// check lives on Settings, not EmbeddingsConfig, because only Settings
+// sees the sibling build section; and because pkg/config cannot import
+// pkg/build (import cycle), the floor is a duration constant here while
+// the heartbeat itself lives in pkg/build. An absent build section (or
+// an unset lockTimeout) means the 5 s built-in default applies, which
+// fails the floor — enabling embeddings requires an explicit,
+// long-enough build.lockTimeout.
+func (s *Settings) validateEmbeddingsLockFloor() error {
+	timeout := DefaultBuildLockTimeout
+	if s.Build != nil && s.Build.LockTimeout != "" {
+		timeout = s.Build.LockTimeout
+	}
+	d, err := time.ParseDuration(timeout)
+	if err != nil {
+		// Unreachable from LoadSettings — BuildConfig.Validate rejects
+		// unparseable durations first — but fail closed regardless.
+		return fmt.Errorf("build.lockTimeout %q: %w", timeout, err)
+	}
+	if d < MinEmbeddingsBuildLockTimeout {
+		return fmt.Errorf("build.lockTimeout %s is below the %s minimum required when embeddings are enabled (twice the 30 s heartbeat renewal interval per FR-003)", d, MinEmbeddingsBuildLockTimeout)
 	}
 	return nil
 }
@@ -321,6 +465,62 @@ func (b *BuildConfig) Validate() error {
 	return nil
 }
 
+// applyDefaults fills unset EmbeddingsConfig fields with their defaults
+// (data-model.md §3): Model, Endpoint, Dimensions, and BatchSize. It is
+// called by LoadSettings when an embeddings section is present and is
+// idempotent. Defaults key on section presence, not on Enabled — an
+// absent section is the inert state, while a present-but-disabled section
+// still carries its defaults so flipping enabled later needs no re-load.
+// Validation is a separate step — LoadSettings calls Settings.Validate
+// after defaults are applied, so an omitted field is checked in its
+// defaulted state, never its empty one. Zero Dimensions/BatchSize and
+// empty strings mean unset and take the defaults; explicitly invalid
+// values (negative, oversized, non-loopback) are never defaulted over and
+// fail validation unchanged.
+func (e *EmbeddingsConfig) applyDefaults() {
+	if e.Model == "" {
+		e.Model = DefaultEmbeddingsModel
+	}
+	if e.Endpoint == "" {
+		e.Endpoint = DefaultEmbeddingsEndpoint
+	}
+	if e.Dimensions == 0 {
+		e.Dimensions = DefaultEmbeddingsDimensions
+	}
+	if e.BatchSize == 0 {
+		e.BatchSize = DefaultEmbeddingsBatchSize
+	}
+}
+
+// Validate checks an EmbeddingsConfig against the section-local rules
+// from data-model.md §3: Model MUST be non-empty when Enabled is true;
+// a non-empty Endpoint MUST be an http or https URL with a loopback
+// host (localhost, any 127.0.0.0/8 address, or ::1), no userinfo, and
+// no whitespace; and set Dimensions and BatchSize values MUST fall
+// within 1..4096 and 1..128 respectively. Empty and zero fields are
+// otherwise valid — they mean "unset", and LoadSettings applies the
+// section defaults before validating, mirroring the CollectorConfig
+// contract. The cross-field build.lockTimeout floor that also applies
+// when embeddings are enabled lives in Settings.Validate, which can see
+// the sibling build section; this method keeps the section-local rules.
+func (e *EmbeddingsConfig) Validate() error {
+	if e.Enabled && e.Model == "" {
+		return fmt.Errorf("embeddings.model must not be empty when embeddings are enabled")
+	}
+	if e.Endpoint != "" {
+		if err := validateEmbeddingsEndpoint(e.Endpoint); err != nil {
+			return fmt.Errorf("embeddings.endpoint: %w", err)
+		}
+	}
+	if e.Dimensions < 0 || e.Dimensions > MaxEmbeddingsDimensions {
+		return fmt.Errorf("embeddings.dimensions %d is out of range (want 1..%d)", e.Dimensions, MaxEmbeddingsDimensions)
+	}
+	if e.BatchSize < 0 || e.BatchSize > MaxEmbeddingsBatchSize {
+		return fmt.Errorf("embeddings.batchSize %d is out of range (want 1..%d)", e.BatchSize, MaxEmbeddingsBatchSize)
+	}
+	return nil
+}
+
 // validateIngestEndpoint enforces the CC-FR-001 endpoint rule: the value
 // MUST be an HTTPS URL with a non-empty host and no userinfo, and MUST
 // NOT contain whitespace or control characters — values are rejected
@@ -417,6 +617,38 @@ func validateIngestBind(bind string) error {
 	return nil
 }
 
+// validateEmbeddingsEndpoint enforces the FR-001 endpoint rule: the
+// value MUST be an http or https URL with a non-empty loopback host
+// (localhost, any 127.0.0.0/8 address, or ::1), no userinfo, and no
+// whitespace or control characters — values are rejected without silent
+// trimming. Unlike the collector ingest endpoint there is no
+// https-for-non-loopback carve-out: the host must be loopback, period,
+// because sanitized Slack text is POSTed to this endpoint for embedding
+// and FR-001 rejects any non-loopback destination with an error naming
+// the offending host.
+func validateEmbeddingsEndpoint(endpoint string) error {
+	if hasWhitespaceOrControl(endpoint) {
+		return fmt.Errorf("embeddings endpoint %q contains whitespace or control characters", endpoint)
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("invalid embeddings endpoint %q: %w", endpoint, err)
+	}
+	if u.Scheme != "https" && u.Scheme != "http" {
+		return fmt.Errorf("embeddings endpoint must use the http or https scheme, got %q", u.Scheme)
+	}
+	if u.User != nil {
+		return fmt.Errorf("embeddings endpoint must not contain userinfo (user:pass@)")
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("embeddings endpoint has no host")
+	}
+	if !isEmbeddingsLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("embeddings endpoint host must be loopback (localhost, 127.0.0.0/8, or ::1), got %q", u.Hostname())
+	}
+	return nil
+}
+
 // validatePathNoTraversal rejects path values containing a ".." path
 // segment (CC-FR-001/CC-FR-002). The value is split on both '/' and '\'
 // and any segment exactly equal to ".." is rejected; a ".." substring
@@ -451,6 +683,24 @@ func isLoopbackHost(host string) bool {
 		return true
 	}
 	return strings.EqualFold(host, "localhost")
+}
+
+// isEmbeddingsLoopbackHost reports whether host — as returned by
+// url.URL.Hostname, with IPv6 brackets stripped — is loopback under the
+// broader embeddings rule: the literal name localhost
+// (case-insensitive) or any loopback IP, which net.IP.IsLoopback
+// defines as the whole 127.0.0.0/8 range plus ::1. It deliberately does
+// not reuse isLoopbackHost: that helper's three literals are the
+// narrower ingest-bind contract, and widening the shared helper would
+// loosen collector and server validation, so each rule keeps its own
+// set (data-model.md §3 grants the /8 range to the embeddings endpoint
+// only).
+func isEmbeddingsLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // isAllowListedSegment reports whether seg is non-empty and every byte in

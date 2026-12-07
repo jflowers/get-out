@@ -60,6 +60,13 @@ type DebouncerOptions struct {
 	// IncrementalOptions.Metadata.
 	Metadata MetadataResolver
 
+	// Embeddings is the optional embedding configuration passed through
+	// to the incremental build, exactly as for IncrementalOptions.
+	// Embeddings (009 FR-014): the debounced trigger builds with the
+	// same embedding configuration a manual build would. Nil or a nil
+	// Embedder keeps the trigger's builds inert.
+	Embeddings *EmbeddingsOptions
+
 	// Build performs one incremental build; nil selects Incremental.
 	// Test seam: injected builds let tests count fires without a real
 	// database.
@@ -76,14 +83,15 @@ type DebouncerOptions struct {
 // must be Closed when done: Close stops the loop and waits for an
 // in-flight build to settle.
 type Debouncer struct {
-	window   time.Duration
-	maxWait  time.Duration
-	rawRoot  string
-	db       string
-	lockWait time.Duration
-	warn     io.Writer
-	metadata MetadataResolver
-	build    func(IncrementalOptions) (*IncrementalResult, error)
+	window     time.Duration
+	maxWait    time.Duration
+	rawRoot    string
+	db         string
+	lockWait   time.Duration
+	warn       io.Writer
+	metadata   MetadataResolver
+	embeddings *EmbeddingsOptions
+	build      func(IncrementalOptions) (*IncrementalResult, error)
 
 	// notify carries pending batch signals. Capacity one plus a
 	// non-blocking send coalesces a burst into a single pending
@@ -129,17 +137,18 @@ func NewDebouncer(opts DebouncerOptions) (*Debouncer, error) {
 		buildFn = Incremental
 	}
 	d := &Debouncer{
-		window:   window,
-		maxWait:  maxWait,
-		rawRoot:  opts.RawRoot,
-		db:       opts.DB,
-		lockWait: opts.LockWait,
-		warn:     warn,
-		metadata: opts.Metadata,
-		build:    buildFn,
-		notify:   make(chan struct{}, 1),
-		stop:     make(chan struct{}),
-		done:     make(chan struct{}),
+		window:     window,
+		maxWait:    maxWait,
+		rawRoot:    opts.RawRoot,
+		db:         opts.DB,
+		lockWait:   opts.LockWait,
+		warn:       warn,
+		metadata:   opts.Metadata,
+		embeddings: opts.Embeddings,
+		build:      buildFn,
+		notify:     make(chan struct{}, 1),
+		stop:       make(chan struct{}),
+		done:       make(chan struct{}),
 	}
 	go d.loop()
 	return d, nil
@@ -245,12 +254,22 @@ func (d *Debouncer) fire() bool {
 		fmt.Fprintf(d.warn, "build: acquire lock for %s: %v; dropping pending build\n", d.db, err)
 		return false
 	}
+	// Each fired build holds its own lock, so the embedding pass's
+	// heartbeat (009 FR-003) renews through a per-fire options copy: the
+	// Debouncer's shared embeddings pointer is never mutated across fires.
+	embeddings := d.embeddings
+	if embeddings != nil {
+		fireEmb := *embeddings
+		fireEmb.RenewLock = lock.Renew
+		embeddings = &fireEmb
+	}
 	_, buildErr := d.build(IncrementalOptions{
-		RawRoot:  d.rawRoot,
-		DB:       d.db,
-		LockWait: d.lockWait,
-		Warn:     d.warn,
-		Metadata: d.metadata,
+		RawRoot:    d.rawRoot,
+		DB:         d.db,
+		LockWait:   d.lockWait,
+		Warn:       d.warn,
+		Metadata:   d.metadata,
+		Embeddings: embeddings,
 	})
 	releaseErr := lock.Release()
 	if buildErr != nil {

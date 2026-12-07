@@ -20,8 +20,10 @@ import (
 //
 // The scripts carry no PRAGMA statements of their own: version stamping is
 // owned by this Go migrator, which applies each script inside a transaction
-// and stamps PRAGMA user_version afterwards, so re-application is prevented
-// by the version gate rather than by IF NOT EXISTS guards in the SQL.
+// and stamps PRAGMA user_version afterwards. Re-application is prevented by
+// the version gate; 0001 relies on that gate alone, while
+// 0002_message_embeddings.sql also carries IF NOT EXISTS guards per the 009
+// contract, so even a bare re-run of its script stays idempotent.
 //
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
@@ -55,7 +57,17 @@ type migration struct {
 // The initial schema's FTS5 virtual table doubles as the driver's FTS5
 // availability check (store-schema FR-001): a driver compiled without FTS5
 // fails migration loudly with a clear error rather than silently degrading
-// to unindexed search.
+// to unindexed search. The v2 embeddings script's STRICT table plays the
+// same role for column-type enforcement: a driver built from SQLite older
+// than 3.37 rejects the script and fails migration rather than silently
+// accepting a loosely typed table.
+//
+// Registration is structural, not enumerated: the embed directive above
+// picks up every NNNN_name.sql file and the filename's version prefix
+// fixes the version it stamps, so 0002_message_embeddings.sql — the
+// optional semantic-search vector cache (009, spec-review finding 12) —
+// registers as user_version 2 by its presence alone, the next sequential
+// version after 0001_init.sql, the only prior migration.
 func migrate(db *sql.DB) error {
 	return migrateFS(db, migrationsFS)
 }

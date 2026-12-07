@@ -350,10 +350,15 @@ func deleteLiveDatabase(t *testing.T, f *Fixture) {
 	// The sidecar names are spelled out rather than derived from the
 	// production helpers, so a drifted suffix fails this contract instead
 	// of silently following it — the same discipline full_test.go applies.
+	// The build-state sidecar joined the live database's footprint when
+	// Full began writing it (009 T011): a full rebuild now leaves the
+	// state a follow-up incremental builds on, so a genuinely clean slate
+	// removes it alongside the WAL pair.
 	for _, path := range []string{
 		f.DBPath,
 		filepath.Join(f.TargetDir, "slack.db-wal"),
 		filepath.Join(f.TargetDir, "slack.db-shm"),
+		filepath.Join(f.TargetDir, "slack.db.build.json"),
 	} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("stat %s before deletion: %v", path, err)

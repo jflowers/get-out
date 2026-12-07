@@ -2148,6 +2148,159 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 	}
 }
 
+// TestRunDoctorEmbeddingsCheck covers 009 FR-015's doctor wiring: the
+// embeddings check runs whenever the embeddings section is present and
+// enabled — its own gate, never a role gate, because its consumers (get-out
+// build's embedding pass, serve's semantic_search) are not role-gated
+// commands — probing the same newOllamaClient seam the sensitivity filter
+// uses, with the model remediation and the rebuild-backfill hint the
+// unreachable and missing-model rows carry. When the section is absent or
+// disabled, no embeddings row is counted and the seam is never reached.
+// The baseline is pinned like the collector matrix's: 4 passes (config
+// dir, conversations, people, collector-state first run) and no warnings,
+// so every case's counts are exact. The enabled fixtures carry an
+// explicit build.lockTimeout of 90s because the loader's cross-field
+// floor (spec-review iteration-3 finding 3) rejects enabled embeddings
+// without one — the doctor test inherits the same rule a real
+// settings.json must satisfy. Subtests run serially like the matrix's —
+// the seams they swap are package globals.
+func TestRunDoctorEmbeddingsCheck(t *testing.T) {
+	tests := []struct {
+		name       string
+		settings   string
+		fake       *fakeOllamaClient
+		wantPass   int
+		wantWarn   int
+		wantFail   int
+		wantPings  int
+		wantOutput []string
+		notOutput  []string
+	}{
+		{
+			// Enabled and healthy: the check emits its reachability and
+			// model rows on the section defaults the loader applied.
+			name:       "enabled and healthy emits ollama and model rows",
+			settings:   `{"embeddings": {"enabled": true}, "build": {"lockTimeout": "90s"}}`,
+			fake:       &fakeOllamaClient{modelOK: true},
+			wantPass:   6, // 4 baseline + Embeddings Ollama + model
+			wantPings:  1,
+			wantOutput: []string{"Embeddings: Ollama OK (http://localhost:11434)", "Embeddings model: OK (granite-embedding:30m)"},
+		},
+		{
+			// Ollama down: one fail naming the endpoint, with the
+			// start-Ollama and rebuild-backfill remediations.
+			name:      "enabled with ollama down fails with remediation hints",
+			settings:  `{"embeddings": {"enabled": true}, "build": {"lockTimeout": "90s"}}`,
+			fake:      &fakeOllamaClient{pingErr: errors.New("connection refused")},
+			wantPass:  4,
+			wantFail:  1,
+			wantPings: 1,
+			wantOutput: []string{
+				"Embeddings: Ollama not reachable at http://localhost:11434",
+				"Start Ollama: ollama serve",
+				"Then rebuild to backfill incomplete embeddings: get-out build",
+			},
+		},
+		{
+			// Reachable but the embedding model is not installed: the
+			// reachability row passes, the model row fails with the pull
+			// and rebuild remediations.
+			name:      "enabled with model missing fails with pull hint",
+			settings:  `{"embeddings": {"enabled": true}, "build": {"lockTimeout": "90s"}}`,
+			fake:      &fakeOllamaClient{modelOK: false},
+			wantPass:  5, // 4 baseline + Embeddings Ollama
+			wantFail:  1,
+			wantPings: 1,
+			wantOutput: []string{
+				`Embeddings model: "granite-embedding:30m" not found`,
+				"Pull the model: ollama pull granite-embedding:30m",
+			},
+		},
+		{
+			// FR-015's no-check rule: a present-but-disabled section runs
+			// nothing — no row, no seam call.
+			name:      "disabled section emits no embeddings rows",
+			settings:  `{"embeddings": {"enabled": false}}`,
+			fake:      &fakeOllamaClient{modelOK: true},
+			wantPass:  4,
+			wantPings: 0,
+			notOutput: []string{"Embeddings:"},
+		},
+		{
+			// The absent section is equally silent.
+			name:      "absent section emits no embeddings rows",
+			settings:  `{}`,
+			fake:      &fakeOllamaClient{modelOK: true},
+			wantPass:  4,
+			wantPings: 0,
+			notOutput: []string{"Embeddings:"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// t.TempDir() is 0755 here; runInit creates the real config
+			// dir 0700, so normalize to the steady state the counts
+			// assume — the same note the collector matrix carries.
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]string{
+				"settings.json": tt.settings,
+				// One valid conversation and an empty people.json pin the
+				// baseline at 4 passes with no warnings.
+				"conversations.json": `{"conversations":[{"id":"C123ABCDEFG","name":"general","type":"channel","mode":"browser","export":true}]}`,
+				"people.json":        `{"people":[]}`,
+			}
+			for name, content := range files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			withConfigDir(t, dir)
+
+			origStore, origBackend := secretStore, secretBackend
+			secretStore = newFakeSecretStore()
+			secretBackend = secrets.BackendFile
+			t.Cleanup(func() { secretStore, secretBackend = origStore, origBackend })
+
+			fake := tt.fake
+			withNewOllamaClient(t, func(endpoint, model string, opts ...ollama.Option) ollamaClient {
+				return fake
+			})
+
+			var buf bytes.Buffer
+			d := runDoctorChecks(&buf, t.TempDir(), "linux")
+
+			if d.passCount != tt.wantPass {
+				t.Errorf("passCount = %d, want %d\noutput: %s", d.passCount, tt.wantPass, buf.String())
+			}
+			if d.warnCount != tt.wantWarn {
+				t.Errorf("warnCount = %d, want %d\noutput: %s", d.warnCount, tt.wantWarn, buf.String())
+			}
+			if d.failCount != tt.wantFail {
+				t.Errorf("failCount = %d, want %d\noutput: %s", d.failCount, tt.wantFail, buf.String())
+			}
+			if fake.pings != tt.wantPings {
+				t.Errorf("Ollama seam reached %d time(s), want %d (FR-015 gating)", fake.pings, tt.wantPings)
+			}
+
+			out := buf.String()
+			for _, sub := range tt.wantOutput {
+				if !strings.Contains(out, sub) {
+					t.Errorf("output missing %q\noutput: %s", sub, out)
+				}
+			}
+			for _, sub := range tt.notOutput {
+				if strings.Contains(out, sub) {
+					t.Errorf("output must not contain %q\noutput: %s", sub, out)
+				}
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------------------
 // T031/T039: doctor harness — server-only matrix, direct suite guards,
 // dual-role exit independence, and the no-role baseline

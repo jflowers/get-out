@@ -16,6 +16,7 @@ import (
 
 	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/models"
+	"github.com/jflowers/get-out/pkg/sanitize"
 	"github.com/jflowers/get-out/pkg/store"
 )
 
@@ -237,10 +238,11 @@ func TestListConversations_SanitizesHostileConversationNames(t *testing.T) {
 		if !utf8.ValidString(conversation.Name) {
 			t.Errorf("conversation %s name %q is not valid UTF-8", conversation.ID, conversation.Name)
 		}
-		for _, r := range conversation.Name {
-			if isBlockedRune(r) {
-				t.Errorf("conversation %s name %q still carries blocked codepoint U+%04X", conversation.ID, conversation.Name, r)
-			}
+		// A presented name is a fixed point of the shared normalization:
+		// any blocked codepoint still present would change under a second
+		// pass, so idempotence is the no-blocked-codepoint assertion.
+		if sanitize.Sanitize(conversation.Name) != conversation.Name {
+			t.Errorf("conversation %s name %q still carries content the normalization would change", conversation.ID, conversation.Name)
 		}
 	}
 }

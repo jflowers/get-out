@@ -178,40 +178,44 @@ func handleSearchMessages(ctx context.Context, view *store.View, presenter *Pres
 // shape rules, the pattern it must match, so a caller can correct the call
 // without reading this code, and each rejection carries its field's
 // sanitized audit class (mcp-profiles FR-004) so the audit line reports
-// "validation: <field>" instead of the fixed fallback.
+// "validation: <field>" instead of the fixed fallback. The checks
+// themselves are validateQueryAndFilters — the argument shape
+// search_messages shares with semantic_search (009) — so the two tools
+// cannot drift about what a filter means (SC-004).
 func validateSearchInput(in searchMessagesInput) (string, error) {
-	query := strings.TrimSpace(in.Query)
-	if query == "" {
-		return "", withAuditClass(
-			fmt.Errorf("query is empty or whitespace-only"),
-			auditClassValidationQuery)
+	return validateQueryAndFilters(in.Query, in.Conversation, in.From, in.Since, in.Until)
+}
+
+// validateQueryAndFilters checks the query-and-filter argument shape
+// search_messages and semantic_search share: the query non-empty after
+// whitespace trimming and at most maxQueryBytes long after trimming, the
+// conversation and user identifiers against the rawrecord-safe charset,
+// and the since and until bounds against the canonical ts shape. It
+// returns the whitespace-trimmed query. Every failure names the offending
+// argument and, for the charset and shape rules, the pattern it must
+// match, so a caller can correct the call without reading this code,
+// and each rejection carries its field's sanitized audit class.
+func validateQueryAndFilters(query, conversation, from, since, until string) (string, error) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return "", withAuditClass(fmt.Errorf("query is empty or whitespace-only"), auditClassValidationQuery)
 	}
-	if len(query) > maxQueryBytes {
-		return "", withAuditClass(
-			fmt.Errorf("query is %d bytes after whitespace trimming, exceeding the %d-byte limit", len(query), maxQueryBytes),
-			auditClassValidationQuery)
+	if len(trimmed) > maxQueryBytes {
+		return "", withAuditClass(fmt.Errorf("query is %d bytes after whitespace trimming, exceeding the %d-byte limit", len(trimmed), maxQueryBytes), auditClassValidationQuery)
 	}
-	if in.Conversation != "" && !conversationIDPattern.MatchString(in.Conversation) {
-		return "", withAuditClass(
-			fmt.Errorf("conversation %q does not match %s", in.Conversation, conversationIDCharset),
-			auditClassValidationConversation)
+	if conversation != "" && !conversationIDPattern.MatchString(conversation) {
+		return "", withAuditClass(fmt.Errorf("conversation %q does not match %s", conversation, conversationIDCharset), auditClassValidationConversation)
 	}
-	if in.From != "" && !conversationIDPattern.MatchString(in.From) {
-		return "", withAuditClass(
-			fmt.Errorf("from %q does not match %s", in.From, conversationIDCharset),
-			auditClassValidationFrom)
+	if from != "" && !conversationIDPattern.MatchString(from) {
+		return "", withAuditClass(fmt.Errorf("from %q does not match %s", from, conversationIDCharset), auditClassValidationFrom)
 	}
-	if in.Since != "" && !searchTSPattern.MatchString(in.Since) {
-		return "", withAuditClass(
-			fmt.Errorf("since %q does not match %s", in.Since, searchTSShape),
-			auditClassValidationSince)
+	if since != "" && !searchTSPattern.MatchString(since) {
+		return "", withAuditClass(fmt.Errorf("since %q does not match %s", since, searchTSShape), auditClassValidationSince)
 	}
-	if in.Until != "" && !searchTSPattern.MatchString(in.Until) {
-		return "", withAuditClass(
-			fmt.Errorf("until %q does not match %s", in.Until, searchTSShape),
-			auditClassValidationUntil)
+	if until != "" && !searchTSPattern.MatchString(until) {
+		return "", withAuditClass(fmt.Errorf("until %q does not match %s", until, searchTSShape), auditClassValidationUntil)
 	}
-	return query, nil
+	return trimmed, nil
 }
 
 // searchFilterOptions translates the tool's validated filters into the
@@ -221,11 +225,21 @@ func validateSearchInput(in searchMessagesInput) (string, error) {
 // From maps to UserID: the tool names the filter after the message's
 // author, the store after the column it constrains.
 func searchFilterOptions(in searchMessagesInput) store.SearchOptions {
+	return queryFilterOptions(in.Conversation, in.From, in.Since, in.Until)
+}
+
+// queryFilterOptions translates the validated conversation, author, and
+// time-bound filters into the store's SearchOptions filter fields — the
+// filter shape search_messages and semantic_search share. The paging
+// window stays zero by construction; From maps to UserID: the tools name
+// the filter after the message's author, the store after the column it
+// constrains.
+func queryFilterOptions(conversation, from, since, until string) store.SearchOptions {
 	return store.SearchOptions{
-		ConversationID: in.Conversation,
-		UserID:         in.From,
-		Since:          in.Since,
-		Until:          in.Until,
+		ConversationID: conversation,
+		UserID:         from,
+		Since:          since,
+		Until:          until,
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/jflowers/get-out/pkg/config"
+	"github.com/jflowers/get-out/pkg/sanitize"
 	"github.com/jflowers/get-out/pkg/store"
 )
 
@@ -311,10 +312,11 @@ func TestGetUser_SanitizesHostileNames(t *testing.T) {
 		if !utf8.ValidString(user.DisplayName) || !utf8.ValidString(user.RealName) {
 			t.Errorf("user %s names (%q, %q) are not valid UTF-8", user.ID, user.DisplayName, user.RealName)
 		}
-		for _, r := range user.DisplayName + user.RealName {
-			if isBlockedRune(r) {
-				t.Errorf("user %s names still carry blocked codepoint U+%04X", user.ID, r)
-			}
+		// Presented names are fixed points of the shared normalization:
+		// any blocked codepoint still present would change under a second
+		// pass, so idempotence is the no-blocked-codepoint assertion.
+		if sanitize.Sanitize(user.DisplayName+user.RealName) != user.DisplayName+user.RealName {
+			t.Errorf("user %s names (%q, %q) still carry content the normalization would change", user.ID, user.DisplayName, user.RealName)
 		}
 	}
 }

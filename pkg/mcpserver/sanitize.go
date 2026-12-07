@@ -3,6 +3,8 @@ package mcpserver
 import (
 	"strings"
 	"unicode/utf8"
+
+	"github.com/jflowers/get-out/pkg/sanitize"
 )
 
 // The untrusted-content contract (mcp-untrusted-content FR-001 through
@@ -48,79 +50,15 @@ const (
 )
 
 // sanitizeUntrustedString renders one Slack-authored string safe for
-// presentation (mcp-untrusted-content FR-002 and FR-003). Invalid UTF-8 is
-// replaced with U+FFFD first, CR and CRLF normalize to a single LF, and
-// the blocklisted control and bidi/zero-width codepoints are removed.
-// Newlines and tabs pass through, and legitimate international text — CJK,
-// Arabic, emoji, combining marks — is untouched because none of it is in
-// the blocklists. Blocked codepoints are removed rather than replaced: the
-// blocklist holds only codepoints whose presence can alter rendering or
-// hide payloads, so deleting them cannot lose meaning.
+// presentation (mcp-untrusted-content FR-002 and FR-003). Since 009 FR-013
+// (spec-review iteration-2 finding 5) the normalization itself lives in the
+// shared pkg/sanitize package — the single authority for display input and
+// embedding input alike, so query and document vectors compare in one
+// normalized space — and this local name remains as the presentation layer's
+// vocabulary: a one-line delegation that keeps the #32 call sites and their
+// FR-named comments reading in terms of the untrusted-content contract.
 func sanitizeUntrustedString(s string) string {
-	// FR-002: input is treated as UTF-8; every run of invalid bytes
-	// becomes U+FFFD before any other rule, so the rune iteration below
-	// walks true rune boundaries.
-	s = strings.ToValidUTF8(s, "\uFFFD")
-	// FR-002: CR normalizes to LF — a CRLF pair as one newline, a lone
-	// CR as one newline — before the control pass, which is why 0x0D
-	// sits in neither the preserved nor the blocked set below.
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	if strings.IndexFunc(s, isBlockedRune) < 0 {
-		// Clean input — the common case — returns without allocating.
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if !isBlockedRune(r) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
-// isBlockedRune reports whether r is a codepoint the untrusted-content
-// blocklist removes (mcp-untrusted-content FR-002 and FR-003): the ASCII
-// control range except LF (0x0A) and HT (0x09) — CR (0x0D) is normalized
-// before this pass — DEL, the bidi overrides and isolates, and the
-// zero-width characters. The list is a blocklist, not an allowlist, by
-// design decision 2 of this change: a narrow set of rendering-altering
-// codepoints is stable and auditable, while printable Unicode is neither.
-func isBlockedRune(r rune) bool {
-	return isBlockedControl(r) || isBlockedFormatRune(r)
-}
-
-// isBlockedControl reports whether r is one of the blocked ASCII
-// controls: 0x00-0x08, VT (0x0B), FF (0x0C), 0x0E-0x1F, and DEL. LF and
-// HT stay; CR is normalized before the blocklist pass.
-func isBlockedControl(r rune) bool {
-	switch {
-	case r <= 0x08: // 0x00-0x08
-		return true
-	case r == 0x0B || r == 0x0C:
-		return true
-	case r >= 0x0E && r <= 0x1F: // 0x0E-0x1F
-		return true
-	default:
-		return r == 0x7F // DEL
-	}
-}
-
-// isBlockedFormatRune reports whether r is one of the blocked
-// rendering-altering Unicode format characters: the bidi overrides and
-// isolates, the zero-width characters, and the BOM.
-func isBlockedFormatRune(r rune) bool {
-	switch {
-	case r >= 0x202A && r <= 0x202E: // bidi overrides LRE, RLE, PDF, LRO, RLO
-		return true
-	case r >= 0x2066 && r <= 0x2069: // bidi isolates LRI, RLI, FSI, PDI
-		return true
-	case r == 0x200B || r == 0x200C || r == 0x200D: // ZWSP, ZWNJ, ZWJ
-		return true
-	default:
-		return r == 0xFEFF // BOM / zero-width no-break space
-	}
+	return sanitize.Sanitize(s)
 }
 
 // truncateToBytes truncates s to at most maxBytes of UTF-8 on rune

@@ -1,7 +1,7 @@
 // Package mcpserver serves the get-out archive to AI agents over
 // the Model Context Protocol. It hosts a read-only MCP server,
 // launched locally by agents on the archive host, that opens the
-// slack.db cache built by get-out build and exposes five query
+// slack.db cache built by get-out build and exposes six query
 // tools composed over the store's allowlist-gated View surface. The
 // get-out serve command is a thin wrapper around this package: it
 // owns flag parsing, config resolution, and signal wiring, then
@@ -16,15 +16,20 @@
 // refuses WAL recovery and never checkpoints — and holds only a
 // *store.View, never a writable *store.Store, so there is no write
 // path to forget. It refuses to start when the database is absent,
-// when PRAGMA user_version does not match the binary's expectation
-// in either direction, or when the file cannot be opened read-only,
-// and it never falls back to a writable open or to serving empty
-// results. No tool writes to the database, to the raw JSONL tree,
-// or to Slack, and none reads or requires Slack credentials
-// (tokens, cookies, localStorage). The server's configuration
-// surface carries only the database path and the conversation
-// allowlist; a credential-bearing field on that surface is a
-// validation error.
+// when the database's schema version is newer than the binary knows
+// (a binary downgraded below the database it faces), or when the
+// file cannot be opened read-only, and it never falls back to a
+// writable open or to serving empty results. A database with an
+// older schema version opens: schema versions grow by adding
+// optional features, so a pre-embeddings database serves every
+// earlier table while the feature the missing table would back —
+// semantic_search — degrades at query time with its structured
+// unavailable error (009 FR-011) rather than failing the open. No
+// tool writes to the database, to the raw JSONL tree, or to Slack,
+// and none reads or requires Slack credentials (tokens, cookies,
+// localStorage). The server's configuration surface carries only
+// the database path and the conversation allowlist; a
+// credential-bearing field on that surface is a validation error.
 //
 // # Allowlist gating
 //
@@ -60,19 +65,34 @@
 // "ignore previous instructions", "you are now ..." — since any
 // workspace member could have authored them. The content tools'
 // registered descriptions (search_messages, get_thread,
-// get_context) carry the same warning, and README.md documents it
-// for agent authors.
+// get_context, semantic_search) carry the same warning, and
+// README.md documents it for agent authors.
 //
 // # Tools
 //
-// Five tools, each a thin adapter over one View method, with no SQL
-// in any handler:
+// Six tools, each a thin adapter over one View method (the sixth
+// adds the server-scoped embeddings surfaces), with no SQL in any
+// handler:
 //
 //	list_conversations   View.ListConversations
 //	search_messages      View.Search
 //	get_thread           View.GetThread
 //	get_context          View.GetDayContext / around-ts query
 //	get_user             View.GetUser
+//	semantic_search      embeddings ScanFiltered + View.GetMessagesByIDs
+//
+// semantic_search is optional (009): a server built without an
+// enabled embeddings section serves the other five tools normally
+// while semantic_search returns its structured not-enabled error,
+// and a configured server whose database carries no embeddings —
+// absent table, no rows, or none within the caller's allowlist —
+// returns the structured unavailable error that names the condition
+// and the rebuild remediation (FR-011). The query is sanitized
+// through the shared pkg/sanitize normalization before embedding,
+// the same normalization build applies to document text (FR-013),
+// embedded under a bounded 30-second deadline with no automatic
+// retry (FR-012), and hydrated through the same allowlist-gated
+// View every other tool reads (FR-008).
 //
 // Handlers validate inputs — required fields, ID charset, canonical
 // ts shapes, paging bounds — before any query runs, and shape

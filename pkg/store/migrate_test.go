@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -30,11 +31,42 @@ func openTestDatabase(t *testing.T, dir string) *sql.DB {
 	return db
 }
 
+// seedVersionOneRows seeds the version-1-shaped row set the replay and
+// upgrade tests build on: one conversation, one user, and one message. The
+// message is the first row into an empty messages table, so it takes rowid
+// — and therefore messages.id — 1, which is the embeddings contract's
+// decimal-text key for it in the tests that seed a vector.
+func seedVersionOneRows(t *testing.T, db *sql.DB) {
+	t.Helper()
+	seed := []string{
+		`INSERT INTO conversations (id, name, type, members)
+		 VALUES ('C06SEED', 'seed', 'channel', '["U06SEED"]')`,
+		`INSERT INTO users (id, display_name, real_name, deleted, is_bot)
+		 VALUES ('U06SEED', 'seed', 'Seed User', 0, 0)`,
+		`INSERT INTO messages (
+			team_id, conversation_id, ts, thread_ts, user_id, subtype, text,
+			deleted, redacted, redaction_categories, edited, reactions, files,
+			attachments, collected_at, collector_host, content_sha256
+		) VALUES (
+			'T06SEED', 'C06SEED', '1775347200.000100', NULL, 'U06SEED', NULL,
+			'seeded text survives', 0, 0, '[]', NULL, '[]', '[]', '[]',
+			'2026-12-05T00:00:00Z', 'seed-host', 'sha256:seed'
+		)`,
+	}
+	for _, stmt := range seed {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("seed version-1 row: %v", err)
+		}
+	}
+}
+
 // TestMigrate_FreshDatabaseReachesCurrentVersion proves the fresh-database
 // half of store-schema FR-007: a fresh database migrates to the current
-// version with every schema object the initial migration defines present —
+// version with every schema object the embedded migrations define present —
 // the FTS5 virtual table among them, whose creation proves the pinned
-// driver ships FTS5 (FR-001).
+// driver ships FTS5 (FR-001), and the STRICT message_embeddings table,
+// whose creation proves the driver enforces column types (SQLite >= 3.37,
+// the capability check 0002's header documents).
 func TestMigrate_FreshDatabaseReachesCurrentVersion(t *testing.T) {
 	db := openTestDatabase(t, t.TempDir())
 	if err := migrate(db); err != nil {
@@ -55,13 +87,15 @@ func TestMigrate_FreshDatabaseReachesCurrentVersion(t *testing.T) {
 		t.Errorf("user_version after fresh migration = %d, want %d", version, wantVersion)
 	}
 
-	// Every object the initial schema creates: three tables, two indexes,
-	// the FTS5 virtual table, and its three synchronization triggers.
+	// Every object the embedded migrations create: 0001's three tables,
+	// two indexes, FTS5 virtual table, and three synchronization triggers;
+	// 0002's message_embeddings table and its model index.
 	for _, object := range []string{
 		"conversations", "users", "messages",
 		"idx_messages_conversation_ts", "idx_messages_thread",
 		"messages_fts",
 		"messages_ai", "messages_ad", "messages_au",
+		"message_embeddings", "idx_message_embeddings_model",
 	} {
 		var count int
 		if err := db.QueryRow(
@@ -88,44 +122,80 @@ func TestMigrate_FreshDatabaseReachesCurrentVersion(t *testing.T) {
 	}
 }
 
+// TestLoadMigrations_EmbeddingsRegisteredAsVersionTwo pins the v2
+// registration (009, spec-review finding 12): the embedded registry is
+// exactly 0001_init.sql followed by 0002_message_embeddings.sql —
+// contiguous, gap-free versions, with the embeddings migration stamped as
+// user_version 2, the next sequential after 0001, the only prior
+// migration. Prior drafts assumed schema versions 2-3 had already landed
+// via other changes; they had not, and a script numbered past the gap
+// would strand every version-1 database below the embeddings schema with
+// no migration left to apply it. Registering a further migration is a
+// deliberate change that must update this pin.
+func TestLoadMigrations_EmbeddingsRegisteredAsVersionTwo(t *testing.T) {
+	migrations, err := loadMigrations(migrationsFS)
+	if err != nil {
+		t.Fatalf("load embedded migrations: %v", err)
+	}
+	want := []struct {
+		version int
+		name    string
+	}{
+		{1, "0001_init.sql"},
+		{2, "0002_message_embeddings.sql"},
+	}
+	if len(migrations) != len(want) {
+		t.Fatalf("embedded registry holds %d migrations, want %d: adding or renumbering one is a registration change that must update this pin", len(migrations), len(want))
+	}
+	for i, w := range want {
+		if migrations[i].version != w.version || migrations[i].name != w.name {
+			t.Errorf("registry slot %d = version %04d (%s), want version %04d (%s)", i, migrations[i].version, migrations[i].name, w.version, w.name)
+		}
+	}
+}
+
 // TestMigrate_AlreadyCurrentDatabaseAppliesNothing proves the replay half
 // of store-schema FR-007: reopening an already-current database applies
-// nothing — the migration SQL deliberately carries no IF NOT EXISTS guards,
-// so only the version gate stands between a second run and a "table already
-// exists" error — and seeded rows, including the FTS index entry their
-// insert built through the migration's triggers, survive intact.
+// nothing and stamps nothing. 0001's DDL carries no IF NOT EXISTS guards,
+// so for it only the version gate stands between a second run and a
+// "table already exists" error; 0002 adds guards (the 009 contract), so
+// its half of the no-op is pinned by outcome — the version stays at the
+// registry's head and every seeded row, the FTS index entry the message
+// insert built through 0001's triggers and the embedding vector keyed to
+// that message, survives intact.
 func TestMigrate_AlreadyCurrentDatabaseAppliesNothing(t *testing.T) {
 	db := openTestDatabase(t, t.TempDir())
 	if err := migrate(db); err != nil {
 		t.Fatalf("migrate fresh database: %v", err)
 	}
 
-	seed := []string{
-		`INSERT INTO conversations (id, name, type, members)
-		 VALUES ('C06SEED', 'seed', 'channel', '["U06SEED"]')`,
-		`INSERT INTO users (id, display_name, real_name, deleted, is_bot)
-		 VALUES ('U06SEED', 'seed', 'Seed User', 0, 0)`,
-		`INSERT INTO messages (
-			team_id, conversation_id, ts, thread_ts, user_id, subtype, text,
-			deleted, redacted, redaction_categories, edited, reactions, files,
-			attachments, collected_at, collector_host, content_sha256
-		) VALUES (
-			'T06SEED', 'C06SEED', '1775347200.000100', NULL, 'U06SEED', NULL,
-			'seeded text survives', 0, 0, '[]', NULL, '[]', '[]', '[]',
-			'2026-12-05T00:00:00Z', 'seed-host', 'sha256:seed'
-		)`,
-	}
-	for _, stmt := range seed {
-		if _, err := db.Exec(stmt); err != nil {
-			t.Fatalf("seed row: %v", err)
-		}
+	seedVersionOneRows(t, db)
+	// One embedding vector for the seeded message: the embeddings contract
+	// keys a vector by its message's rowid in decimal text, and the seeded
+	// message — the first row into an empty messages table — is rowid 1.
+	if _, err := db.Exec(`INSERT INTO message_embeddings (message_id, embedding, model, dimensions, updated_at)
+		 VALUES ('1', X'0000803F0000003F', 'granite-embedding:30m', 2, '2026-12-06T00:00:00Z')`); err != nil {
+		t.Fatalf("seed embedding row: %v", err)
 	}
 
 	if err := migrate(db); err != nil {
 		t.Fatalf("re-migrate an already-current database: %v (the version gate must prevent re-application)", err)
 	}
 
-	var conversations, users, messages, matches int
+	// The re-open stamped nothing: the version is still the registry's head.
+	expected, err := currentSchemaVersion()
+	if err != nil {
+		t.Fatalf("load the expected schema version: %v", err)
+	}
+	version, err := userVersion(db)
+	if err != nil {
+		t.Fatalf("read PRAGMA user_version: %v", err)
+	}
+	if version != expected {
+		t.Errorf("user_version after re-migration = %d, want %d: an already-current database must stamp nothing", version, expected)
+	}
+
+	var conversations, users, messages, matches, vectors int
 	counts := []struct {
 		label string
 		query string
@@ -135,6 +205,7 @@ func TestMigrate_AlreadyCurrentDatabaseAppliesNothing(t *testing.T) {
 		{"users", `SELECT count(*) FROM users`, &users},
 		{"messages", `SELECT count(*) FROM messages`, &messages},
 		{"FTS matches for the seeded text", `SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'survives'`, &matches},
+		{"embedding vectors", `SELECT count(*) FROM message_embeddings`, &vectors},
 	}
 	for _, row := range counts {
 		if err := db.QueryRow(row.query).Scan(row.dst); err != nil {
@@ -146,6 +217,119 @@ func TestMigrate_AlreadyCurrentDatabaseAppliesNothing(t *testing.T) {
 	}
 	if matches != 1 {
 		t.Errorf("FTS matches for the seeded text after re-migration = %d, want 1 (the seeded row and its index entry must survive)", matches)
+	}
+	if vectors != 1 {
+		t.Errorf("embedding vectors after re-migration = %d, want 1 (the seeded vector must survive)", vectors)
+	}
+}
+
+// TestMigrate_UpgradesVersionOneDatabaseToEmbeddings pins the deployment
+// path of the v2 registration: every database created before this change
+// carries user_version 1, and its first writable open with the new binary
+// applies exactly 0002 — 0001 is at the stored version and is skipped, and
+// because its DDL carries no IF NOT EXISTS guards, migrate returning nil
+// already proves it did not re-run. The upgrade leaves the v1 rows intact,
+// creates the v2 objects, and yields an embeddings table that enforces the
+// contract's shape: a contract-shaped vector row stores and reads back,
+// and a wrong-typed write is rejected by STRICT, leaving no row.
+func TestMigrate_UpgradesVersionOneDatabaseToEmbeddings(t *testing.T) {
+	db := openTestDatabase(t, t.TempDir())
+
+	// Build a genuine version-1 database by applying only the embedded
+	// 0001 script through the real loader — the state a pre-change binary
+	// leaves behind, not a paraphrase of it.
+	initScript, err := fs.ReadFile(migrationsFS, "migrations/0001_init.sql")
+	if err != nil {
+		t.Fatalf("read embedded 0001_init.sql: %v", err)
+	}
+	v1 := fstest.MapFS{"migrations/0001_init.sql": &fstest.MapFile{Data: initScript}}
+	if err := migrateFS(db, v1); err != nil {
+		t.Fatalf("build a version-1 database from the embedded 0001 script: %v", err)
+	}
+	version, err := userVersion(db)
+	if err != nil {
+		t.Fatalf("read PRAGMA user_version after the 0001-only migration: %v", err)
+	}
+	if version != 1 {
+		t.Fatalf("user_version after the 0001-only migration = %d, want 1", version)
+	}
+
+	// Seed v1 rows the upgrade must preserve.
+	seedVersionOneRows(t, db)
+
+	// The upgrade: the full embedded registry against a version-1 database.
+	if err := migrate(db); err != nil {
+		t.Fatalf("upgrade a version-1 database to the current schema: %v", err)
+	}
+
+	expected, err := currentSchemaVersion()
+	if err != nil {
+		t.Fatalf("load the expected schema version: %v", err)
+	}
+	version, err = userVersion(db)
+	if err != nil {
+		t.Fatalf("read PRAGMA user_version after the upgrade: %v", err)
+	}
+	if version != expected {
+		t.Errorf("user_version after the upgrade = %d, want %d", version, expected)
+	}
+
+	// The v2 objects exist, exactly once each.
+	for _, object := range []string{"message_embeddings", "idx_message_embeddings_model"} {
+		var count int
+		if err := db.QueryRow(
+			`SELECT count(*) FROM sqlite_master WHERE name = ?`, object,
+		).Scan(&count); err != nil {
+			t.Fatalf("count %s in sqlite_master: %v", object, err)
+		}
+		if count != 1 {
+			t.Errorf("schema object %s: %d rows in sqlite_master, want 1", object, count)
+		}
+	}
+
+	// The v1 rows survived the upgrade untouched.
+	var text string
+	if err := db.QueryRow(
+		`SELECT text FROM messages WHERE conversation_id = 'C06SEED'`,
+	).Scan(&text); err != nil {
+		t.Fatalf("read the seeded message after the upgrade: %v", err)
+	}
+	if text != "seeded text survives" {
+		t.Errorf("seeded message text after the upgrade = %q, want %q", text, "seeded text survives")
+	}
+
+	// The upgraded table accepts the store contract's row shape (0002's
+	// header; the embeddings store itself lands with task T005): the
+	// message's rowid in decimal text, a little-endian float32 BLOB whose
+	// byte length matches dimensions*4, the producing model, and a write
+	// time.
+	if _, err := db.Exec(`INSERT INTO message_embeddings (message_id, embedding, model, dimensions, updated_at)
+		 VALUES ('1', X'0000803F0000003F', 'granite-embedding:30m', 2, '2026-12-06T00:00:00Z')`); err != nil {
+		t.Fatalf("insert a contract-shaped embedding row: %v", err)
+	}
+	var model string
+	var dimensions, blobBytes int
+	if err := db.QueryRow(
+		`SELECT model, dimensions, length(embedding) FROM message_embeddings WHERE message_id = '1'`,
+	).Scan(&model, &dimensions, &blobBytes); err != nil {
+		t.Fatalf("read back the embedding row: %v", err)
+	}
+	if model != "granite-embedding:30m" || dimensions != 2 || blobBytes != 8 {
+		t.Errorf("embedding row = (%q, %d dims, %d bytes), want (%q, 2 dims, 8 bytes)", model, dimensions, blobBytes, "granite-embedding:30m")
+	}
+
+	// STRICT is load-bearing (0002's header): text where the BLOB belongs
+	// is rejected by the engine, not coerced, and leaves no row behind.
+	if _, err := db.Exec(`INSERT INTO message_embeddings (message_id, embedding, model, dimensions, updated_at)
+		 VALUES ('2', 'not-a-blob', 'granite-embedding:30m', 2, '2026-12-06T00:00:00Z')`); err == nil {
+		t.Errorf("STRICT must reject a TEXT value in the BLOB column, got success")
+	}
+	var vectors int
+	if err := db.QueryRow(`SELECT count(*) FROM message_embeddings`).Scan(&vectors); err != nil {
+		t.Fatalf("count embedding rows after the rejected write: %v", err)
+	}
+	if vectors != 1 {
+		t.Errorf("embedding rows after the rejected write = %d, want 1: the rejected row must leave nothing behind", vectors)
 	}
 }
 

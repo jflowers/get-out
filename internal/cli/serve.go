@@ -72,10 +72,11 @@ func newServeCmd() *cobra.Command {
 		Long: `Serve the archived Slack workspace to an MCP client over stdio,
 read-only. The command validates its configuration, opens the archive
 database (server.dataDir/slack.db, or --db) through the read-only
-discipline, and serves five MCP tools — list_conversations,
-search_messages, get_thread, get_context, and get_user — restricted to
-the allowlisted conversations. The allowlist resolves once at startup,
-in this precedence order (mcp-profiles FR-002):
+discipline, and serves six MCP tools — list_conversations,
+search_messages, get_thread, get_context, get_user, and
+semantic_search — restricted to the allowlisted conversations. The
+allowlist resolves once at startup, in this precedence order
+(mcp-profiles FR-002):
 
   1. --allowlist flag (non-empty) — its comma-separated conversation
      IDs are the allowlist, and the access-config file is not read.
@@ -89,6 +90,13 @@ in this precedence order (mcp-profiles FR-002):
 The selected allowlist is immutable for the process's life — no tool
 argument can widen it. Message responses carry permalinks built from
 the configured slackWorkspaceUrl.
+
+semantic_search is optional: when the settings.json embeddings
+section is absent or disabled, the other five tools serve normally
+and semantic_search returns a structured error naming the
+condition; when embeddings are enabled, the query is embedded
+through the configured Ollama endpoint (embeddings.model,
+embeddings.endpoint) and ranked against the stored vectors.
 
 stdout is the MCP wire: the command writes nothing else to it, and all
 diagnostics go to stderr.
@@ -201,6 +209,7 @@ func runServe(ctx context.Context, p serveParams) error {
 		Profile:             p.profile,
 		WorkspaceURL:        res.Settings.SlackWorkspaceURL,
 		UnknownSettingsKeys: res.UnknownKeys,
+		Embeddings:          res.Settings.Embeddings,
 	})
 	if err != nil {
 		return fmt.Errorf("serve: %w", err)

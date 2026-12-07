@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -36,6 +37,16 @@ const (
 	// on one rhythm; the constant stays file-local because the two concerns
 	// live in their own files.
 	lockRetryInterval = 10 * time.Millisecond
+
+	// defaultHeartbeatInterval is how long a heartbeat-renewing holder may
+	// go between lock renewals (009 FR-003: the lock MUST be renewed at
+	// least every 30 seconds while an embedding batch is in flight). It
+	// pairs with pkg/config's MinEmbeddingsBuildLockTimeout floor —
+	// build.lockTimeout MUST be at least twice this interval when
+	// embeddings are enabled — which that package hardcodes because it
+	// cannot import this one; changing this constant means changing that
+	// floor in lockstep.
+	defaultHeartbeatInterval = 30 * time.Second
 )
 
 // errLockTimeout reports that the build lock could not be acquired before
@@ -75,15 +86,28 @@ type LockOptions struct {
 // never blocks the next one (build-trigger FR-005). A Lock MUST NOT be
 // copied after acquisition; share it by pointer. Release is idempotent but,
 // like Store.Close, not synchronized for concurrent callers — a build
-// releases its lock once.
+// releases its lock once. Renew — the heartbeat rewrite of 009 FR-003 — is
+// the one concurrent-safe method: its racing callers (the embedding pass's
+// ticker goroutine and its per-batch beats) serialize on the struct's
+// mutex.
 type Lock struct {
+	// mu serializes Renew's liveness rewrite across the heartbeat's racing
+	// callers — the embedding pass renews the same held lock from its
+	// batch loop and from the heartbeat's ticker goroutine (009 FR-003).
+	// Release takes no share: it runs once per holder, after every
+	// renewal caller has been joined (the embedding pass stops its
+	// heartbeat before returning), and its own contract already disclaims
+	// concurrent callers. The mutex also makes Lock non-copyable, which
+	// the share-by-pointer rule below already required.
+	mu sync.Mutex
+
 	// file is the open lock-file descriptor. Its open file description holds
 	// the flock, so closing it drops the lock and process death drops it
 	// too. nil after Release.
 	file *os.File
 
-	// path is the lock file's path, carried so Release can name the lock it
-	// failed to release.
+	// path is the lock file's path, carried so Release and Renew can name
+	// the lock they failed to act on.
 	path string
 }
 
@@ -185,6 +209,42 @@ func (l *Lock) Release() error {
 	return nil
 }
 
+// Renew renews the lock: it rewrites the lock file's liveness content —
+// the holder's PID plus a current Unix-nano timestamp line — leaving the
+// flock untouched. Renewal is the FR-003 heartbeat an enabled embedding
+// pass performs after every completed batch and at least every
+// defaultHeartbeatInterval while a batch is in flight, so a holder
+// grinding through a slow embedder is provably alive and its lock file
+// never goes stale past the lockTimeout a contending build waits. The
+// rewrite is Truncate(0) plus WriteAt at offset zero on the held
+// descriptor, exactly how acquisition writes the PID: only the flock
+// holder ever writes this file, so the sequence needs no stronger
+// atomicity, and the struct's mutex serializes it against the heartbeat's
+// other caller (the ticker goroutine races the batch-completion beats).
+// Like Release, Renew is a no-op returning nil on a nil or released Lock:
+// the kernel dropped the lock with the descriptor, so there is no
+// liveness left to prove. Errors are wrapped with the lock path.
+func (l *Lock) Renew() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	file := l.file
+	if file == nil {
+		return nil
+	}
+	content := strconv.Itoa(os.Getpid()) + "\n" +
+		strconv.FormatInt(time.Now().UnixNano(), 10) + "\n"
+	if err := file.Truncate(0); err != nil {
+		return fmt.Errorf("renew build lock %s: truncate lock file: %w", l.path, err)
+	}
+	if _, err := file.WriteAt([]byte(content), 0); err != nil {
+		return fmt.Errorf("renew build lock %s: write liveness content: %w", l.path, err)
+	}
+	return nil
+}
+
 // flockExclusive acquires an exclusive flock(2) lock on the open lock file,
 // retrying non-blocking attempts until the lock is granted or wait elapses.
 // It returns errLockTimeout when the wait elapses — AcquireLock renders the
@@ -241,16 +301,20 @@ func writeHolderPID(file *os.File) error {
 }
 
 // lockHolderPID reads the PID the current holder wrote into the lock file
-// at path, best-effort: a file that cannot be read, or content that is not
-// one positive integer after trimming whitespace, reports no PID rather
-// than an error, because the value is timeout diagnostics, never an
-// acquisition input (build-trigger FR-005).
+// at path, best-effort: a file that cannot be read, or a first line that
+// is not one positive integer after trimming whitespace, reports no PID
+// rather than an error, because the value is timeout diagnostics, never an
+// acquisition input (build-trigger FR-005). The PID is the file's first
+// line — acquisition writes it alone, and a heartbeat renewal (009 FR-003)
+// appends a liveness timestamp line after it — so a contender that times
+// out against a renewing holder still names the holder.
 func lockHolderPID(path string) (int, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return 0, false
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	line, _, _ := strings.Cut(string(data), "\n")
+	pid, err := strconv.Atoi(strings.TrimSpace(line))
 	if err != nil || pid <= 0 {
 		return 0, false
 	}

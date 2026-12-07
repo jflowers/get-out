@@ -64,6 +64,13 @@ type WatchOptions struct {
 	// IncrementalOptions.Metadata.
 	Metadata MetadataResolver
 
+	// Embeddings is the optional embedding configuration passed through
+	// to each incremental build, exactly as for IncrementalOptions.
+	// Embeddings (009 FR-002, FR-014): a watch over an
+	// embeddings-enabled archive embeds what each iteration's changed day
+	// files carry. Nil or a nil Embedder keeps every iteration inert.
+	Embeddings *EmbeddingsOptions
+
 	// Build performs one incremental build; nil selects Incremental.
 	// Test seam: an injected build lets tests count iterations and block
 	// mid-iteration without a real database.
@@ -245,6 +252,15 @@ func runWatchIteration(opts WatchOptions, build func(IncrementalOptions) (*Incre
 			fmt.Fprintf(warn, "watch: release build lock: %v\n", err)
 		}
 	}()
+	// Each iteration holds its own lock, so the embedding pass's heartbeat
+	// (009 FR-003) renews through a per-iteration options copy: the shared
+	// WatchOptions.Embeddings pointer is never mutated across iterations.
+	embeddings := opts.Embeddings
+	if embeddings != nil {
+		iterEmb := *embeddings
+		iterEmb.RenewLock = lock.Renew
+		embeddings = &iterEmb
+	}
 	if _, err := build(IncrementalOptions{
 		RawRoot:     opts.RawRoot,
 		DB:          opts.DB,
@@ -252,6 +268,7 @@ func runWatchIteration(opts WatchOptions, build func(IncrementalOptions) (*Incre
 		Warn:        warn,
 		Metadata:    opts.Metadata,
 		OnApplyFile: it.setFile,
+		Embeddings:  embeddings,
 	}); err != nil {
 		return fmt.Errorf("watch: incremental build: %w", err)
 	}
