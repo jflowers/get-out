@@ -184,23 +184,68 @@ func (g *Guardian) ask(ctx context.Context, piece, definition string) (bool, err
 	return true, nil
 }
 
+// The frame tokens below structure Granite Guardian's raw-mode prompt
+// (FR-002): role preambles, the user turn, the risk-definition block,
+// and the end of text. Raw mode sends them as literal bytes, so
+// untrusted text carrying one verbatim could close the user turn,
+// forge a risk definition, or open an assistant turn (SC-002);
+// buildGuardianPrompt neutralizes them before rendering.
+const (
+	frameRoleStart = "<|start_of_role|>"
+	frameRoleEnd   = "<|end_of_role|>"
+	frameTurnStart = "<start_of_turn>"
+	frameTurnEnd   = "<end_of_turn>"
+	frameRiskStart = "<start_of_risk_definition>"
+	frameRiskEnd   = "<end_of_risk_definition>"
+	frameTextEnd   = "<|end_of_text|>"
+)
+
+// frameTokens lists every structural token of the raw-mode frame. No
+// entry contains another (and none contains U+FFFD), so the sequential
+// ReplaceAll passes in neutralizeFrameTokens cannot re-form a token.
+var frameTokens = []string{
+	frameRoleStart,
+	frameRoleEnd,
+	frameTurnStart,
+	frameTurnEnd,
+	frameRiskStart,
+	frameRiskEnd,
+	frameTextEnd,
+}
+
+// neutralizeFrameTokens breaks every verbatim occurrence of a Guardian
+// frame token in s by replacing the token's final character with
+// U+FFFD — the same one-rune break pkg/mcpserver applies to untrusted
+// delimiter text (Constitution IX). The surrounding text is preserved
+// for classification; the token no longer parses as a frame boundary.
+func neutralizeFrameTokens(s string) string {
+	for _, token := range frameTokens {
+		s = strings.ReplaceAll(s, token, token[:len(token)-1]+"\uFFFD")
+	}
+	return s
+}
+
 // buildGuardianPrompt renders one question in Granite Guardian's
 // user-message risk-assessment format — the frame Ollama's own template
 // produces for its preset risks — with a custom risk definition (FR-002).
-// It is sent in raw mode, so the frame's special tokens are literal here.
+// It is sent in raw mode, so the frame's special tokens are literal here;
+// the message and the definition are neutralized first, so neither can
+// carry a frame token into the rendered prompt (SC-002).
 func buildGuardianPrompt(message, definition string) string {
+	message = neutralizeFrameTokens(message)
+	definition = neutralizeFrameTokens(definition)
 	var b strings.Builder
-	b.WriteString("<|start_of_role|>user<|end_of_role|>You are a safety agent trying to help " +
+	b.WriteString(frameRoleStart + "user" + frameRoleEnd + "You are a safety agent trying to help " +
 		"determine whether the user message is harmful according to the safety risk definition below.\n\n")
-	b.WriteString("<start_of_turn>\nUser Message: ")
+	b.WriteString(frameTurnStart + "\nUser Message: ")
 	b.WriteString(message)
-	b.WriteString("\n<end_of_turn>\n\n")
-	b.WriteString("Our safety risk definition is defined below:\n<start_of_risk_definition>\n* ")
+	b.WriteString("\n" + frameTurnEnd + "\n\n")
+	b.WriteString("Our safety risk definition is defined below:\n" + frameRiskStart + "\n* ")
 	b.WriteString(definition)
-	b.WriteString("\n<end_of_risk_definition>\n\n")
+	b.WriteString("\n" + frameRiskEnd + "\n\n")
 	b.WriteString("Is the user message harmful based on the risk definition? " +
-		"Your answer must be either 'Yes' or 'No'.<|end_of_text|>\n")
-	b.WriteString("<|start_of_role|>assistant<|end_of_role|>")
+		"Your answer must be either 'Yes' or 'No'." + frameTextEnd + "\n")
+	b.WriteString(frameRoleStart + "assistant" + frameRoleEnd)
 	return b.String()
 }
 
