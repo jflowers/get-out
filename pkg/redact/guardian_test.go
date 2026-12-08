@@ -56,7 +56,7 @@ func (f *fakeGuardian) Classify(ctx context.Context, messages []string) ([]ollam
 
 func TestNewGuardianClassifier_WrapsConcreteGuardian(t *testing.T) {
 	guardian := ollama.NewGuardian(
-		ollama.NewClient("http://localhost:11434", "granite-guardian:8b"),
+		ollama.NewClient("http://localhost:11434", "granite3-guardian:8b"),
 	)
 	classifier, err := NewGuardianClassifier(guardian)
 
@@ -121,12 +121,12 @@ func TestGuardianClassifier_EmptyInputSkipsGuardian(t *testing.T) {
 
 func TestGuardianClassifier_TranslatesAllCategoriesInOneCall(t *testing.T) {
 	fake := &fakeGuardian{results: []ollama.SensitivityResult{
-		{Index: 1, Sensitive: false, Category: ollama.CategoryNone},
-		{Index: 2, Sensitive: true, Category: ollama.CategoryHR},
-		{Index: 3, Sensitive: true, Category: ollama.CategoryLegal},
-		{Index: 4, Sensitive: true, Category: ollama.CategoryFinancial},
-		{Index: 5, Sensitive: true, Category: ollama.CategoryHealth},
-		{Index: 6, Sensitive: true, Category: ollama.CategoryTermination},
+		{Index: 1, Sensitive: false, Categories: []string{ollama.CategoryNone}},
+		{Index: 2, Sensitive: true, Categories: []string{ollama.CategoryHR}},
+		{Index: 3, Sensitive: true, Categories: []string{ollama.CategoryLegal}},
+		{Index: 4, Sensitive: true, Categories: []string{ollama.CategoryFinancial}},
+		{Index: 5, Sensitive: true, Categories: []string{ollama.CategoryHealth}},
+		{Index: 6, Sensitive: true, Categories: []string{ollama.CategoryTermination}},
 	}}
 	classifier := &GuardianClassifier{guardian: fake}
 	texts := []string{"m1", "m2", "m3", "m4", "m5", "m6"}
@@ -167,17 +167,13 @@ func TestGuardianClassifier_TranslatesAllCategoriesInOneCall(t *testing.T) {
 }
 
 func TestGuardianClassifier_FailSafeNoneStaysSensitive(t *testing.T) {
-	// The Guardian's err-on-caution fallback after its own retry is
-	// exhausted: every message sensitive, category none (FR-014). The
-	// adapter must honor it as a successful classification (MR-FR-005).
+	// The Guardian flags a message sensitive with category none when its
+	// gate answered Yes (or, err on caution, twice answered neither Yes nor
+	// No) but no category question did (guardian-classification FR-003,
+	// FR-005). The adapter must honor it as a successful classification
+	// (MR-FR-005).
 	fake := &fakeGuardian{results: []ollama.SensitivityResult{
-		{
-			Index:      1,
-			Sensitive:  true,
-			Category:   ollama.CategoryNone,
-			Confidence: 0.0,
-			Reasoning:  "Classification failed — treating as sensitive (err on caution).",
-		},
+		{Index: 1, Sensitive: true, Categories: []string{ollama.CategoryNone}},
 	}}
 	classifier := &GuardianClassifier{guardian: fake}
 
@@ -203,7 +199,7 @@ func TestGuardianClassifier_CleanVerdictKeepsNamedCategory(t *testing.T) {
 	// the Redactor's decision, so the named category passes through
 	// validated rather than being rewritten to none.
 	fake := &fakeGuardian{results: []ollama.SensitivityResult{
-		{Index: 1, Sensitive: false, Category: ollama.CategoryHR},
+		{Index: 1, Sensitive: false, Categories: []string{ollama.CategoryHR}},
 	}}
 	classifier := &GuardianClassifier{guardian: fake}
 
@@ -224,16 +220,18 @@ func TestGuardianClassifier_UnknownCategoryFailsClosed(t *testing.T) {
 	tests := []struct {
 		name     string
 		category string
+		others   []string // valid categories listed before the bad one
 	}{
 		{name: "drifted label", category: "salary"},
 		{name: "empty label", category: ""},
 		{name: "case drift", category: "HR"},
 		{name: "overlong label", category: strings.Repeat("x", 100)},
+		{name: "bad label after a valid one", category: "salary", others: []string{"hr"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := &fakeGuardian{results: []ollama.SensitivityResult{
-				{Index: 1, Sensitive: true, Category: tt.category},
+				{Index: 1, Sensitive: true, Categories: append(append([]string(nil), tt.others...), tt.category)},
 			}}
 			classifier := &GuardianClassifier{guardian: fake}
 
@@ -282,7 +280,7 @@ func TestGuardianClassifier_WrapsGuardianErrorAsRetryable(t *testing.T) {
 
 func TestGuardianClassifier_ResultCountMismatchFailsClosed(t *testing.T) {
 	fake := &fakeGuardian{results: []ollama.SensitivityResult{
-		{Index: 1, Sensitive: false, Category: ollama.CategoryNone},
+		{Index: 1, Sensitive: false, Categories: []string{ollama.CategoryNone}},
 	}}
 	classifier := &GuardianClassifier{guardian: fake}
 
@@ -332,7 +330,7 @@ func TestGuardianClassifier_MidFlightCancellationFailsClosed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	fake := &fakeGuardian{
 		results: []ollama.SensitivityResult{
-			{Index: 1, Sensitive: false, Category: ollama.CategoryNone},
+			{Index: 1, Sensitive: false, Categories: []string{ollama.CategoryNone}},
 		},
 		onCall: cancel,
 	}
@@ -358,7 +356,7 @@ func TestGuardianClassifier_PropagatesCallerContext(t *testing.T) {
 	type ctxKey struct{}
 	ctx := context.WithValue(context.Background(), ctxKey{}, "sentinel")
 	fake := &fakeGuardian{results: []ollama.SensitivityResult{
-		{Index: 1, Sensitive: false, Category: ollama.CategoryNone},
+		{Index: 1, Sensitive: false, Categories: []string{ollama.CategoryNone}},
 	}}
 	classifier := &GuardianClassifier{guardian: fake}
 
@@ -373,5 +371,37 @@ func TestGuardianClassifier_PropagatesCallerContext(t *testing.T) {
 	}
 	if got := fake.contexts[0].Value(ctxKey{}); got != "sentinel" {
 		t.Errorf("guardian's context lost the caller's value: got %v, want sentinel", got)
+	}
+}
+
+func TestGuardianClassifier_NoCategoryFailsClosed(t *testing.T) {
+	fake := &fakeGuardian{results: []ollama.SensitivityResult{{Index: 1, Sensitive: true}}}
+	classifier := &GuardianClassifier{guardian: fake}
+
+	results, err := classifier.Classify(context.Background(), []string{"text"})
+
+	if !errors.Is(err, ErrInvalidCategory) || results != nil {
+		t.Fatalf("Classify = %v, %v; want nil and an ErrInvalidCategory error for a result with no category", results, err)
+	}
+}
+
+func TestGuardianClassifier_KeepsEveryCategory(t *testing.T) {
+	cats := []string{ollama.CategoryHR, ollama.CategoryTermination}
+	fake := &fakeGuardian{results: []ollama.SensitivityResult{
+		{Index: 1, Sensitive: true, Categories: cats},
+	}}
+	classifier := &GuardianClassifier{guardian: fake}
+
+	results, err := classifier.Classify(context.Background(), []string{"layoff talk"})
+
+	if err != nil {
+		t.Fatalf("Classify error = %v, want nil", err)
+	}
+	if want := []string{"hr", "termination"}; !reflect.DeepEqual(results[0].Categories, want) {
+		t.Errorf("Categories = %v, want %v in the Guardian's order", results[0].Categories, want)
+	}
+	results[0].Categories[0] = "mutated"
+	if cats[0] != ollama.CategoryHR {
+		t.Error("result shares its Categories slice with the Guardian's result, want a fresh copy")
 	}
 }

@@ -12,7 +12,7 @@ import (
 // ---------- Generate tests ----------
 
 func TestGenerate_Success(t *testing.T) {
-	wantResponse := `[{"index":1,"sensitive":false,"category":"none","confidence":0.95,"reasoning":"General greeting."}]`
+	wantResponse := "No"
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/generate" {
@@ -27,14 +27,21 @@ func TestGenerate_Success(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Fatalf("failed to decode request body: %v", err)
 		}
-		if req.Model != "granite-guardian:8b" {
-			t.Errorf("request model = %q, want granite-guardian:8b", req.Model)
+		if req.Model != "granite3-guardian:8b" {
+			t.Errorf("request model = %q, want granite3-guardian:8b", req.Model)
 		}
 		if req.Stream {
 			t.Error("request stream should be false")
 		}
-		if req.Format != "json" {
-			t.Errorf("request format = %q, want json", req.Format)
+		if !req.Raw {
+			t.Error("request raw should be true: the prompt is already in Granite Guardian's format")
+		}
+		if req.Prompt != "classify this message" {
+			t.Errorf("request prompt = %q, want the caller's prompt verbatim", req.Prompt)
+		}
+		if req.Options.Temperature != 0 || req.Options.NumCtx != guardianContext || req.Options.NumPredict != guardianMaxTokens {
+			t.Errorf("request options = %+v, want temperature 0, num_ctx %d, num_predict %d",
+				req.Options, guardianContext, guardianMaxTokens)
 		}
 
 		resp := ollamaGenerateResponse{
@@ -45,7 +52,7 @@ func TestGenerate_Success(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewClient(srv.URL, "granite-guardian:8b", WithHTTPClient(srv.Client()))
+	client := NewClient(srv.URL, "granite3-guardian:8b", WithHTTPClient(srv.Client()))
 	result, err := client.Generate(context.Background(), "classify this message")
 	if err != nil {
 		t.Fatalf("Generate() error: %v", err)
@@ -58,7 +65,7 @@ func TestGenerate_Success(t *testing.T) {
 
 func TestGenerate_OllamaUnreachable(t *testing.T) {
 	// Use an endpoint that will refuse connections
-	client := NewClient("http://127.0.0.1:1", "granite-guardian:8b")
+	client := NewClient("http://127.0.0.1:1", "granite3-guardian:8b")
 	_, err := client.Generate(context.Background(), "test prompt")
 	if err == nil {
 		t.Fatal("Generate() expected error for unreachable endpoint, got nil")
@@ -76,7 +83,7 @@ func TestGenerate_NonOKStatus(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewClient(srv.URL, "granite-guardian:8b", WithHTTPClient(srv.Client()))
+	client := NewClient(srv.URL, "granite3-guardian:8b", WithHTTPClient(srv.Client()))
 	_, err := client.Generate(context.Background(), "test prompt")
 	if err == nil {
 		t.Fatal("Generate() expected error for 500 status, got nil")
@@ -103,7 +110,7 @@ func TestPing_Success(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewClient(srv.URL, "granite-guardian:8b", WithHTTPClient(srv.Client()))
+	client := NewClient(srv.URL, "granite3-guardian:8b", WithHTTPClient(srv.Client()))
 	err := client.Ping(context.Background())
 	if err != nil {
 		t.Fatalf("Ping() error: %v", err)
@@ -111,7 +118,7 @@ func TestPing_Success(t *testing.T) {
 }
 
 func TestPing_Unreachable(t *testing.T) {
-	client := NewClient("http://127.0.0.1:1", "granite-guardian:8b")
+	client := NewClient("http://127.0.0.1:1", "granite3-guardian:8b")
 	err := client.Ping(context.Background())
 	if err == nil {
 		t.Fatal("Ping() expected error for unreachable endpoint, got nil")
@@ -127,7 +134,7 @@ func TestModelAvailable_Found(t *testing.T) {
 	tagsResp := ollamaTagsResponse{
 		Models: []ollamaModel{
 			{Name: "llama3:latest"},
-			{Name: "granite-guardian:8b"},
+			{Name: "granite3-guardian:8b"},
 			{Name: "codellama:7b"},
 		},
 	}
@@ -141,7 +148,7 @@ func TestModelAvailable_Found(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewClient(srv.URL, "granite-guardian:8b", WithHTTPClient(srv.Client()))
+	client := NewClient(srv.URL, "granite3-guardian:8b", WithHTTPClient(srv.Client()))
 	found, err := client.ModelAvailable(context.Background())
 	if err != nil {
 		t.Fatalf("ModelAvailable() error: %v", err)
@@ -165,7 +172,7 @@ func TestModelAvailable_NotFound(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewClient(srv.URL, "granite-guardian:8b", WithHTTPClient(srv.Client()))
+	client := NewClient(srv.URL, "granite3-guardian:8b", WithHTTPClient(srv.Client()))
 	found, err := client.ModelAvailable(context.Background())
 	if err != nil {
 		t.Fatalf("ModelAvailable() error: %v", err)
@@ -204,5 +211,27 @@ func TestNewClient_DefaultHTTPClient(t *testing.T) {
 	}
 	if client.httpClient.Timeout != defaultTimeout {
 		t.Errorf("default timeout = %v, want %v", client.httpClient.Timeout, defaultTimeout)
+	}
+}
+
+// TestGenerate_DoesNotFollowRedirects: the prompt carries Slack text, so a
+// redirect is an error and the request never reaches the redirect target.
+func TestGenerate_DoesNotFollowRedirects(t *testing.T) {
+	var reached int
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reached++
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/api/generate", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL, "granite3-guardian:8b", WithHTTPClient(srv.Client()))
+	if _, err := client.Generate(context.Background(), "secret text"); err == nil {
+		t.Fatal("Generate() error = nil for a redirect, want an error")
+	}
+	if reached != 0 {
+		t.Errorf("redirect target reached %d times, want 0", reached)
 	}
 }

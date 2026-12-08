@@ -599,7 +599,7 @@ func ollamaMockServer(t *testing.T, models []string) *httptest.Server {
 
 func TestCheckOllama_AllOK(t *testing.T) {
 	t.Parallel()
-	srv := ollamaMockServer(t, []string{"granite-guardian:8b", "llama3:latest"})
+	srv := ollamaMockServer(t, []string{"granite3-guardian:8b", "llama3:latest"})
 	defer srv.Close()
 
 	// checkOllama builds its client through the newOllamaClient seam, whose
@@ -607,7 +607,7 @@ func TestCheckOllama_AllOK(t *testing.T) {
 	// so the mock server's URL as the endpoint is probed exactly as
 	// production would probe a configured endpoint (T025 rewiring).
 	d := newDoctor(io.Discard)
-	d.checkOllama(srv.URL, "granite-guardian:8b")
+	d.checkOllama(srv.URL, "granite3-guardian:8b")
 	if d.passCount != 2 {
 		t.Errorf("got pass=%d, want 2 (Ollama OK + model OK)", d.passCount)
 	}
@@ -623,7 +623,7 @@ func TestCheckOllama_Unreachable(t *testing.T) {
 	t.Parallel()
 	// Use an endpoint that will refuse connections.
 	d := newDoctor(io.Discard)
-	d.checkOllama("http://127.0.0.1:1", "granite-guardian:8b")
+	d.checkOllama("http://127.0.0.1:1", "granite3-guardian:8b")
 	if d.failCount != 1 {
 		t.Errorf("got fail=%d, want 1 (Ollama unreachable)", d.failCount)
 	}
@@ -639,7 +639,7 @@ func TestCheckOllama_ModelMissing(t *testing.T) {
 	defer srv.Close()
 
 	d := newDoctor(io.Discard)
-	d.checkOllama(srv.URL, "granite-guardian:8b")
+	d.checkOllama(srv.URL, "granite3-guardian:8b")
 	if d.passCount != 1 {
 		t.Errorf("got pass=%d, want 1 (Ollama OK)", d.passCount)
 	}
@@ -1729,7 +1729,7 @@ func TestRunDoctor(t *testing.T) {
 			// label (contracts/cli.md §2.4 dual-role labeling).
 			name: "ollama enabled but unreachable fails the sensitivity check",
 			files: map[string]string{
-				"settings.json": `{"collector": {}, "ollama": {"enabled": true, "endpoint": "http://127.0.0.1:1", "model": "granite-guardian:8b"}}`,
+				"settings.json": `{"collector": {}, "ollama": {"enabled": true, "endpoint": "http://127.0.0.1:1", "model": "granite3-guardian:8b"}}`,
 			},
 			dirMode:  0700,
 			wantPass: 3, // config directory, collector-state first run, SSH reach (fake dial)
@@ -1932,7 +1932,7 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 				"Slack tab found (1 tab(s))",
 				"Slack token: valid (team get-out, user op)",
 				"Ollama: OK (http://localhost:11434)",
-				"Sensitivity model: OK (granite-guardian:8b)",
+				"Sensitivity model: OK (granite3-guardian:8b)",
 				"SSH: lap1 reachable",
 				"Ingest: healthy at https://lap1.example:8765/healthz",
 			},
@@ -4471,7 +4471,7 @@ func TestMergeSettings_ReplacesChosenRoleAndPreservesInactive(t *testing.T) {
 	dualRole := &config.Settings{
 		SlackWorkspaceURL: workspace,
 		LogLevel:          logLevel,
-		Ollama:            &config.OllamaConfig{Enabled: true, Endpoint: "http://localhost:11434", Model: "granite-guardian:8b"},
+		Ollama:            &config.OllamaConfig{Enabled: true, Endpoint: "http://localhost:11434", Model: "granite3-guardian:8b"},
 		Collector:         &config.CollectorConfig{IngestEndpoint: endpointA, SSHTarget: sshKeep, StateDir: stateKeep},
 		Server:            &config.ServerConfig{DataDir: dataKeep, IngestBind: bindKeep},
 	}

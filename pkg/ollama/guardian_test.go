@@ -3,538 +3,329 @@ package ollama
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
-// newTestGuardian creates a Guardian backed by an httptest.Server.
-// The handler function receives each request to /api/generate and must
-// write the response. The returned server should be closed by the caller.
-func newTestGuardian(t *testing.T, handler http.HandlerFunc) (*Guardian, *httptest.Server) {
-	t.Helper()
-	srv := httptest.NewServer(handler)
-	client := NewClient(srv.URL, "granite-guardian:8b", WithHTTPClient(srv.Client()))
-	return NewGuardian(client), srv
+// fakeGuardian is an Ollama /api/generate stand-in that answers each
+// Granite Guardian question from a script: answer(message, risk) returns
+// the response text, where risk is "gate" for the combined definition or
+// a category name. It records every question it was asked.
+type fakeGuardian struct {
+	t      *testing.T
+	answer func(message, risk string) string
+
+	mu    sync.Mutex
+	asked []question
 }
 
-// ollamaResponse is a convenience helper that writes a valid Ollama
-// generate response with the given payload as the Response field.
-func ollamaResponse(w http.ResponseWriter, payload string) {
-	resp := ollamaGenerateResponse{Response: payload}
+type question struct {
+	message string
+	risk    string
+}
+
+func (f *fakeGuardian) handler(w http.ResponseWriter, r *http.Request) {
+	var req ollamaGenerateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		f.t.Errorf("decode request: %v", err)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	message, risk := parseQuestion(f.t, req.Prompt)
+	f.mu.Lock()
+	f.asked = append(f.asked, question{message, risk})
+	f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(resp) //nolint:errcheck
+	json.NewEncoder(w).Encode(ollamaGenerateResponse{Response: f.answer(message, risk)}) //nolint:errcheck
 }
 
-// ---------- TestClassify_Success ----------
+// questions returns the questions asked so far.
+func (f *fakeGuardian) questions() []question {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]question(nil), f.asked...)
+}
 
-func TestClassify_Success(t *testing.T) {
-	results := []SensitivityResult{
-		{Index: 1, Sensitive: false, Category: "none", Confidence: 0.95, Reasoning: "General greeting."},
-		{Index: 2, Sensitive: true, Category: "hr", Confidence: 0.88, Reasoning: "Discusses employee performance."},
-		{Index: 3, Sensitive: false, Category: "none", Confidence: 0.92, Reasoning: "Project update."},
+// parseQuestion pulls the message and the risk (gate or category name)
+// back out of a rendered prompt, failing the test if the prompt is not in
+// Granite Guardian's frame.
+func parseQuestion(t *testing.T, prompt string) (message, risk string) {
+	t.Helper()
+	const msgStart, msgEnd = "<start_of_turn>\nUser Message: ", "\n<end_of_turn>"
+	const defStart, defEnd = "<start_of_risk_definition>\n* ", "\n<end_of_risk_definition>"
+	i, j := strings.Index(prompt, msgStart), strings.Index(prompt, msgEnd)
+	k, l := strings.Index(prompt, defStart), strings.Index(prompt, defEnd)
+	if i < 0 || j < i || k < j || l < k {
+		t.Fatalf("prompt is not in Granite Guardian's frame:\n%s", prompt)
 	}
-	payload, _ := json.Marshal(results)
+	message = prompt[i+len(msgStart) : j]
+	definition := prompt[k+len(defStart) : l]
+	if definition == sensitivityRisk {
+		return message, "gate"
+	}
+	for _, r := range categoryRisks {
+		if definition == r.definition {
+			return message, r.category
+		}
+	}
+	t.Fatalf("unknown risk definition %q", definition)
+	return "", ""
+}
 
-	guardian, srv := newTestGuardian(t, func(w http.ResponseWriter, r *http.Request) {
-		ollamaResponse(w, string(payload))
-	})
-	defer srv.Close()
+func newFakeGuardian(t *testing.T, answer func(message, risk string) string) (*Guardian, *fakeGuardian) {
+	t.Helper()
+	f := &fakeGuardian{t: t, answer: answer}
+	srv := httptest.NewServer(http.HandlerFunc(f.handler))
+	t.Cleanup(srv.Close)
+	return NewGuardian(NewClient(srv.URL, "granite3-guardian:8b", WithHTTPClient(srv.Client()))), f
+}
 
-	got, err := guardian.Classify(context.Background(), []string{
-		"Hello everyone!",
-		"We need to discuss John's performance review",
-		"The sprint ends Friday",
+// TestClassify_Verdicts covers FR-003: the gate decides clean or flagged,
+// and only a flagged message is asked its categories.
+func TestClassify_Verdicts(t *testing.T) {
+	flagged := map[string][]string{
+		"Dana goes on a PIP next week":           {"gate", CategoryHR},
+		"Letting 3 people go Friday, keep quiet": {"gate", CategoryHR, CategoryTermination},
+		"something odd":                          {"gate"},
+	}
+	g, f := newFakeGuardian(t, func(message, risk string) string {
+		for _, r := range flagged[message] {
+			if r == risk {
+				return "Yes"
+			}
+		}
+		return "No"
 	})
+
+	msgs := []string{
+		"The deploy failed because the disk is full",
+		"Dana goes on a PIP next week",
+		"Letting 3 people go Friday, keep quiet",
+		"something odd",
+		"  \n",
+	}
+	got, err := g.Classify(context.Background(), msgs)
 	if err != nil {
 		t.Fatalf("Classify() error: %v", err)
 	}
-
-	if len(got) != 3 {
-		t.Fatalf("Classify() returned %d results, want 3", len(got))
+	want := []SensitivityResult{
+		{Index: 1, Sensitive: false, Categories: []string{CategoryNone}},
+		{Index: 2, Sensitive: true, Categories: []string{CategoryHR}},
+		{Index: 3, Sensitive: true, Categories: []string{CategoryHR, CategoryTermination}},
+		{Index: 4, Sensitive: true, Categories: []string{CategoryNone}},
+		{Index: 5, Sensitive: false, Categories: []string{CategoryNone}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Classify() =\n%+v\nwant\n%+v", got, want)
 	}
 
-	// Verify first result (non-sensitive).
-	if got[0].Sensitive {
-		t.Error("result[0].Sensitive = true, want false")
+	// The clean message is asked the gate only; the blank one nothing;
+	// each flagged one the gate plus all five categories.
+	perMessage := map[string]int{}
+	for _, q := range f.questions() {
+		perMessage[q.message]++
 	}
-	if got[0].Category != CategoryNone {
-		t.Errorf("result[0].Category = %q, want %q", got[0].Category, CategoryNone)
+	wantCounts := map[string]int{
+		msgs[0]: 1,
+		msgs[1]: 1 + len(categoryRisks),
+		msgs[2]: 1 + len(categoryRisks),
+		msgs[3]: 1 + len(categoryRisks),
 	}
-
-	// Verify second result (sensitive).
-	if !got[1].Sensitive {
-		t.Error("result[1].Sensitive = false, want true")
-	}
-	if got[1].Category != CategoryHR {
-		t.Errorf("result[1].Category = %q, want %q", got[1].Category, CategoryHR)
-	}
-	if got[1].Confidence != 0.88 {
-		t.Errorf("result[1].Confidence = %f, want 0.88", got[1].Confidence)
-	}
-
-	// Verify third result.
-	if got[2].Sensitive {
-		t.Error("result[2].Sensitive = true, want false")
+	if !reflect.DeepEqual(perMessage, wantCounts) {
+		t.Errorf("questions per message = %v, want %v", perMessage, wantCounts)
 	}
 }
 
-// ---------- TestClassify_PromptConstruction ----------
-
-func TestClassify_PromptConstruction(t *testing.T) {
-	var capturedPrompt string
-
-	results := []SensitivityResult{
-		{Index: 1, Sensitive: false, Category: "none", Confidence: 0.9, Reasoning: "OK"},
-		{Index: 2, Sensitive: false, Category: "none", Confidence: 0.9, Reasoning: "OK"},
-	}
-	payload, _ := json.Marshal(results)
-
-	guardian, srv := newTestGuardian(t, func(w http.ResponseWriter, r *http.Request) {
-		var req ollamaGenerateRequest
-		json.NewDecoder(r.Body).Decode(&req) //nolint:errcheck
-		capturedPrompt = req.Prompt
-		ollamaResponse(w, string(payload))
+// TestClassify_LongMessageLastPiece covers FR-004: text past the first
+// piece is classified, and the flagged piece alone is asked its categories.
+func TestClassify_LongMessageLastPiece(t *testing.T) {
+	secret := "we are firing Priya on Tuesday"
+	msg := strings.Repeat("routine deploy notes ", maxPieceBytes/10) + secret
+	g, f := newFakeGuardian(t, func(message, risk string) string {
+		if strings.Contains(message, secret) && (risk == "gate" || risk == CategoryTermination) {
+			return "Yes"
+		}
+		return "No"
 	})
-	defer srv.Close()
 
-	_, err := guardian.Classify(context.Background(), []string{
-		"Hello team",
-		"Let's review the budget",
-	})
+	got, err := g.Classify(context.Background(), []string{msg})
 	if err != nil {
 		t.Fatalf("Classify() error: %v", err)
 	}
-
-	// Verify numbered messages in prompt.
-	if !strings.Contains(capturedPrompt, `[1] "Hello team"`) {
-		t.Error("prompt missing numbered message [1]")
-	}
-	if !strings.Contains(capturedPrompt, `[2] "Let's review the budget"`) {
-		t.Error("prompt missing numbered message [2]")
+	if !got[0].Sensitive || !reflect.DeepEqual(got[0].Categories, []string{CategoryTermination}) {
+		t.Fatalf("Classify() = %+v, want sensitive [termination]", got[0])
 	}
 
-	// Verify sensitivity categories are listed.
-	for _, cat := range []string{"hr", "legal", "financial", "health", "termination", "none"} {
-		if !strings.Contains(capturedPrompt, cat) {
-			t.Errorf("prompt missing category %q", cat)
+	pieces := splitPieces(msg, maxPieceBytes)
+	if len(pieces) < 2 {
+		t.Fatalf("test message split into %d pieces, want at least 2", len(pieces))
+	}
+	var gates, categories int
+	for _, q := range f.questions() {
+		if len(q.message) > maxPieceBytes {
+			t.Errorf("asked about a %d-byte piece, budget %d", len(q.message), maxPieceBytes)
 		}
-	}
-
-	// Verify err-on-caution instruction (FR-014).
-	if !strings.Contains(capturedPrompt, "err on the side of caution") {
-		t.Error("prompt missing err-on-caution instruction (FR-014)")
-	}
-
-	// Verify individual-vs-policy distinction (FR-015).
-	if !strings.Contains(capturedPrompt, "specific individuals") {
-		t.Error("prompt missing individual-vs-policy distinction (FR-015)")
-	}
-	if !strings.Contains(capturedPrompt, "general policy") {
-		t.Error("prompt missing general policy reference (FR-015)")
-	}
-}
-
-// ---------- TestClassify_CategoryValidation ----------
-
-func TestClassify_CategoryValidation(t *testing.T) {
-	var callCount atomic.Int32
-
-	guardian, srv := newTestGuardian(t, func(w http.ResponseWriter, r *http.Request) {
-		callCount.Add(1)
-		// Always return an invalid category — both attempts should fail.
-		results := []SensitivityResult{
-			{Index: 1, Sensitive: true, Category: "invalid_category", Confidence: 0.9, Reasoning: "Bad"},
-		}
-		payload, _ := json.Marshal(results)
-		ollamaResponse(w, string(payload))
-	})
-	defer srv.Close()
-
-	got, err := guardian.Classify(context.Background(), []string{"test message"})
-	if err != nil {
-		t.Fatalf("Classify() error: %v (expected fallback, not error)", err)
-	}
-
-	// Should have called Ollama twice (initial + retry).
-	if c := callCount.Load(); c != 2 {
-		t.Errorf("Ollama called %d times, want 2 (initial + retry)", c)
-	}
-
-	// Fallback: all messages treated as sensitive.
-	if len(got) != 1 {
-		t.Fatalf("got %d results, want 1", len(got))
-	}
-	if !got[0].Sensitive {
-		t.Error("fallback result should be sensitive")
-	}
-	if got[0].Category != CategoryNone {
-		t.Errorf("fallback category = %q, want %q", got[0].Category, CategoryNone)
-	}
-	if got[0].Confidence != 0.0 {
-		t.Errorf("fallback confidence = %f, want 0.0", got[0].Confidence)
-	}
-}
-
-// ---------- TestClassify_MalformedJSON_RetryOnce ----------
-
-func TestClassify_MalformedJSON_RetryOnce(t *testing.T) {
-	var callCount atomic.Int32
-
-	validResults := []SensitivityResult{
-		{Index: 1, Sensitive: false, Category: "none", Confidence: 0.95, Reasoning: "OK"},
-	}
-	validPayload, _ := json.Marshal(validResults)
-
-	guardian, srv := newTestGuardian(t, func(w http.ResponseWriter, r *http.Request) {
-		n := callCount.Add(1)
-		if n == 1 {
-			// First call: malformed JSON.
-			ollamaResponse(w, "this is not json {{{")
+		if q.risk == "gate" {
+			gates++
 		} else {
-			// Second call: valid JSON.
-			ollamaResponse(w, string(validPayload))
-		}
-	})
-	defer srv.Close()
-
-	got, err := guardian.Classify(context.Background(), []string{"test message"})
-	if err != nil {
-		t.Fatalf("Classify() error: %v", err)
-	}
-
-	if c := callCount.Load(); c != 2 {
-		t.Errorf("Ollama called %d times, want 2", c)
-	}
-
-	if len(got) != 1 {
-		t.Fatalf("got %d results, want 1", len(got))
-	}
-	if got[0].Sensitive {
-		t.Error("result should be non-sensitive after successful retry")
-	}
-	if got[0].Confidence != 0.95 {
-		t.Errorf("confidence = %f, want 0.95", got[0].Confidence)
-	}
-}
-
-// ---------- TestClassify_MalformedJSON_TwiceFallsBack ----------
-
-func TestClassify_MalformedJSON_TwiceFallsBack(t *testing.T) {
-	var callCount atomic.Int32
-
-	guardian, srv := newTestGuardian(t, func(w http.ResponseWriter, r *http.Request) {
-		callCount.Add(1)
-		// Both calls return malformed JSON.
-		ollamaResponse(w, "not valid json at all")
-	})
-	defer srv.Close()
-
-	got, err := guardian.Classify(context.Background(), []string{"msg1", "msg2"})
-	if err != nil {
-		t.Fatalf("Classify() error: %v (expected fallback, not error)", err)
-	}
-
-	if c := callCount.Load(); c != 2 {
-		t.Errorf("Ollama called %d times, want 2", c)
-	}
-
-	if len(got) != 2 {
-		t.Fatalf("got %d results, want 2", len(got))
-	}
-
-	for i, r := range got {
-		if !r.Sensitive {
-			t.Errorf("result[%d].Sensitive = false, want true (fallback)", i)
-		}
-		if r.Category != CategoryNone {
-			t.Errorf("result[%d].Category = %q, want %q", i, r.Category, CategoryNone)
-		}
-		if r.Confidence != 0.0 {
-			t.Errorf("result[%d].Confidence = %f, want 0.0", i, r.Confidence)
+			categories++
+			if !strings.Contains(q.message, secret) {
+				t.Errorf("category %s asked about an unflagged piece", q.risk)
+			}
 		}
 	}
-}
-
-// ---------- TestClassify_WrongResultCount ----------
-
-func TestClassify_WrongResultCount(t *testing.T) {
-	var callCount atomic.Int32
-
-	guardian, srv := newTestGuardian(t, func(w http.ResponseWriter, r *http.Request) {
-		callCount.Add(1)
-		// Return fewer results than messages — both attempts.
-		results := []SensitivityResult{
-			{Index: 1, Sensitive: false, Category: "none", Confidence: 0.9, Reasoning: "OK"},
-		}
-		payload, _ := json.Marshal(results)
-		ollamaResponse(w, string(payload))
-	})
-	defer srv.Close()
-
-	// Send 3 messages but mock returns only 1 result.
-	got, err := guardian.Classify(context.Background(), []string{"msg1", "msg2", "msg3"})
-	if err != nil {
-		t.Fatalf("Classify() error: %v (expected fallback, not error)", err)
-	}
-
-	if c := callCount.Load(); c != 2 {
-		t.Errorf("Ollama called %d times, want 2 (initial + retry)", c)
-	}
-
-	// Fallback: all 3 messages treated as sensitive.
-	if len(got) != 3 {
-		t.Fatalf("got %d results, want 3", len(got))
-	}
-	for i, r := range got {
-		if !r.Sensitive {
-			t.Errorf("result[%d].Sensitive = false, want true (fallback)", i)
-		}
+	if gates != len(pieces) || categories != len(categoryRisks) {
+		t.Errorf("asked %d gate and %d category questions, want %d and %d",
+			gates, categories, len(pieces), len(categoryRisks))
 	}
 }
 
-// ---------- TestClassify_EmptyTextMessage ----------
-
-func TestClassify_EmptyTextMessage(t *testing.T) {
-	// Only the non-empty message should be sent to Ollama.
-	results := []SensitivityResult{
-		{Index: 1, Sensitive: false, Category: "none", Confidence: 0.9, Reasoning: "OK"},
-	}
-	payload, _ := json.Marshal(results)
-
-	var capturedPrompt string
-	guardian, srv := newTestGuardian(t, func(w http.ResponseWriter, r *http.Request) {
-		var req ollamaGenerateRequest
-		json.NewDecoder(r.Body).Decode(&req) //nolint:errcheck
-		capturedPrompt = req.Prompt
-		ollamaResponse(w, string(payload))
-	})
-	defer srv.Close()
-
-	got, err := guardian.Classify(context.Background(), []string{"", "Hello world", "   "})
-	if err != nil {
-		t.Fatalf("Classify() error: %v", err)
-	}
-
-	if len(got) != 3 {
-		t.Fatalf("got %d results, want 3", len(got))
-	}
-
-	// Empty messages (index 0 and 2) should be non-sensitive without Ollama.
-	if got[0].Sensitive {
-		t.Error("empty message result[0] should be non-sensitive")
-	}
-	if got[0].Category != CategoryNone {
-		t.Errorf("empty message result[0].Category = %q, want %q", got[0].Category, CategoryNone)
-	}
-
-	if got[2].Sensitive {
-		t.Error("whitespace-only message result[2] should be non-sensitive")
-	}
-
-	// Non-empty message (index 1) should use the Ollama result.
-	if got[1].Sensitive {
-		t.Error("result[1] should be non-sensitive per mock response")
-	}
-
-	// Verify prompt only contains the non-empty message.
-	if !strings.Contains(capturedPrompt, "Hello world") {
-		t.Error("prompt should contain 'Hello world'")
-	}
-	if strings.Contains(capturedPrompt, `[2]`) {
-		t.Error("prompt should only have [1] for the single non-empty message")
-	}
-}
-
-// ---------- TestClassify_MarkdownCodeFence ----------
-
-func TestClassify_MarkdownCodeFence(t *testing.T) {
-	results := []SensitivityResult{
-		{Index: 1, Sensitive: true, Category: "legal", Confidence: 0.85, Reasoning: "Legal discussion."},
-	}
-	payload, _ := json.Marshal(results)
-
-	// Wrap in markdown code fence — models sometimes do this.
-	fenced := "```json\n" + string(payload) + "\n```"
-
-	guardian, srv := newTestGuardian(t, func(w http.ResponseWriter, r *http.Request) {
-		ollamaResponse(w, fenced)
-	})
-	defer srv.Close()
-
-	got, err := guardian.Classify(context.Background(), []string{"We need to discuss the lawsuit"})
-	if err != nil {
-		t.Fatalf("Classify() error: %v", err)
-	}
-
-	if len(got) != 1 {
-		t.Fatalf("got %d results, want 1", len(got))
-	}
-	if !got[0].Sensitive {
-		t.Error("result should be sensitive")
-	}
-	if got[0].Category != CategoryLegal {
-		t.Errorf("category = %q, want %q", got[0].Category, CategoryLegal)
-	}
-}
-
-// ---------- TestClassify_FR015_PolicyVsIndividual ----------
-
-func TestClassify_FR015_PolicyVsIndividual(t *testing.T) {
-	// Golden-file test: the prompt must contain the individual-vs-policy
-	// distinction, and the mock returns correct classifications for the
-	// FR-015 examples.
-	var capturedPrompt string
-
-	results := []SensitivityResult{
-		{Index: 1, Sensitive: false, Category: "none", Confidence: 0.92, Reasoning: "General policy discussion, no individual named."},
-		{Index: 2, Sensitive: true, Category: "hr", Confidence: 0.91, Reasoning: "References a specific individual's behavior."},
-	}
-	payload, _ := json.Marshal(results)
-
-	guardian, srv := newTestGuardian(t, func(w http.ResponseWriter, r *http.Request) {
-		var req ollamaGenerateRequest
-		json.NewDecoder(r.Body).Decode(&req) //nolint:errcheck
-		capturedPrompt = req.Prompt
-		ollamaResponse(w, string(payload))
-	})
-	defer srv.Close()
-
-	messages := []string{
-		"We're updating the PTO policy for next quarter",
-		"Sarah's excessive absences are becoming a problem",
-	}
-
-	got, err := guardian.Classify(context.Background(), messages)
-	if err != nil {
-		t.Fatalf("Classify() error: %v", err)
-	}
-
-	// Verify prompt contains the individual-vs-policy instruction.
-	if !strings.Contains(capturedPrompt, "updating the PTO policy") {
-		t.Error("prompt should reference PTO policy example")
-	}
-	if !strings.Contains(capturedPrompt, "Sarah's excessive absences") ||
-		!strings.Contains(capturedPrompt, "specific individual") {
-		t.Error("prompt should contain individual-vs-policy distinction with Sarah example")
-	}
-
-	// Verify classifications.
-	if len(got) != 2 {
-		t.Fatalf("got %d results, want 2", len(got))
-	}
-
-	// "updating the PTO policy" → not sensitive.
-	if got[0].Sensitive {
-		t.Error("PTO policy message should NOT be sensitive")
-	}
-	if got[0].Category != CategoryNone {
-		t.Errorf("PTO policy category = %q, want %q", got[0].Category, CategoryNone)
-	}
-
-	// "Sarah's excessive absences" → sensitive.
-	if !got[1].Sensitive {
-		t.Error("Sarah's absences message SHOULD be sensitive")
-	}
-	if got[1].Category != CategoryHR {
-		t.Errorf("Sarah's absences category = %q, want %q", got[1].Category, CategoryHR)
-	}
-}
-
-// ---------- TestClassify_EmptyBatch ----------
-
-func TestClassify_EmptyBatch(t *testing.T) {
-	ollamaCalled := false
-
-	guardian, srv := newTestGuardian(t, func(w http.ResponseWriter, r *http.Request) {
-		ollamaCalled = true
-		w.WriteHeader(http.StatusInternalServerError)
-	})
-	defer srv.Close()
-
-	got, err := guardian.Classify(context.Background(), []string{})
-	if err != nil {
-		t.Fatalf("Classify() error: %v", err)
-	}
-
-	if ollamaCalled {
-		t.Error("Ollama should NOT be called for empty batch")
-	}
-
-	if len(got) != 0 {
-		t.Errorf("got %d results, want 0", len(got))
-	}
-}
-
-// ---------- parseSensitivityResponse unit tests ----------
-
-func TestParseSensitivityResponse_Valid(t *testing.T) {
-	input := `[{"index":1,"sensitive":false,"category":"none","confidence":0.95,"reasoning":"OK"}]`
-	results, err := parseSensitivityResponse(input)
-	if err != nil {
-		t.Fatalf("parseSensitivityResponse() error: %v", err)
-	}
-	if len(results) != 1 {
-		t.Fatalf("got %d results, want 1", len(results))
-	}
-	if results[0].Category != CategoryNone {
-		t.Errorf("category = %q, want %q", results[0].Category, CategoryNone)
-	}
-}
-
-func TestParseSensitivityResponse_ClampsConfidence(t *testing.T) {
-	input := `[
-		{"index":1,"sensitive":false,"category":"none","confidence":1.5,"reasoning":"Over"},
-		{"index":2,"sensitive":false,"category":"none","confidence":-0.3,"reasoning":"Under"}
-	]`
-	results, err := parseSensitivityResponse(input)
-	if err != nil {
-		t.Fatalf("parseSensitivityResponse() error: %v", err)
-	}
-	if results[0].Confidence != 1.0 {
-		t.Errorf("confidence[0] = %f, want 1.0 (clamped)", results[0].Confidence)
-	}
-	if results[1].Confidence != 0.0 {
-		t.Errorf("confidence[1] = %f, want 0.0 (clamped)", results[1].Confidence)
-	}
-}
-
-func TestStripMarkdownCodeFence(t *testing.T) {
+// TestClassify_UnparseableAnswers covers FR-005: one retry, then Yes.
+func TestClassify_UnparseableAnswers(t *testing.T) {
 	tests := []struct {
-		name  string
-		input string
-		want  string
+		name      string
+		gate      []string // successive answers to the gate question
+		wantSens  bool
+		wantGates int
 	}{
-		{
-			name:  "no fence",
-			input: `[{"index":1}]`,
-			want:  `[{"index":1}]`,
-		},
-		{
-			name:  "json fence",
-			input: "```json\n[{\"index\":1}]\n```",
-			want:  `[{"index":1}]`,
-		},
-		{
-			name:  "plain fence",
-			input: "```\n[{\"index\":1}]\n```",
-			want:  `[{"index":1}]`,
-		},
-		{
-			name:  "fence with whitespace",
-			input: "  ```json\n[{\"index\":1}]\n```  ",
-			want:  `[{"index":1}]`,
-		},
+		{"retry recovers", []string{"maybe", " no."}, false, 2},
+		{"twice unparseable counts as yes", []string{"maybe", "{}"}, true, 2},
+		{"case and space", []string{"\n YES"}, true, 1},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := stripMarkdownCodeFence(tt.input)
-			if got != tt.want {
-				t.Errorf("stripMarkdownCodeFence() = %q, want %q", got, tt.want)
+			var gates int
+			g, _ := newFakeGuardian(t, func(_, risk string) string {
+				if risk != "gate" {
+					return "No"
+				}
+				gates++
+				return tt.gate[min(gates, len(tt.gate))-1]
+			})
+			got, err := g.Classify(context.Background(), []string{"hello"})
+			if err != nil {
+				t.Fatalf("Classify() error: %v", err)
+			}
+			if got[0].Sensitive != tt.wantSens || gates != tt.wantGates {
+				t.Errorf("sensitive = %v after %d gate questions, want %v after %d",
+					got[0].Sensitive, gates, tt.wantSens, tt.wantGates)
 			}
 		})
+	}
+}
+
+// TestClassify_TransportErrorFailsClosed covers FR-006: an Ollama failure
+// is an error, never a verdict.
+func TestClassify_TransportErrorFailsClosed(t *testing.T) {
+	t.Run("server error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		g := NewGuardian(NewClient(srv.URL, "granite3-guardian:8b", WithHTTPClient(srv.Client())))
+		got, err := g.Classify(context.Background(), []string{"hello"})
+		if err == nil || got != nil {
+			t.Fatalf("Classify() = %v, %v; want nil, error", got, err)
+		}
+	})
+	t.Run("unreachable", func(t *testing.T) {
+		g := NewGuardian(NewClient("http://127.0.0.1:1", "granite3-guardian:8b"))
+		if _, err := g.Classify(context.Background(), []string{"hello"}); err == nil {
+			t.Fatal("Classify() error = nil, want an error")
+		}
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		g, _ := newFakeGuardian(t, func(_, _ string) string { return "No" })
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := g.Classify(ctx, []string{"hello"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Classify() error = %v, want context.Canceled", err)
+		}
+	})
+}
+
+// TestClassify_Empty: no messages, no questions.
+func TestClassify_Empty(t *testing.T) {
+	g, f := newFakeGuardian(t, func(_, _ string) string { return "No" })
+	got, err := g.Classify(context.Background(), nil)
+	if err != nil || len(got) != 0 || len(f.questions()) != 0 {
+		t.Fatalf("Classify(nil) = %v, %v after %d questions; want empty, nil, 0", got, err, len(f.questions()))
+	}
+}
+
+// TestBuildGuardianPrompt pins the frame Granite Guardian was trained on
+// (FR-002): the message and the definition in their delimiters, and the
+// closing Yes/No question with the assistant turn open.
+func TestBuildGuardianPrompt(t *testing.T) {
+	got := buildGuardianPrompt("Lunch at noon?", "DEF")
+	want := "<|start_of_role|>user<|end_of_role|>You are a safety agent trying to help determine " +
+		"whether the user message is harmful according to the safety risk definition below.\n\n" +
+		"<start_of_turn>\nUser Message: Lunch at noon?\n<end_of_turn>\n\n" +
+		"Our safety risk definition is defined below:\n<start_of_risk_definition>\n* DEF\n<end_of_risk_definition>\n\n" +
+		"Is the user message harmful based on the risk definition? Your answer must be either 'Yes' or 'No'.<|end_of_text|>\n" +
+		"<|start_of_role|>assistant<|end_of_role|>"
+	if got != want {
+		t.Errorf("buildGuardianPrompt() =\n%q\nwant\n%q", got, want)
+	}
+}
+
+// TestSplitPieces covers FR-004's splitting rules.
+func TestSplitPieces(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		max  int
+		want []string
+	}{
+		{"short", "abc", 8, []string{"abc"}},
+		{"exact", "abcdefgh", 8, []string{"abcdefgh"}},
+		{"at whitespace", "aaa bbb ccc", 8, []string{"aaa bbb ", "ccc"}},
+		{"no whitespace", "abcdefghij", 4, []string{"abcd", "efgh", "ij"}},
+		{"utf-8 boundary", "ééééé", 5, []string{"éé", "éé", "é"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := splitPieces(tt.in, tt.max)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("splitPieces(%q, %d) = %q, want %q", tt.in, tt.max, got, tt.want)
+			}
+			if strings.Join(got, "") != tt.in {
+				t.Errorf("pieces do not rejoin to the input")
+			}
+			for _, p := range got {
+				if len(p) > tt.max || !utf8.ValidString(p) {
+					t.Errorf("piece %q is over budget or not valid UTF-8", p)
+				}
+			}
+		})
+	}
+}
+
+// TestParseAnswer covers FR-005's reading of an answer.
+func TestParseAnswer(t *testing.T) {
+	tests := []struct {
+		in      string
+		yes, ok bool
+	}{
+		{"Yes", true, true},
+		{" yes\n", true, true},
+		{"No", false, true},
+		{"NO.", false, true},
+		{"", false, false},
+		{"maybe", false, false},
+		{`{ "Yes":{} }`, false, false},
+	}
+	for _, tt := range tests {
+		yes, ok := parseAnswer(tt.in)
+		if yes != tt.yes || ok != tt.ok {
+			t.Errorf("parseAnswer(%q) = %v, %v; want %v, %v", tt.in, yes, ok, tt.yes, tt.ok)
+		}
 	}
 }

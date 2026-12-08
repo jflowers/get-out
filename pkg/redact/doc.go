@@ -48,7 +48,7 @@
 // Batching keeps the cycle cheap on inexpensive hardware: texts are
 // chunked into at most 100 messages per Classify call (an internal
 // constant with an optional override for tests), and overall
-// classification MUST complete within 30 seconds of wall clock
+// classification MUST complete within 10 minutes of wall clock
 // measured from the first chunk start, or the batch fails closed.
 // Chunking is internal and atomic — if any chunk fails or the
 // deadline is exceeded, the entire batch fails with no records and
@@ -85,7 +85,7 @@
 // Every output record — redacted or not — carries the redaction
 // block defined by pkg/rawrecord (issue #21): RedactionInfo with
 // Redacted, Categories, Classifier (the model identifier, for
-// example granite-guardian:8b), and ClassifiedAt (an RFC 3339 UTC
+// example granite3-guardian:8b), and ClassifiedAt (an RFC 3339 UTC
 // timestamp). For a redacted message, Redacted is true and
 // Categories holds the classifier's categories; when the
 // classifier's fail-safe flags a message sensitive without naming a

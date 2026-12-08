@@ -590,13 +590,13 @@ func TestNewSettingsRedactor_OllamaSectionDrivesConfiguration(t *testing.T) {
 				"ollama": map[string]any{
 					"enabled":  true,
 					"endpoint": "http://localhost:11434",
-					"model":    "granite-guardian:8b",
+					"model":    "granite3-guardian:8b",
 				},
 			},
 			writeSettings:  true,
 			wantConfigured: true,
 			wantEndpoint:   "http://localhost:11434",
-			wantModel:      "granite-guardian:8b",
+			wantModel:      "granite3-guardian:8b",
 		},
 		{
 			name: "enabled section defaults endpoint and model",
@@ -665,9 +665,9 @@ func TestEffectiveOllamaConfig(t *testing.T) {
 		},
 		{
 			name:         "configured values pass through unchanged",
-			section:      &config.OllamaConfig{Enabled: true, Endpoint: "http://ollama.lan:11434", Model: "granite-guardian:2b"},
+			section:      &config.OllamaConfig{Enabled: true, Endpoint: "http://ollama.lan:11434", Model: "granite3-guardian:2b"},
 			wantEndpoint: "http://ollama.lan:11434",
-			wantModel:    "granite-guardian:2b",
+			wantModel:    "granite3-guardian:2b",
 		},
 		{
 			name:         "mixed section substitutes only the omitted model",
@@ -677,9 +677,9 @@ func TestEffectiveOllamaConfig(t *testing.T) {
 		},
 		{
 			name:         "mixed section substitutes only the omitted endpoint",
-			section:      &config.OllamaConfig{Enabled: true, Model: "granite-guardian:2b"},
+			section:      &config.OllamaConfig{Enabled: true, Model: "granite3-guardian:2b"},
 			wantEndpoint: config.DefaultOllamaEndpoint,
-			wantModel:    "granite-guardian:2b",
+			wantModel:    "granite3-guardian:2b",
 		},
 	}
 	for _, tc := range cases {

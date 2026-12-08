@@ -65,7 +65,7 @@ type ClassifyResult struct {
 	Categories []string
 
 	// Classifier identifies the model that produced the result, for
-	// example "granite-guardian:8b". The redactor copies it into the
+	// example "granite3-guardian:8b". The redactor copies it into the
 	// record's redaction block so every output record — redacted or not —
 	// carries classification provenance.
 	Classifier string
@@ -77,12 +77,12 @@ type ClassifyResult struct {
 // pkg/config — the redaction stage stays a standalone, config-free
 // transformation, the same value-match-without-import pattern rawrecord
 // uses for the category constants, so the two MUST be kept in sync by hand.
-const defaultModel = "granite-guardian:8b"
+const defaultModel = "granite3-guardian:8b"
 
 // Classification batch-tuning defaults (MR-FR-001). All three are internal
 // constants with constructor overrides — WithChunkSize, WithClassifyTimeout,
 // and WithMaxTextBytes — so tests exercise chunking, the wall clock, and
-// truncation without waiting 30 seconds or building 64 KiB inputs.
+// truncation without waiting 10 minutes or building 64 KiB inputs.
 const (
 	// defaultChunkSize is the maximum number of texts sent to
 	// Classifier.Classify per call. 100 keeps a 15-minute collection cycle
@@ -91,8 +91,14 @@ const (
 	defaultChunkSize = 100
 
 	// defaultClassifyTimeout bounds the overall wall clock of one batch's
-	// classification, measured from the first chunk's start.
-	defaultClassifyTimeout = 30 * time.Second
+	// classification, measured from the first chunk's start. Collect
+	// redacts one record per batch, and Granite Guardian asks one question
+	// per 8 KiB piece plus five for a flagged one: about 3 s for a typical
+	// message on an M1, about 10 s for a flagged one, and up to about 5
+	// minutes for the largest the redactor admits (64 KiB, 8 pieces), so
+	// 10 minutes leaves headroom on slower collectors
+	// (guardian-classification FR-007).
+	defaultClassifyTimeout = 10 * time.Minute
 
 	// defaultMaxTextBytes is the per-message byte budget for
 	// classification input: texts longer than 64 KiB are truncated before
@@ -119,7 +125,7 @@ type Redactor struct {
 
 	// model is the identifier recorded in every output record's redaction
 	// block — provenance naming the model that classified the message, for
-	// example "granite-guardian:8b". It is metadata only: the injected
+	// example "granite3-guardian:8b". It is metadata only: the injected
 	// Classifier already knows which model it queries.
 	model string
 
@@ -153,7 +159,7 @@ type Redactor struct {
 type Option func(*Redactor)
 
 // WithModel sets the model identifier the redactor records in every output
-// record's redaction block, overriding the default granite-guardian:8b. The
+// record's redaction block, overriding the default granite3-guardian:8b. The
 // identifier is provenance metadata for readers of the archive; it does not
 // select or contact a model — that is the injected Classifier's job.
 func WithModel(model string) Option {
@@ -188,7 +194,7 @@ func WithChunkSize(size int) Option {
 }
 
 // WithClassifyTimeout sets the overall classification wall clock for one
-// batch, overriding the default 30 seconds. The budget is measured from
+// batch, overriding the default 10 minutes. The budget is measured from
 // the first chunk's start — not from RedactBatch entry — and is enforced
 // with a timeout context derived from the caller's context, so a caller
 // deadline tighter than the budget still wins. The value MUST be positive;
@@ -235,7 +241,7 @@ func isNilClassifier(classifier Classifier) bool {
 
 // NewRedactor creates a Redactor that classifies message texts with the
 // given Classifier and carries the default model identifier
-// (granite-guardian:8b) and the system clock for output-record provenance.
+// (granite3-guardian:8b) and the system clock for output-record provenance.
 // Functional options override those defaults: WithModel replaces the model
 // identifier, WithClock replaces the clock for deterministic classified_at
 // values in tests, and WithChunkSize, WithClassifyTimeout, and
@@ -308,7 +314,7 @@ func (r *Redactor) classifiedAt() string {
 // positional index. The caller's context.Context is propagated to every
 // Classify call, so cancellation and a caller deadline tighter than the
 // budget are honored, and the overall classification wall clock is bounded
-// to 30 seconds measured from the first chunk's start — extraction never
+// to 10 minutes measured from the first chunk's start — extraction never
 // counts against the budget.
 //
 // The batch is atomic and fails closed. Any of the following returns

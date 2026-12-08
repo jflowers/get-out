@@ -51,7 +51,7 @@ func validFixtureRecord(ts string) (rawrecord.MessageRecord, json.RawMessage, er
 		Attachments:    []rawrecord.Attachment{},
 		Redaction: rawrecord.RedactionInfo{
 			Categories:   []string{},
-			Classifier:   "granite-guardian:8b",
+			Classifier:   "granite3-guardian:8b",
 			ClassifiedAt: "2026-12-03T10:00:00Z",
 		},
 		CollectedAt:   "2026-12-03T10:00:01Z",

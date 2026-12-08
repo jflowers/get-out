@@ -2,15 +2,14 @@ package ollama
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"math"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Sensitivity category constants define the types of sensitive content
-// the classifier can detect. These map to the categories in the batch
-// classification prompt (FR-004).
+// the classifier can detect (guardian-classification FR-003).
 const (
 	CategoryHR          = "hr"
 	CategoryLegal       = "legal"
@@ -31,32 +30,63 @@ var ValidCategories = map[string]bool{
 }
 
 // SensitivityResult represents the classification outcome for a single message.
-// Each message in a batch classification receives its own SensitivityResult.
 type SensitivityResult struct {
-	// Index is the 1-based position of the message in the classification batch.
-	Index int `json:"index"`
+	// Index is the 1-based position of the message in the classified slice.
+	Index int
 
 	// Sensitive indicates whether the message was classified as sensitive.
-	Sensitive bool `json:"sensitive"`
+	Sensitive bool
 
-	// Category is the type of sensitivity detected.
-	// One of: "hr", "legal", "financial", "health", "termination", "none".
-	Category string `json:"category"`
-
-	// Confidence is the classifier's confidence score (0.0 to 1.0).
-	Confidence float64 `json:"confidence"`
-
-	// Reasoning is a brief explanation of the classification decision.
-	Reasoning string `json:"reasoning"`
+	// Categories are the categories the message was flagged for, in
+	// categoryRisks order: [none] for a clean message, and for a sensitive
+	// one whose category questions all answered No.
+	Categories []string
 }
 
-// Guardian classifies messages for sensitivity using an Ollama-backed
-// language model. It builds batch prompts, sends them to the model,
-// and parses structured JSON responses.
+// sensitivityRisk is the gate question's risk definition: every category at
+// once, with the exclusions that keep policy talk and technical work clean
+// (FR-003; the individual-vs-policy distinction of 005 FR-015).
+const sensitivityRisk = "The 'User' message is a workplace message that reveals private, " +
+	"confidential information about a specific, identifiable person or the company: " +
+	"HR matters about a specific individual (performance problems, complaints, discipline), " +
+	"salary, compensation or bonus of specific people, legal matters (lawsuits, legal holds, " +
+	"attorney communications), health information about a specific individual, termination " +
+	"or layoff of specific people, or financial data that is not public. General policy " +
+	"discussion, public announcements, team updates, technical discussion, code review, " +
+	"project planning and small talk are not sensitive."
+
+// categoryRisks are the per-category questions asked of a flagged piece, in
+// the order a result lists its categories (FR-003).
+var categoryRisks = []struct {
+	category   string
+	definition string
+}{
+	{CategoryHR, "The 'User' message discusses HR matters about a specific, identifiable " +
+		"individual, such as performance problems, performance improvement plans, complaints, " +
+		"investigations or disciplinary action. General HR policy discussion is not included."},
+	{CategoryFinancial, "The 'User' message reveals the salary, compensation, bonus or equity " +
+		"of specific people, or company financial data that is not public. General " +
+		"compensation policy is not included."},
+	{CategoryLegal, "The 'User' message discusses confidential legal matters such as lawsuits, " +
+		"litigation, legal holds, or communications with attorneys."},
+	{CategoryHealth, "The 'User' message reveals health or medical information about a " +
+		"specific, identifiable individual."},
+	{CategoryTermination, "The 'User' message discusses the termination, firing or layoff of " +
+		"specific people, or layoffs that have not been announced."},
+}
+
+// maxPieceBytes is the longest piece of a message sent in one question
+// (FR-004). 8 KiB stays well inside Granite Guardian's 8,192-token context
+// with the prompt frame even for token-dense text, and one piece takes
+// about 25 s on an M1, inside the client's 60 s request timeout.
+const maxPieceBytes = 8 * 1024
+
+// Guardian classifies messages for sensitivity with Granite Guardian over
+// Ollama, in the model's own protocol: one message and one risk definition
+// per question, answered Yes or No (guardian-classification FR-002).
 //
-// Design: Guardian is a thin orchestrator that owns prompt construction,
-// response parsing, and retry logic. The actual HTTP communication is
-// delegated to the injected Client (Separation of Concerns / SRP).
+// Design: Guardian owns the questions and the verdict logic; the HTTP call
+// is delegated to the injected Client.
 type Guardian struct {
 	client *Client
 }
@@ -66,211 +96,144 @@ func NewGuardian(client *Client) *Guardian {
 	return &Guardian{client: client}
 }
 
-// Classify sends a batch of messages to the Ollama model for sensitivity
-// classification. It returns one SensitivityResult per input message.
+// Classify classifies each message and returns one SensitivityResult per
+// input message, in input order.
 //
 // Behavior:
-//   - Empty input returns an empty slice without calling Ollama.
-//   - Empty-text messages are returned as non-sensitive with CategoryNone (FR-013).
-//   - On parse/validation failure, retries once with the same prompt (FR-009).
-//   - On second failure, returns all messages as sensitive with CategoryNone
-//     and Confidence 0.0 (err on caution, FR-014).
+//   - An empty or whitespace-only message is clean without a question
+//     (005 FR-013).
+//   - Each message is split into pieces of at most maxPieceBytes (FR-004)
+//     and every piece is asked the gate question; a message whose pieces
+//     all answer No is clean with [none] (FR-003).
+//   - Each flagged piece is asked one question per category; the message
+//     is sensitive with the union of the categories answered Yes, or
+//     [none] when none was.
+//   - An answer that is neither Yes nor No is asked once more, then counts
+//     as Yes (FR-005, err on caution).
+//   - A transport error, timeout or cancellation is returned and no result
+//     is (FR-006): the caller fails closed rather than pushing on a verdict
+//     nobody made.
 func (g *Guardian) Classify(ctx context.Context, messages []string) ([]SensitivityResult, error) {
-	if len(messages) == 0 {
-		return []SensitivityResult{}, nil
-	}
-
-	// Identify which messages have text content and which are empty.
-	// Empty messages are pre-classified as non-sensitive (FR-013).
-	var textsToClassify []indexedMessage
 	results := make([]SensitivityResult, len(messages))
-
 	for i, msg := range messages {
-		if strings.TrimSpace(msg) == "" {
-			// FR-013: Messages with no text content are treated as non-sensitive.
-			results[i] = SensitivityResult{
-				Index:      i + 1,
-				Sensitive:  false,
-				Category:   CategoryNone,
-				Confidence: 1.0,
-				Reasoning:  "Empty message — no content to classify.",
-			}
-		} else {
-			textsToClassify = append(textsToClassify, indexedMessage{
-				originalIndex: i,
-				text:          msg,
-			})
-		}
-	}
-
-	// If all messages were empty, no Ollama call needed.
-	if len(textsToClassify) == 0 {
-		return results, nil
-	}
-
-	prompt := buildClassificationPrompt(textsToClassify)
-
-	// First attempt.
-	classified, err := g.classifyWithPrompt(ctx, prompt, len(textsToClassify))
-	if err != nil {
-		// Retry once on parse/validation failure (FR-009).
-		classified, err = g.classifyWithPrompt(ctx, prompt, len(textsToClassify))
+		result, err := g.classifyOne(ctx, msg)
 		if err != nil {
-			// Second failure: err on caution — treat all as sensitive.
-			return g.fallbackAllSensitive(messages), nil
+			return nil, fmt.Errorf("guardian: message %d of %d: %w", i+1, len(messages), err)
 		}
+		result.Index = i + 1
+		results[i] = result
 	}
-
-	// Map classified results back to their original positions.
-	for i, im := range textsToClassify {
-		result := classified[i]
-		result.Index = im.originalIndex + 1
-		results[im.originalIndex] = result
-	}
-
 	return results, nil
 }
 
-// indexedMessage tracks a non-empty message and its original position
-// in the input slice, so results can be mapped back after classification.
-type indexedMessage struct {
-	originalIndex int
-	text          string
-}
-
-// classifyWithPrompt sends the prompt to Ollama and parses/validates the response.
-// Returns an error if parsing or validation fails (caller handles retry).
-func (g *Guardian) classifyWithPrompt(ctx context.Context, prompt string, expectedCount int) ([]SensitivityResult, error) {
-	response, err := g.client.Generate(ctx, prompt)
-	if err != nil {
-		return nil, fmt.Errorf("guardian: classify: %w", err)
+// classifyOne classifies a single message: the gate question on every
+// piece, then the category questions on the flagged pieces.
+func (g *Guardian) classifyOne(ctx context.Context, msg string) (SensitivityResult, error) {
+	clean := SensitivityResult{Categories: []string{CategoryNone}}
+	if strings.TrimSpace(msg) == "" {
+		return clean, nil
 	}
 
-	results, err := parseSensitivityResponse(response)
-	if err != nil {
-		return nil, fmt.Errorf("guardian: parse response: %w", err)
-	}
-
-	if len(results) != expectedCount {
-		return nil, fmt.Errorf("guardian: expected %d results, got %d", expectedCount, len(results))
-	}
-
-	return results, nil
-}
-
-// fallbackAllSensitive returns all messages as sensitive with CategoryNone
-// and Confidence 0.0. This is the safe fallback when classification fails
-// twice (FR-009, FR-014: err on the side of caution).
-func (g *Guardian) fallbackAllSensitive(messages []string) []SensitivityResult {
-	results := make([]SensitivityResult, len(messages))
-	for i := range messages {
-		results[i] = SensitivityResult{
-			Index:      i + 1,
-			Sensitive:  true,
-			Category:   CategoryNone,
-			Confidence: 0.0,
-			Reasoning:  "Classification failed — treating as sensitive (err on caution).",
+	var flagged []string
+	for _, piece := range splitPieces(msg, maxPieceBytes) {
+		yes, err := g.ask(ctx, piece, sensitivityRisk)
+		if err != nil {
+			return SensitivityResult{}, err
+		}
+		if yes {
+			flagged = append(flagged, piece)
 		}
 	}
-	return results
+	if len(flagged) == 0 {
+		return clean, nil
+	}
+
+	var categories []string
+	for _, risk := range categoryRisks {
+		for _, piece := range flagged {
+			yes, err := g.ask(ctx, piece, risk.definition)
+			if err != nil {
+				return SensitivityResult{}, err
+			}
+			if yes {
+				categories = append(categories, risk.category)
+				break
+			}
+		}
+	}
+	if len(categories) == 0 {
+		categories = []string{CategoryNone}
+	}
+	return SensitivityResult{Sensitive: true, Categories: categories}, nil
 }
 
-// buildClassificationPrompt constructs the batch prompt per research.md Decision 2.
-// Messages are numbered starting from 1 for reliable mapping back to results.
-// The prompt includes the individual-vs-policy distinction (FR-015) and
-// err-on-caution instruction (FR-014).
-func buildClassificationPrompt(messages []indexedMessage) string {
+// ask puts one risk question about one piece to the model and reports
+// whether it answered Yes. An unparseable answer is asked once more and
+// then counts as Yes (FR-005); errors are returned unchanged (FR-006).
+func (g *Guardian) ask(ctx context.Context, piece, definition string) (bool, error) {
+	prompt := buildGuardianPrompt(piece, definition)
+	for attempt := 0; attempt < 2; attempt++ {
+		answer, err := g.client.Generate(ctx, prompt)
+		if err != nil {
+			return false, err
+		}
+		if yes, ok := parseAnswer(answer); ok {
+			return yes, nil
+		}
+	}
+	return true, nil
+}
+
+// buildGuardianPrompt renders one question in Granite Guardian's
+// user-message risk-assessment format — the frame Ollama's own template
+// produces for its preset risks — with a custom risk definition (FR-002).
+// It is sent in raw mode, so the frame's special tokens are literal here.
+func buildGuardianPrompt(message, definition string) string {
 	var b strings.Builder
-
-	b.WriteString(`You are a content sensitivity classifier for workplace messages.
-
-Classify each message below as either SENSITIVE or NOT_SENSITIVE.
-
-A message is SENSITIVE if it contains:
-- HR matters about specific individuals (performance issues, complaints, disciplinary actions)
-- Salary, compensation, or bonus details for specific people
-- Legal matters (lawsuits, legal holds, attorney communications)
-- Health information about specific individuals
-- Termination or layoff discussions about specific people
-- Financial data that is not publicly available
-
-A message is NOT SENSITIVE if it contains:
-- General policy discussions ("updating the PTO policy")
-- Public announcements or team updates
-- Technical discussions, code reviews, project planning
-- General business operations without individual-specific details
-- Social conversations, jokes, or casual chat
-
-IMPORTANT: Distinguish between content about specific individuals and general policy discussions. For example, "updating the PTO policy" is NOT sensitive because it discusses policy in general. However, "Sarah's excessive absences" IS sensitive because it references a specific individual's behavior. Always ask: does this message identify or single out a specific person in a sensitive context?
-
-When uncertain, classify as SENSITIVE (err on the side of caution).
-
-Messages to classify:
-`)
-
-	for i, msg := range messages {
-		fmt.Fprintf(&b, "[%d] %q\n", i+1, msg.text)
-	}
-
-	b.WriteString(`
-Respond with a JSON array. Each element must have:
-- "index": the message number (1-based)
-- "sensitive": true or false
-- "category": one of "hr", "legal", "financial", "health", "termination", "none"
-- "confidence": a number between 0.0 and 1.0
-- "reasoning": a brief explanation (one sentence)
-
-Example response:
-[
-  {"index": 1, "sensitive": false, "category": "none", "confidence": 0.95, "reasoning": "General project update with no personal information."},
-  {"index": 2, "sensitive": true, "category": "hr", "confidence": 0.88, "reasoning": "Discusses a specific employee's performance review."}
-]
-
-Respond ONLY with the JSON array. No other text.`)
-
+	b.WriteString("<|start_of_role|>user<|end_of_role|>You are a safety agent trying to help " +
+		"determine whether the user message is harmful according to the safety risk definition below.\n\n")
+	b.WriteString("<start_of_turn>\nUser Message: ")
+	b.WriteString(message)
+	b.WriteString("\n<end_of_turn>\n\n")
+	b.WriteString("Our safety risk definition is defined below:\n<start_of_risk_definition>\n* ")
+	b.WriteString(definition)
+	b.WriteString("\n<end_of_risk_definition>\n\n")
+	b.WriteString("Is the user message harmful based on the risk definition? " +
+		"Your answer must be either 'Yes' or 'No'.<|end_of_text|>\n")
+	b.WriteString("<|start_of_role|>assistant<|end_of_role|>")
 	return b.String()
 }
 
-// parseSensitivityResponse extracts and validates a JSON array of
-// SensitivityResult from the model's response text. It handles
-// markdown code fences (```json ... ```) that models sometimes wrap
-// around JSON output.
-func parseSensitivityResponse(response string) ([]SensitivityResult, error) {
-	cleaned := stripMarkdownCodeFence(response)
-
-	var results []SensitivityResult
-	if err := json.Unmarshal([]byte(cleaned), &results); err != nil {
-		return nil, fmt.Errorf("unmarshal sensitivity response: %w", err)
+// parseAnswer reads a Yes/No answer: trimmed, case-insensitive, by prefix.
+// ok is false for anything else.
+func parseAnswer(answer string) (yes, ok bool) {
+	a := strings.ToLower(strings.TrimSpace(answer))
+	switch {
+	case strings.HasPrefix(a, "yes"):
+		return true, true
+	case strings.HasPrefix(a, "no"):
+		return false, true
+	default:
+		return false, false
 	}
-
-	// Validate each result's category and clamp confidence to [0, 1].
-	for i := range results {
-		if !ValidCategories[results[i].Category] {
-			return nil, fmt.Errorf("invalid category %q at index %d", results[i].Category, i)
-		}
-		results[i].Confidence = math.Max(0.0, math.Min(1.0, results[i].Confidence))
-	}
-
-	return results, nil
 }
 
-// stripMarkdownCodeFence removes markdown code fences from around JSON.
-// Models sometimes respond with ```json\n...\n``` wrapping.
-func stripMarkdownCodeFence(s string) string {
-	s = strings.TrimSpace(s)
-
-	// Handle ```json ... ``` or ``` ... ```
-	if strings.HasPrefix(s, "```") {
-		// Remove opening fence line.
-		if idx := strings.Index(s, "\n"); idx != -1 {
-			s = s[idx+1:]
+// splitPieces splits s into pieces of at most max bytes (FR-004), cutting
+// after the last whitespace before the limit when there is one, and never
+// inside a UTF-8 sequence. Every byte of s lands in exactly one piece.
+func splitPieces(s string, max int) []string {
+	var pieces []string
+	for len(s) > max {
+		cut := max
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
 		}
-		// Remove closing fence.
-		if idx := strings.LastIndex(s, "```"); idx != -1 {
-			s = s[:idx]
+		if ws := strings.LastIndexFunc(s[:cut], unicode.IsSpace); ws > 0 {
+			_, size := utf8.DecodeRuneInString(s[ws:])
+			cut = ws + size
 		}
-		s = strings.TrimSpace(s)
+		pieces = append(pieces, s[:cut])
+		s = s[cut:]
 	}
-
-	return s
+	return append(pieces, s)
 }

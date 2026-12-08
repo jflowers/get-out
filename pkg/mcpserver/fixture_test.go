@@ -473,7 +473,7 @@ func seedCalendarMessages(t testing.TB, s *store.Store) {
 	redacted.Redaction = rawrecord.RedactionInfo{
 		Redacted:     true,
 		Categories:   []string{"hr", "legal"},
-		Classifier:   "granite-guardian:8b",
+		Classifier:   "granite3-guardian:8b",
 		ClassifiedAt: "2026-12-01T11:30:31Z",
 	}
 	put("the redacted top-level message", redacted)
@@ -498,7 +498,7 @@ func seedCalendarMessages(t testing.TB, s *store.Store) {
 	redactedReply.Redaction = rawrecord.RedactionInfo{
 		Redacted:     true,
 		Categories:   []string{"security"},
-		Classifier:   "granite-guardian:8b",
+		Classifier:   "granite3-guardian:8b",
 		ClassifiedAt: "2026-12-01T13:15:31Z",
 	}
 	put("the redacted reply and the cross-day replies",

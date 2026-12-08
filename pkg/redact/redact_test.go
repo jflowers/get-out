@@ -85,7 +85,7 @@ func TestNewRedactor_AppliesDefaults(t *testing.T) {
 	if _, ok := r.classifier.(stubClassifier); !ok {
 		t.Errorf("classifier = %T, want the injected stubClassifier", r.classifier)
 	}
-	if got, want := r.model, "granite-guardian:8b"; got != want {
+	if got, want := r.model, "granite3-guardian:8b"; got != want {
 		t.Errorf("model = %q, want default %q", got, want)
 	}
 	if r.clock == nil {
@@ -106,26 +106,26 @@ func TestNewRedactor_AppliesDefaults(t *testing.T) {
 }
 
 func TestWithModel_OverridesDefault(t *testing.T) {
-	r, err := NewRedactor(stubClassifier{}, WithModel("granite-guardian:2b"))
+	r, err := NewRedactor(stubClassifier{}, WithModel("granite3-guardian:2b"))
 
 	if err != nil {
 		t.Fatalf("NewRedactor: %v", err)
 	}
-	if got, want := r.model, "granite-guardian:2b"; got != want {
+	if got, want := r.model, "granite3-guardian:2b"; got != want {
 		t.Errorf("model = %q, want %q from WithModel", got, want)
 	}
 }
 
 func TestNewRedactor_LastOptionWins(t *testing.T) {
 	r, err := NewRedactor(stubClassifier{},
-		WithModel("granite-guardian:2b"),
-		WithModel("granite-guardian:3b"),
+		WithModel("granite3-guardian:2b"),
+		WithModel("granite3-guardian:3b"),
 	)
 
 	if err != nil {
 		t.Fatalf("NewRedactor: %v", err)
 	}
-	if got, want := r.model, "granite-guardian:3b"; got != want {
+	if got, want := r.model, "granite3-guardian:3b"; got != want {
 		t.Errorf("model = %q, want %q from the last WithModel option", got, want)
 	}
 }
@@ -225,7 +225,7 @@ func rewriteTestRecord() *rawrecord.MessageRecord {
 		Redaction: rawrecord.RedactionInfo{
 			Redacted:     false,
 			Categories:   []string{rawrecord.CategoryNone},
-			Classifier:   "granite-guardian:8b",
+			Classifier:   "granite3-guardian:8b",
 			ClassifiedAt: "2026-12-04T10:00:00Z",
 		},
 		Edited: &rawrecord.Edited{User: "U123", TS: "1234567890.000150"},
@@ -446,7 +446,7 @@ func TestCloneRecord_PreservesNilFields(t *testing.T) {
 func TestRedactBatch_RewritesSensitiveRecord(t *testing.T) {
 	input := rewriteTestRecord()
 	r, err := NewRedactor(fixedClassifier{results: []ClassifyResult{
-		{Sensitive: true, Categories: []string{rawrecord.CategoryFinancial}, Classifier: "granite-guardian:8b"},
+		{Sensitive: true, Categories: []string{rawrecord.CategoryFinancial}, Classifier: "granite3-guardian:8b"},
 	}}, WithClock(func() time.Time {
 		return time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
 	}))
@@ -549,7 +549,7 @@ func TestRedactBatch_RewritesSensitiveRecord(t *testing.T) {
 	wantRedaction := rawrecord.RedactionInfo{
 		Redacted:     true,
 		Categories:   []string{rawrecord.CategoryFinancial},
-		Classifier:   "granite-guardian:8b",
+		Classifier:   "granite3-guardian:8b",
 		ClassifiedAt: "2026-12-04T10:00:00Z",
 	}
 	if !reflect.DeepEqual(got.Redaction, wantRedaction) {
@@ -653,12 +653,12 @@ func TestRedactBatch_PopulatesRedactionBlock(t *testing.T) {
 		{
 			name:   "redacted single category",
 			result: ClassifyResult{Sensitive: true, Categories: []string{rawrecord.CategoryHR}},
-			model:  "granite-guardian:8b",
+			model:  "granite3-guardian:8b",
 			clock:  utcClock,
 			want: rawrecord.RedactionInfo{
 				Redacted:     true,
 				Categories:   []string{rawrecord.CategoryHR},
-				Classifier:   "granite-guardian:8b",
+				Classifier:   "granite3-guardian:8b",
 				ClassifiedAt: "2026-12-04T10:00:00Z",
 			},
 		},
@@ -668,24 +668,24 @@ func TestRedactBatch_PopulatesRedactionBlock(t *testing.T) {
 				Sensitive:  true,
 				Categories: []string{rawrecord.CategoryHR, rawrecord.CategoryLegal},
 			},
-			model: "granite-guardian:8b",
+			model: "granite3-guardian:8b",
 			clock: utcClock,
 			want: rawrecord.RedactionInfo{
 				Redacted:     true,
 				Categories:   []string{rawrecord.CategoryHR, rawrecord.CategoryLegal},
-				Classifier:   "granite-guardian:8b",
+				Classifier:   "granite3-guardian:8b",
 				ClassifiedAt: "2026-12-04T10:00:00Z",
 			},
 		},
 		{
 			name:   "fail-safe without a category records none",
 			result: ClassifyResult{Sensitive: true},
-			model:  "granite-guardian:8b",
+			model:  "granite3-guardian:8b",
 			clock:  utcClock,
 			want: rawrecord.RedactionInfo{
 				Redacted:     true,
 				Categories:   []string{rawrecord.CategoryNone},
-				Classifier:   "granite-guardian:8b",
+				Classifier:   "granite3-guardian:8b",
 				ClassifiedAt: "2026-12-04T10:00:00Z",
 			},
 		},
@@ -695,24 +695,24 @@ func TestRedactBatch_PopulatesRedactionBlock(t *testing.T) {
 				Sensitive:  false,
 				Categories: []string{rawrecord.CategoryNone},
 			},
-			model: "granite-guardian:8b",
+			model: "granite3-guardian:8b",
 			clock: utcClock,
 			want: rawrecord.RedactionInfo{
 				Redacted:     false,
 				Categories:   []string{},
-				Classifier:   "granite-guardian:8b",
+				Classifier:   "granite3-guardian:8b",
 				ClassifiedAt: "2026-12-04T10:00:00Z",
 			},
 		},
 		{
 			name:   "model override and UTC normalization",
 			result: ClassifyResult{Sensitive: true, Categories: []string{rawrecord.CategoryFinancial}},
-			model:  "granite-guardian:2b",
+			model:  "granite3-guardian:2b",
 			clock:  estClock,
 			want: rawrecord.RedactionInfo{
 				Redacted:     true,
 				Categories:   []string{rawrecord.CategoryFinancial},
-				Classifier:   "granite-guardian:2b",
+				Classifier:   "granite3-guardian:2b",
 				ClassifiedAt: "2026-12-04T10:00:00Z",
 			},
 		},
@@ -812,7 +812,7 @@ func TestRedactBatch_CleanRecordPassesThroughUnchanged(t *testing.T) {
 	wantRedaction := rawrecord.RedactionInfo{
 		Redacted:     false,
 		Categories:   []string{},
-		Classifier:   "granite-guardian:8b",
+		Classifier:   "granite3-guardian:8b",
 		ClassifiedAt: "2026-12-04T10:00:00Z",
 	}
 	if !reflect.DeepEqual(got.Redaction, wantRedaction) {
@@ -877,7 +877,7 @@ func TestRedactBatch_MixedBatchAppliesResultsByIndex(t *testing.T) {
 		if got := out[i].Redaction.Redacted; got != want {
 			t.Errorf("out[%d].Redaction.Redacted = %v, want %v", i, got, want)
 		}
-		if got, want := out[i].Redaction.Classifier, "granite-guardian:8b"; got != want {
+		if got, want := out[i].Redaction.Classifier, "granite3-guardian:8b"; got != want {
 			t.Errorf("out[%d].Redaction.Classifier = %q, want %q", i, got, want)
 		}
 		if got, want := out[i].Redaction.ClassifiedAt, "2026-12-04T10:00:00Z"; got != want {
@@ -1541,7 +1541,7 @@ func TestRedactBatch_FakeClassifierContract(t *testing.T) {
 				// MR-FR-004: provenance on every output record, redacted or
 				// not — the default model identifier and the injected
 				// clock's RFC 3339 UTC stamp.
-				if got, want := rec.Redaction.Classifier, "granite-guardian:8b"; got != want {
+				if got, want := rec.Redaction.Classifier, "granite3-guardian:8b"; got != want {
 					t.Errorf("out[%d].Redaction.Classifier = %q, want %q", i, got, want)
 				}
 				if got := rec.Redaction.ClassifiedAt; got != contractStamp {
@@ -1732,7 +1732,7 @@ func TestRedactBatch_FakeClassifierMixedBatch(t *testing.T) {
 	// same model identifier and RFC 3339 UTC classified_at from the injected
 	// clock (MR-FR-004), and every output satisfies the record contract.
 	for i := range out {
-		if got, want := out[i].Redaction.Classifier, "granite-guardian:8b"; got != want {
+		if got, want := out[i].Redaction.Classifier, "granite3-guardian:8b"; got != want {
 			t.Errorf("out[%d].Redaction.Classifier = %q, want %q", i, got, want)
 		}
 		if got := out[i].Redaction.ClassifiedAt; got != contractStamp {
@@ -1984,7 +1984,7 @@ func TestRedactBatch_SerializedRecordContainsNoPlaintext(t *testing.T) {
 		wantRedaction := rawrecord.RedactionInfo{
 			Redacted:     true,
 			Categories:   []string{rawrecord.CategoryFinancial},
-			Classifier:   "granite-guardian:8b",
+			Classifier:   "granite3-guardian:8b",
 			ClassifiedAt: contractStamp,
 		}
 		if !reflect.DeepEqual(rec.Redaction, wantRedaction) {

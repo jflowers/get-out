@@ -97,8 +97,9 @@ func NewGuardianClassifier(guardian *ollama.Guardian) (*GuardianClassifier, erro
 // none handling: a clean verdict arrives as Sensitive false with category
 // none and is reported as Categories ["none"] — the rawrecord-canonical
 // spelling. The Sensitive verdict itself is copied verbatim in both
-// directions: the Guardian's err-on-caution fail-safe marks every message
-// sensitive with category none when its own retry is exhausted, and
+// directions: the Guardian marks a message sensitive with category none
+// when its gate question answered Yes (or twice answered neither Yes nor
+// No, its err-on-caution rule) but no category question did, and
 // MR-FR-005 requires that outcome honored as a successful classification —
 // the redactor records it as a fail-safe ["none"] redaction — so the
 // adapter MUST NOT downgrade a none-category verdict to clean; doing so
@@ -165,29 +166,37 @@ func (gc *GuardianClassifier) Classify(ctx context.Context, texts []string) ([]C
 }
 
 // classifyResultFrom translates one ollama.SensitivityResult into a
-// ClassifyResult. The Guardian is single-category, so its Category is
-// wrapped in a fresh one-element slice — never shared with another result —
-// and Sensitive is copied verbatim, preserving the err-on-caution fail-safe
-// (true with none) as a sensitive verdict (MR-FR-005). Classifier records
-// the package's default model identifier, the same value a default
-// NewRedactor stamps into output records; the Redactor's own model
-// identifier is what lands in the record's redaction block, so this field
-// is provenance for direct consumers of the adapter.
+// ClassifyResult. The Guardian may flag several categories
+// (guardian-classification FR-003); they are copied into a fresh slice —
+// never shared with another result — and Sensitive is copied verbatim,
+// preserving the err-on-caution verdict (true with none) as a sensitive
+// verdict (MR-FR-005). Classifier records the package's default model
+// identifier, the same value a default NewRedactor stamps into output
+// records; the Redactor's own model identifier is what lands in the
+// record's redaction block, so this field is provenance for direct
+// consumers of the adapter.
 //
-// Fail-closed: a category outside ValidCategories returns an error wrapping
-// the ErrInvalidCategory sentinel and naming the label truncated to
-// maxErrorCategoryBytes at a UTF-8 boundary — a classifier label, never
-// message text (MR-FR-001) — so the caller dead-letters the batch rather
-// than recording a category the record contract rejects (MR-FR-004).
+// Fail-closed: an empty category list, or a category outside
+// ValidCategories, returns an error wrapping the ErrInvalidCategory
+// sentinel, naming the label truncated to maxErrorCategoryBytes at a UTF-8
+// boundary — a classifier label, never message text (MR-FR-001) — so the
+// caller dead-letters the batch rather than recording a category the
+// record contract rejects (MR-FR-004).
 func classifyResultFrom(result ollama.SensitivityResult) (ClassifyResult, error) {
-	category := result.Category
-	if !ValidCategories[category] {
-		return ClassifyResult{}, fmt.Errorf("%w: %q", ErrInvalidCategory,
-			truncateUTF8(category, maxErrorCategoryBytes))
+	if len(result.Categories) == 0 {
+		return ClassifyResult{}, fmt.Errorf("%w: no category", ErrInvalidCategory)
+	}
+	categories := make([]string, len(result.Categories))
+	for i, category := range result.Categories {
+		if !ValidCategories[category] {
+			return ClassifyResult{}, fmt.Errorf("%w: %q", ErrInvalidCategory,
+				truncateUTF8(category, maxErrorCategoryBytes))
+		}
+		categories[i] = category
 	}
 	return ClassifyResult{
 		Sensitive:  result.Sensitive,
-		Categories: []string{category},
+		Categories: categories,
 		Classifier: defaultModel,
 	}, nil
 }

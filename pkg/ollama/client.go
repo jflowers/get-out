@@ -55,9 +55,9 @@ type Client struct {
 	model      string
 	httpClient *http.Client
 
-	// embedHTTPClient serves the embedding endpoints. It is a shallow copy
-	// of httpClient carrying a no-follow redirect policy: the embed POST
-	// body holds sanitized Slack text, and a redirect must never forward it
+	// embedHTTPClient serves the embedding and generate endpoints. It is a
+	// shallow copy of httpClient carrying a no-follow redirect policy: those
+	// POST bodies hold Slack text, and a redirect must never forward it
 	// off the configured loopback endpoint (009 spec-review iteration-3
 	// finding 1). Derived once in NewClient, after options run, so the
 	// WithHTTPClient seam is honored.
@@ -162,15 +162,25 @@ func (c *Client) noFollowClient() *http.Client {
 	return &embed
 }
 
-// Generate sends a prompt to the Ollama generate endpoint and returns
-// the model's response text. The request disables streaming and
-// requests JSON-formatted output.
+// Generate sends a fully rendered prompt to the Ollama generate endpoint in
+// raw mode — no chat template, the caller's prompt is the model input
+// verbatim — and returns the model's response text. Decoding is greedy
+// (temperature 0) with a guardianContext-token window and at most
+// guardianMaxTokens of output: the Granite Guardian classifier asks Yes/No
+// questions (guardian-classification FR-002). The request goes through the
+// no-follow client, so a redirect never forwards the Slack text in the
+// prompt off the configured endpoint.
 func (c *Client) Generate(ctx context.Context, prompt string) (string, error) {
 	reqBody := ollamaGenerateRequest{
 		Model:  c.model,
 		Prompt: prompt,
+		Raw:    true,
 		Stream: false,
-		Format: "json",
+		Options: ollamaGenerateOptions{
+			Temperature: 0,
+			NumCtx:      guardianContext,
+			NumPredict:  guardianMaxTokens,
+		},
 	}
 
 	data, err := json.Marshal(reqBody)
@@ -184,7 +194,7 @@ func (c *Client) Generate(ctx context.Context, prompt string) (string, error) {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.embedHTTPClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("ollama: generate: %w", err)
 	}
@@ -683,7 +693,7 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 // stripLatest removes a trailing ":latest" suffix from a model name
-// so that "granite-guardian:8b" matches "granite-guardian:8b:latest".
+// so that "granite3-guardian:8b" matches "granite3-guardian:8b:latest".
 func stripLatest(name string) string {
 	return strings.TrimSuffix(name, ":latest")
 }
@@ -691,11 +701,25 @@ func stripLatest(name string) string {
 // --- unexported request/response types ---
 
 type ollamaGenerateRequest struct {
-	Model  string `json:"model"`
-	Prompt string `json:"prompt"`
-	Stream bool   `json:"stream"`
-	Format string `json:"format"`
+	Model   string                `json:"model"`
+	Prompt  string                `json:"prompt"`
+	Raw     bool                  `json:"raw"`
+	Stream  bool                  `json:"stream"`
+	Options ollamaGenerateOptions `json:"options"`
 }
+
+type ollamaGenerateOptions struct {
+	Temperature float64 `json:"temperature"`
+	NumCtx      int     `json:"num_ctx"`
+	NumPredict  int     `json:"num_predict"`
+}
+
+// guardianContext is Granite Guardian 3's context length in tokens, and
+// guardianMaxTokens bounds its answer: "Yes" or "No" is one or two tokens.
+const (
+	guardianContext   = 8192
+	guardianMaxTokens = 4
+)
 
 type ollamaGenerateResponse struct {
 	Response string `json:"response"`

@@ -16,7 +16,7 @@ import (
 const DefaultOllamaEndpoint = "http://localhost:11434"
 
 // DefaultOllamaModel is the default model for sensitivity classification.
-const DefaultOllamaModel = "granite-guardian:8b"
+const DefaultOllamaModel = "granite3-guardian:8b"
 
 // DefaultCollectorSSHTarget is the default SSH tunnel target identifying
 // the lap1 host, in the form [user@]host[:port].
@@ -53,7 +53,7 @@ const DefaultBuildLockTimeout = "5s"
 
 // DefaultEmbeddingsModel is the default Ollama model for semantic-search
 // embeddings (data-model.md §3). It is deliberately a separate constant
-// from DefaultOllamaModel: the sensitivity filter (granite-guardian) and
+// from DefaultOllamaModel: the sensitivity filter (granite3-guardian) and
 // the embedding pipeline (granite-embedding) are independent opt-in
 // surfaces — research.md §4 rejects conflating them — so neither default
 // can move the other by sharing a name.
@@ -113,7 +113,7 @@ type OllamaConfig struct {
 	Endpoint string `json:"endpoint,omitempty"`
 
 	// Model is the Ollama model to use for classification.
-	// Default: "granite-guardian:8b"
+	// Default: "granite3-guardian:8b"
 	Model string `json:"model,omitempty"`
 }
 

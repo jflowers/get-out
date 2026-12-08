@@ -90,7 +90,7 @@
         "classifier": {
           "type": "string",
           "minLength": 1,
-          "description": "Identifier of the model that classified the message, for example granite-guardian:8b."
+          "description": "Identifier of the model that classified the message, for example granite3-guardian:8b."
         },
         "classified_at": {
           "type": "string",

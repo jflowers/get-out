@@ -655,7 +655,7 @@ func TestLoadSettings_WithOllamaConfig(t *testing.T) {
 		"ollama": {
 			"enabled": true,
 			"endpoint": "http://remote-host:11434",
-			"model": "granite-guardian:2b"
+			"model": "granite3-guardian:2b"
 		}
 	}`
 	if err := os.WriteFile(path, []byte(data), 0644); err != nil {
@@ -676,8 +676,8 @@ func TestLoadSettings_WithOllamaConfig(t *testing.T) {
 	if s.Ollama.Endpoint != "http://remote-host:11434" {
 		t.Errorf("Ollama.Endpoint = %q, want http://remote-host:11434", s.Ollama.Endpoint)
 	}
-	if s.Ollama.Model != "granite-guardian:2b" {
-		t.Errorf("Ollama.Model = %q, want granite-guardian:2b", s.Ollama.Model)
+	if s.Ollama.Model != "granite3-guardian:2b" {
+		t.Errorf("Ollama.Model = %q, want granite3-guardian:2b", s.Ollama.Model)
 	}
 }
 
@@ -759,7 +759,7 @@ func TestSettings_MarshalOllamaPresent(t *testing.T) {
 		Ollama: &OllamaConfig{
 			Enabled:  true,
 			Endpoint: "http://localhost:11434",
-			Model:    "granite-guardian:8b",
+			Model:    "granite3-guardian:8b",
 		},
 	}
 
@@ -1235,7 +1235,7 @@ func TestLoadSettings_CollectorWithOllama(t *testing.T) {
 		"ollama": {
 			"enabled": true,
 			"endpoint": "http://localhost:11434",
-			"model": "granite-guardian:8b"
+			"model": "granite3-guardian:8b"
 		},
 		"collector": {"ingestEndpoint": "https://lap1.example.com/ingest"}
 	}`
@@ -1256,8 +1256,8 @@ func TestLoadSettings_CollectorWithOllama(t *testing.T) {
 	if s.Ollama.Endpoint != "http://localhost:11434" {
 		t.Errorf("Ollama.Endpoint = %q, want http://localhost:11434", s.Ollama.Endpoint)
 	}
-	if s.Ollama.Model != "granite-guardian:8b" {
-		t.Errorf("Ollama.Model = %q, want granite-guardian:8b", s.Ollama.Model)
+	if s.Ollama.Model != "granite3-guardian:8b" {
+		t.Errorf("Ollama.Model = %q, want granite3-guardian:8b", s.Ollama.Model)
 	}
 	if s.Collector == nil {
 		t.Fatal("Collector = nil, want non-nil")
