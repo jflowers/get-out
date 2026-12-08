@@ -361,7 +361,7 @@ func seedFixtureMessages(t *testing.T, s *Store) {
 	parent.Redaction = rawrecord.RedactionInfo{
 		Redacted:     true,
 		Categories:   []string{"hr", "legal"},
-		Classifier:   "granite-guardian:8b",
+		Classifier:   "granite3-guardian:8b",
 		ClassifiedAt: "2026-04-06T10:00:31Z",
 	}
 	parentTS := fixtureThreadParentTS

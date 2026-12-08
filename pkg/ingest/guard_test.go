@@ -163,7 +163,7 @@ func TestHandleBatch_GuardAndSchemaEdgeCases(t *testing.T) {
 		rec, wire := guardedRecord(t, rawrecord.RedactionInfo{
 			Redacted:     true,
 			Categories:   []string{"legal"},
-			Classifier:   "granite-guardian:8b",
+			Classifier:   "granite3-guardian:8b",
 			ClassifiedAt: "2026-12-03T10:00:00Z",
 		})
 		if err := rawrecord.ValidateBytes(wire); err != nil {

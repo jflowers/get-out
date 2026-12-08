@@ -127,9 +127,9 @@ SSH tunnel.
 - **SSH key access to the archive host** — `collect` opens its tunnel by
   spawning `ssh -N -L` non-interactively, so the key must work without a
   password prompt.
-- **Ollama serving the Granite Guardian model** — required only when the
-  `ollama` section of `settings.json` enables redaction; see
-  `config/settings.json.example`.
+- **Ollama serving the Granite Guardian model** (`ollama pull
+  granite3-guardian:8b`) — required only when the `ollama` section of
+  `settings.json` enables redaction; see `config/settings.json.example`.
 
 **Initialize the role:**
 
@@ -388,7 +388,7 @@ Application-wide settings:
     "ollama": {
         "enabled": true,
         "endpoint": "http://localhost:11434",
-        "model": "granite-guardian:8b"
+        "model": "granite3-guardian:8b"
     },
     "collector": {
         "ingestEndpoint": "https://lap1.example.com/ingest",
@@ -1067,6 +1067,8 @@ Each JSONL line is one raw `MessageRecord` (message, thread reply, edit revision
 ### Sensitivity Filtering (removed in #19 — `sensitivity.go` deleted with markdown layer; reintroduced in #22 with JSONL enrichment)
 
 > Sensitivity filtering returned in #22 as redaction-before-push: when the `ollama` section of `settings.json` enables it, `collect` classifies every record through Granite Guardian (via Ollama) and redacts sensitive text before the record leaves the collector host — see [Collect Messages](#collect-messages).
+>
+> Classification uses Granite Guardian's own protocol: each message (split into 8 KiB pieces when longer) is asked one Yes/No question against a combined definition of workplace sensitivity (HR matters, compensation, legal matters, health, terminations about specific people; non-public financials), and a flagged message is asked once per category (`hr`, `financial`, `legal`, `health`, `termination`) to record which apply. Expect about 3 s per message on an Apple M1 with `granite3-guardian:8b` (about 8 s for a flagged one), so a large first backfill takes days; steady-state collection is unaffected. An Ollama failure aborts the push (exit 6) rather than guessing a verdict.
 
 
 

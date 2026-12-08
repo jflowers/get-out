@@ -6324,7 +6324,7 @@ func TestCollect_RecordContract_ContentSHA256HashesPreRedactionCanonicalJSON(t *
 			info: rawrecord.RedactionInfo{
 				Redacted:     true,
 				Categories:   []string{rawrecord.CategoryLegal},
-				Classifier:   "granite-guardian:8b",
+				Classifier:   "granite3-guardian:8b",
 				ClassifiedAt: "2026-12-04T12:00:00Z",
 			},
 			strippedRaw: stripped,

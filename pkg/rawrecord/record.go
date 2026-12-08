@@ -74,7 +74,7 @@ type RedactionInfo struct {
 	Categories []string `json:"categories"`
 
 	// Classifier is the identifier of the model that classified the
-	// message, for example "granite-guardian:8b".
+	// message, for example "granite3-guardian:8b".
 	Classifier string `json:"classifier"`
 
 	// ClassifiedAt is the RFC 3339 timestamp at which the message was

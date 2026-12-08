@@ -4,7 +4,7 @@
     "ollama": {
         "enabled": true,
         "endpoint": "http://localhost:11434",
-        "model": "granite-guardian:8b"
+        "model": "granite3-guardian:8b"
     },
     "collector": {
         "ingestEndpoint": "https://lap1.example.com/ingest",
