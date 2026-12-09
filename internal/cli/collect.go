@@ -64,8 +64,9 @@ Exit codes (FR-015):
 
 // CS-007 deviation (see plan.md's known-deviation note): the --full and
 // --conversation flag state, the ssh binary path, and the tunnel readiness
-// timeout are package-level variables rather than injected options, so
-// tests MUST isolate them via resetCollectFlags. collectSSHPath exists so
+// timeout (plus the test-only emitter seam) are package-level variables
+// rather than injected options, so tests MUST isolate them via
+// resetCollectFlags. collectSSHPath exists so
 // E2E tests can substitute a stub binary and the spawn path never execs a
 // real ssh; collectTunnelReadyTimeout exists so the interrupted-push E2E
 // test can shorten the spawn-fail wait below the production 5s.
@@ -74,6 +75,11 @@ var (
 	collectConversation       string
 	collectSSHPath            = "ssh"
 	collectTunnelReadyTimeout = 5 * time.Second
+	// collectEmitterOverride is a test-only seam (collect-push-required
+	// FR-004): nil in production, set only from _test.go files to run
+	// collectRun against a local emitter without a push configuration.
+	// When nil, collectRun requires collector.ingestEndpoint.
+	collectEmitterOverride func(cfgDir string) (collector.RecordEmitter, error)
 )
 
 func init() {
@@ -162,10 +168,22 @@ func collectRun(ctx context.Context, out, errW io.Writer, cfgDir string, wire co
 
 	// Load settings for ingestEndpoint/sshTarget validation (FR-017). The
 	// single load also feeds the redaction seam below, so settings.json is
-	// read exactly once per run.
-	pushCfg, settingsRes, hasPush, err := loadPushConfig(cfgDir)
-	if err != nil {
-		return &ExitError{Code: ExitConfigScope, Err: err}
+	// read exactly once per run. An unconfigured collector.ingestEndpoint
+	// is refused here, before any Slack, tunnel, or checkpoint work
+	// (collect-push-required FR-001/FR-002): there is no local fallback,
+	// because a run that cannot push cannot classify-then-push either
+	// (constitution VIII), and advancing collector-state.json without a
+	// delivery would make later pushes skip those messages. Only a test
+	// that injects collectEmitterOverride skips the push configuration.
+	var (
+		pushCfg     *pushConfig
+		settingsRes *config.LoadResult
+	)
+	if collectEmitterOverride == nil {
+		pushCfg, settingsRes, err = loadPushConfig(cfgDir)
+		if err != nil {
+			return &ExitError{Code: ExitConfigScope, Err: err}
+		}
 	}
 
 	client, err := wire(ctx)
@@ -180,7 +198,13 @@ func collectRun(ctx context.Context, out, errW io.Writer, cfgDir string, wire co
 		tunnelCleanup func()
 		emitter       collector.RecordEmitter
 	)
-	if hasPush {
+	if collectEmitterOverride != nil {
+		e, err := collectEmitterOverride(cfgDir)
+		if err != nil {
+			return &ExitError{Code: ExitConfigScope, Err: fmt.Errorf("collect: %w", err)}
+		}
+		emitter = e
+	} else {
 		// Tunnel ensure (FR-007/FR-008).
 		mgr, err := newTunnelManager(pushCfg)
 		if err != nil {
@@ -217,14 +241,6 @@ func collectRun(ctx context.Context, out, errW io.Writer, cfgDir string, wire co
 			return &ExitError{Code: ExitConfigScope, Err: fmt.Errorf("collect: redaction: %w", err)}
 		}
 		emitter = newPushingEmitter(pusher, redactor)
-	} else {
-		// T012: M1's only durable artifact when ingest is configured is state; raw/ is retired (FR-019).
-		// This fallback remains only for tests / pre-v2 without collector.ingestEndpoint.
-		e, err := newRawTreeEmitter(cfgDir)
-		if err != nil {
-			return &ExitError{Code: ExitConfigScope, Err: fmt.Errorf("collect: %w", err)}
-		}
-		emitter = e
 	}
 
 	c, err := collector.New(collector.Options{
@@ -264,24 +280,26 @@ const defaultIngestPort = "8765"
 // ride alongside the derived config so collectRun can thread them to the
 // redaction seam (newSettingsRedactor) without loading the same file a
 // second time; they are nil on every error return.
-func loadPushConfig(cfgDir string) (*pushConfig, *config.LoadResult, bool, error) {
+//
+// A missing collector section or an empty collector.ingestEndpoint is an
+// error (collect-push-required FR-001): collect has no local-write path, so
+// a host that has not been configured as a collector must be told how to
+// become one rather than collect into nowhere.
+func loadPushConfig(cfgDir string) (*pushConfig, *config.LoadResult, error) {
 	// Resolve settings path: <cfgDir>/settings.json or default dir.
 	settingsPath := filepath.Join(resolveConfigDir(cfgDir), "settings.json")
 	res, err := config.LoadSettings(settingsPath)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("collect: loading settings: %w", err)
+		return nil, nil, fmt.Errorf("collect: loading settings: %w", err)
 	}
 	cc := res.Settings.Collector
-	if cc == nil {
-		return nil, res, false, nil
-	}
-	if cc.IngestEndpoint == "" {
-		return nil, nil, false, fmt.Errorf("collect: collector.ingestEndpoint is not configured: set it in %s", settingsPath)
+	if cc == nil || cc.IngestEndpoint == "" {
+		return nil, nil, fmt.Errorf("collect: collector.ingestEndpoint is not configured in %s: run `get-out init --role collector` to configure this host as a collector (collect never writes Slack records locally)", settingsPath)
 	}
 	// Derive local/remote addrs from IngestEndpoint URL.
 	u, err := url.Parse(cc.IngestEndpoint)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("collect: invalid ingestEndpoint %q: %w", cc.IngestEndpoint, err)
+		return nil, nil, fmt.Errorf("collect: invalid ingestEndpoint %q: %w", cc.IngestEndpoint, err)
 	}
 	hostPort := u.Host
 	if !strings.Contains(hostPort, ":") {
@@ -294,7 +312,7 @@ func loadPushConfig(cfgDir string) (*pushConfig, *config.LoadResult, bool, error
 	// timeout instead of a config rejection.
 	port := portFromHostPort(hostPort)
 	if port == "" {
-		return nil, nil, false, fmt.Errorf("collect: collector.ingestEndpoint %q has an empty port: specify one or drop the trailing colon", cc.IngestEndpoint)
+		return nil, nil, fmt.Errorf("collect: collector.ingestEndpoint %q has an empty port: specify one or drop the trailing colon", cc.IngestEndpoint)
 	}
 	// Use loopback for both ends.
 	localAddr := "127.0.0.1:" + port
@@ -319,7 +337,7 @@ func loadPushConfig(cfgDir string) (*pushConfig, *config.LoadResult, bool, error
 		SSHTarget:      sshTarget,
 		LocalAddr:      localAddr,
 		RemoteAddr:     remoteAddr,
-	}, res, true, nil
+	}, res, nil
 }
 
 func resolveConfigDir(cfgDir string) string {
@@ -448,92 +466,6 @@ func (p *pushingEmitter) Emit(ctx context.Context, r *rawrecord.MessageRecord) e
 	_, err := p.pusher.PostBatch(ctx, rawBatch)
 	if err != nil {
 		return fmt.Errorf("transport: push failed: %w", err)
-	}
-	return nil
-}
-
-// rawTreeEmitter is the legacy local RecordEmitter (retired per FR-019, T012).
-// When collector.ingestEndpoint is configured (M1 → lap1), the durable artifact
-// on M1 is only collector-state.json (0600, ack-gated); records land on lap1's
-// raw/ tree via POST /ingest. This fallback remains only for tests / pre-v2
-// configurations where no ingest is configured.
-type rawTreeEmitter struct {
-	root string
-}
-
-var _ collector.RecordEmitter = (*rawTreeEmitter)(nil)
-
-func newRawTreeEmitter(configDir string) (*rawTreeEmitter, error) {
-	dir := configDir
-	if dir == "" {
-		dir = config.DefaultConfigDir()
-	}
-	if hasTraversalSegments(dir) {
-		return nil, fmt.Errorf(`config dir %q contains ".." traversal segments`, dir)
-	}
-	return &rawTreeEmitter{root: filepath.Clean(dir)}, nil
-}
-
-func (e *rawTreeEmitter) Emit(ctx context.Context, r *rawrecord.MessageRecord) error {
-	if r == nil {
-		return errors.New("collect: emitting record: record is nil")
-	}
-	rel, err := rawrecord.RecordPath(r)
-	if err != nil {
-		return fmt.Errorf("collect: deriving the record's day-file path: %w", err)
-	}
-	path := filepath.Join(e.root, rel)
-	if err := rejectSymlinkComponents(e.root, path); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), rawrecord.DirPerm); err != nil {
-		return fmt.Errorf("collect: creating the day-file directory for %s: %w", rel, err)
-	}
-	line, err := json.Marshal(r)
-	if err != nil {
-		return fmt.Errorf("collect: encoding the record for %s: %w", rel, err)
-	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, rawrecord.FilePerm)
-	if err != nil {
-		return fmt.Errorf("collect: opening day file %s: %w", path, err)
-	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		f.Close()
-		return fmt.Errorf("collect: appending the record to %s: %w", path, err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("collect: closing day file %s: %w", path, err)
-	}
-	return nil
-}
-
-// rejectSymlinkComponents reports an error when any component of path below
-// root is a symbolic link. MkdirAll and OpenFile both follow symlinks, so
-// without this walk a link planted anywhere inside the raw tree — an
-// intermediate team or day directory, or the day file itself — would redirect
-// the emitter's appends outside the config root (SC-004). Components that do
-// not exist yet are fine: they are created by the caller after this check.
-// The config root itself is deliberately not checked: a user who points
-// --config at a symlinked directory chose that root, exactly as the state
-// store's constructor allows.
-func rejectSymlinkComponents(root, path string) error {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return fmt.Errorf("collect: resolving %s against the raw tree root: %w", path, err)
-	}
-	if rel == "." {
-		return nil
-	}
-	cur := root
-	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
-		cur = filepath.Join(cur, seg)
-		info, statErr := os.Lstat(cur)
-		if statErr != nil {
-			continue
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("collect: %s is a symbolic link: the raw tree must stay inside the config root", cur)
-		}
 	}
 	return nil
 }

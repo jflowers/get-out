@@ -406,7 +406,7 @@ Application-wide settings:
 - `slackWorkspaceUrl`: Slack URL to open when Chrome launches (default: `https://app.slack.com`). Must be `https` and a `*.slack.com` domain. Use your workspace URL (e.g., `https://mycompany.slack.com`) to land directly in your workspace.
 - `logLevel`: Logging verbosity (`DEBUG`, `INFO`, `WARN`, `ERROR`)
 - `ollama` (optional): Sensitivity filtering config — `enabled`, `endpoint`, `model`. See `config/settings.json.example`.
-- `collector` (optional, M1): Collector role settings — `ingestEndpoint` (HTTPS URL), `sshTarget` (`[user@]host[:port]`), `stateDir` (resume directory). When absent the collector role is inert. See `config/settings.json.example`.
+- `collector` (optional, M1): Collector role settings — `ingestEndpoint` (HTTPS URL), `sshTarget` (`[user@]host[:port]`), `stateDir` (resume directory). When absent the collector role is inert and `get-out collect` refuses to run (exit 3). See `config/settings.json.example`.
 - `server` (optional, lap1): Server role settings — `dataDir` (contains `raw/` and `slack.db`; `ingest`, `build`, and `serve` all resolve it, each overridable by flag — see the resolution chains under each command), `ingestBind` (loopback-only `127.0.0.1:8765`, the ingest bind), `mcpAccessConfig` (MCP access config path). When absent the server role is inert. See `config/settings.json.example`.
 - `build` (optional): Database rebuild settings — `debounceInterval` (default `"30s"`, minimum `1s`) and `lockTimeout` (default `"5s"`, must be positive). See `config/settings.json.example`.
 - `embeddings` (optional): Semantic search settings — `enabled` (default `false`), `model` (default `granite-embedding:30m`), `endpoint` (default `http://localhost:11434`, loopback-only), `dimensions` (default `384`), `batchSize` (default `16`). When `enabled` is `true`, `build.lockTimeout` must be at least `60s`. See `config/settings.json.example`.
@@ -952,7 +952,7 @@ get-out collect --conversation C04KFBJTDJR
 get-out collect --full --conversation C04KFBJTDJR
 ```
 
-Each pass loads scope, extracts Slack credentials from the Chrome session (`setup-browser` must have run first), streams history pages and inline thread replies (FR-003) with `oldest` bound from `collector-state.json`, classifies through Granite Guardian and redacts sensitive text (FR-004), opens or reuses an SSH local forward to lap1 (`collector.sshTarget`, `collector.ingestEndpoint` from `settings.json`), POSTs batches to the ingest receiver, and advances the checkpoint atomically only after the ingest acks (FR-009/FR-010). When `collector.ingestEndpoint` is configured, M1's only durable artifact is `collector-state.json`; records live durably on lap1 after ack (raw/ tree on M1 retired, FR-019). When the endpoint is absent (tests / pre-v2), the legacy raw/ tree path is used. A re-run with no new activity emits no records and leaves the checkpoint byte-equal.
+Each pass loads scope, extracts Slack credentials from the Chrome session (`setup-browser` must have run first), streams history pages and inline thread replies (FR-003) with `oldest` bound from `collector-state.json`, classifies through Granite Guardian and redacts sensitive text (FR-004), opens or reuses an SSH local forward to lap1 (`collector.sshTarget`, `collector.ingestEndpoint` from `settings.json`), POSTs batches to the ingest receiver, and advances the checkpoint atomically only after the ingest acks (FR-009/FR-010). M1's only durable artifact is `collector-state.json`; records live durably on lap1 after ack — `collect` never writes Slack records to the collector's local disk. When `collector.ingestEndpoint` is not configured (no `collector` section, as in a v1 `settings.json`, or an empty endpoint), `collect` refuses to run: it exits 3 before any Slack, tunnel, or checkpoint work, naming the settings path and the remedy `get-out init --role collector`. A re-run with no new activity emits no records and leaves the checkpoint byte-equal.
 
 Example output:
 
@@ -970,7 +970,7 @@ Exit codes (FR-015, stable for launchd alerting):
 |------|---------|
 | 0 | Success or empty no-new-data |
 | 2 | Bad flags or unknown `--conversation` ID |
-| 3 | Missing scope, corrupt state, or unconfigured `collector.ingestEndpoint` |
+| 3 | Missing scope, corrupt state, or unconfigured `collector.ingestEndpoint` (run `get-out init --role collector`) |
 | 4 | Slack auth / session expired |
 | 5 | Lap1/transport unreachable (tunnel or ingest 5xx/413) |
 | 6 | Ollama/classifier down |
@@ -1059,7 +1059,7 @@ Combined, `--full --conversation <id>` re-streams exactly that one conversation 
 
 ## Output Structure
 
-When `collector.ingestEndpoint` is configured (M1 → lap1), the only durable artifact on M1 is `<configDir>/collector-state.json` (0600, atomic rename); records are POSTed as bare JSON arrays to `https://lap1/ingest` over the SSH forward and land durably on lap1 as `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` (0600 files, 0700 dirs, O_APPEND+fsync, per-file lock). A re-run with no new data POSTs nothing and leaves state byte-equal; an interrupted POST leaves state unadvanced for the affected conversations (FR-009/FR-010), so resume replays without loss and the ingest dedups by `DedupKey` without duplicates. When `collector.ingestEndpoint` is absent (tests/pre-v2), the legacy `<configDir>/raw/...` path is used as a test-only fallback.
+The only durable artifact on M1 is `<configDir>/collector-state.json` (0600, atomic rename); records are POSTed as bare JSON arrays to `https://lap1/ingest` over the SSH forward and land durably on lap1 as `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` (0600 files, 0700 dirs, O_APPEND+fsync, per-file lock). A re-run with no new data POSTs nothing and leaves state byte-equal; an interrupted POST leaves state unadvanced for the affected conversations (FR-009/FR-010), so resume replays without loss and the ingest dedups by `DedupKey` without duplicates. `collect` requires `collector.ingestEndpoint` and has no local fallback.
 
 Each JSONL line is one raw `MessageRecord` (message, thread reply, edit revision, or deletion tombstone) with a content hash for deduplication; the ingest receipts are `accepted/duplicate/rejected` per #24, and Docs export remains removed.
 

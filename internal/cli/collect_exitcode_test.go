@@ -506,11 +506,11 @@ func TestCollectExitCode_ClassifierErrorWithTransportNeedleStillExitsSix(t *test
 // exits 3 (ExitConfigScope), distinct from partial success's 7, with the
 // total failure named and no state written. The earlier
 // EveryConversationFailed test pins the failure surfacing; this test pins
-// the code. The config directory deliberately carries no settings.json:
-// the run falls back to the raw-tree emitter, which never runs because
-// both walks fail before emitting.
+// the code. The test injects the raw-tree emitter (no push stack), which
+// never runs because both walks fail before emitting.
 func TestCollectExitCode_AllConversationsFailedExitsThree(t *testing.T) {
 	resetCollectFlags(t)
+	useRawTreeEmitter(t)
 
 	dir := t.TempDir()
 	writeConversationsFile(t, dir,
@@ -545,8 +545,13 @@ func TestCollectExitCode_AllConversationsFailedExitsThree(t *testing.T) {
 // ingestEndpoint, or an endpoint with plain http to a non-loopback host —
 // fails the run with exit 3 (ExitConfigScope) before any Slack or tunnel
 // work: the client wiring seam is never invoked and no state file is
-// written. Both cases are table-driven because they exercise the same
-// loadPushConfig failure boundary.
+// written. The cases are table-driven because they exercise the same
+// loadPushConfig failure boundary. The absent-section, missing-file, and
+// empty-endpoint rows pin collect-push-required FR-001/FR-002: a host that
+// was never configured as a collector (a v1 settings.json under a launchd
+// job) is refused with the `get-out init --role collector` remedy instead
+// of collecting unredacted records into a local raw/ tree, and the refusal
+// leaves no raw/ directory behind.
 func TestCollectExitCode_EndpointMisconfigurationFailsFastExitsThree(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -558,7 +563,24 @@ func TestCollectExitCode_EndpointMisconfigurationFailsFastExitsThree(t *testing.
 			settings: map[string]any{
 				"collector": map[string]any{"sshTarget": "lap1"},
 			},
-			wantErrSub: []string{"ingestEndpoint"},
+			wantErrSub: []string{"collector.ingestEndpoint", "get-out init --role collector", "settings.json"},
+		},
+		{
+			name: "collector section with an empty ingestEndpoint",
+			settings: map[string]any{
+				"collector": map[string]any{"ingestEndpoint": ""},
+			},
+			wantErrSub: []string{"collector.ingestEndpoint", "get-out init --role collector", "settings.json"},
+		},
+		{
+			name:       "v1 settings with no collector section",
+			settings:   map[string]any{"slackWorkspaceUrl": "https://acme.slack.com"},
+			wantErrSub: []string{"collector.ingestEndpoint", "get-out init --role collector", "settings.json"},
+		},
+		{
+			name:       "no settings file at all",
+			settings:   nil,
+			wantErrSub: []string{"collector.ingestEndpoint", "get-out init --role collector", "settings.json"},
 		},
 		{
 			name: "plain-http endpoint on a non-loopback host",
@@ -576,9 +598,14 @@ func TestCollectExitCode_EndpointMisconfigurationFailsFastExitsThree(t *testing.
 			writeConversationsFile(t, dir, config.ConversationConfig{
 				ID: "C111AAAAA", Name: "c1", Type: models.ConversationTypeChannel, Export: true,
 			})
-			writeSettingsFile(t, dir, tt.settings)
+			if tt.settings != nil {
+				writeSettingsFile(t, dir, tt.settings)
+			}
 
 			fake := collector.NewFakeSlackClient()
+			fake.History["C111AAAAA"] = []*slackapi.HistoryResponse{
+				{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello c1", TS: "1712150400.000100"}}},
+			}
 			// The wire seam is instrumented inline rather than through
 			// staticWire because the assertion is about the seam itself:
 			// the endpoint validation must fail before collectRun ever
@@ -611,6 +638,9 @@ func TestCollectExitCode_EndpointMisconfigurationFailsFastExitsThree(t *testing.
 			}
 			if _, statErr := os.Stat(filepath.Join(dir, collector.StateFileName)); statErr == nil {
 				t.Error("the state file exists, want no state write for a run that failed validation")
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "raw")); statErr == nil {
+				t.Error("a raw/ tree exists, want collect to never write records locally (collect-push-required FR-003)")
 			}
 		})
 	}
@@ -681,45 +711,6 @@ func TestCollectExitCode_SSHTargetInjectionFailsFast(t *testing.T) {
 				t.Error("the state file exists, want no state write for a run that failed validation")
 			}
 		})
-	}
-}
-
-// TestCollectExitCode_AbsentCollectorSectionFallsBackToRawTreeExitsZero
-// pins the intentional contrast to FR-017 (T013, FR-019/T012): a
-// settings.json with no collector section is not misconfiguration — the
-// collector is simply unconfigured, so the run falls back to the local
-// raw-tree emitter, collects successfully, and exits clean (a nil error is
-// exit 0 by ExitCode's contract). Exit 3 belongs to a collector section
-// that cannot yield a push target, not to its absence.
-func TestCollectExitCode_AbsentCollectorSectionFallsBackToRawTreeExitsZero(t *testing.T) {
-	resetCollectFlags(t)
-
-	dir := t.TempDir()
-	writeConversationsFile(t, dir, config.ConversationConfig{
-		ID: "C111AAAAA", Name: "c1", Type: models.ConversationTypeChannel, Export: true,
-	})
-	writeSettingsFile(t, dir, map[string]any{"slackWorkspaceUrl": "https://acme.slack.com"})
-
-	fake := collector.NewFakeSlackClient()
-	fake.History["C111AAAAA"] = []*slackapi.HistoryResponse{
-		{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello c1", TS: "1712150400.000100"}}},
-	}
-	fake.Users["U111AAA11"] = &slackapi.User{ID: "U111AAA11", Updated: 100}
-
-	var out, errW bytes.Buffer
-	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil)
-	if err != nil {
-		t.Fatalf("collectRun with no collector section failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
-	}
-	// The fallback ran: the record landed in the local raw tree and the
-	// checkpoint advanced.
-	dayFile := filepath.Join(dir, "raw", "T0123ABCD", "C111AAAAA", "2024", "04", "03.jsonl")
-	if _, statErr := os.Stat(dayFile); statErr != nil {
-		t.Errorf("the raw-tree day file is missing: %v (want the fallback emitter to have written the record)", statErr)
-	}
-	state := loadCollectorState(t, dir)
-	if cp := state.Conversations["C111AAAAA"]; cp == nil || cp.LastSeenTS != "1712150400.000100" {
-		t.Errorf("C111AAAAA checkpoint = %+v, want last_seen_ts 1712150400.000100", cp)
 	}
 }
 

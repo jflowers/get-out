@@ -622,6 +622,7 @@ func TestCollectExitError_ClassifierSentinelOutranksTransportNeedle(t *testing.T
 
 func TestCollectRun_FirstRunThenIdempotentReRun(t *testing.T) {
 	resetCollectFlags(t)
+	useRawTreeEmitter(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir, config.ConversationConfig{
 		ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
@@ -817,6 +818,7 @@ func TestPushingEmitter_EmitErrorPaths(t *testing.T) {
 
 func TestCollectRun_InvalidTeamIDFailsFast(t *testing.T) {
 	resetCollectFlags(t)
+	useRawTreeEmitter(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir, config.ConversationConfig{
 		ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
@@ -857,6 +859,7 @@ func TestCollectRun_MissingScopeFailsFast(t *testing.T) {
 
 func TestCollectRun_CorruptStateFailsFastWithoutRepair(t *testing.T) {
 	resetCollectFlags(t)
+	useRawTreeEmitter(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir, config.ConversationConfig{
 		ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
@@ -891,6 +894,7 @@ func TestCollectRun_CorruptStateFailsFastWithoutRepair(t *testing.T) {
 
 func TestCollectRun_EveryConversationFailedExitsNonZero(t *testing.T) {
 	resetCollectFlags(t)
+	useRawTreeEmitter(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir,
 		config.ConversationConfig{ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true},
@@ -926,6 +930,7 @@ func TestCollectRun_EveryConversationFailedExitsNonZero(t *testing.T) {
 
 func TestCollectRun_PartialFailureExitsSeven(t *testing.T) {
 	resetCollectFlags(t)
+	useRawTreeEmitter(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir,
 		config.ConversationConfig{ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true},
@@ -971,6 +976,7 @@ func TestCollectRun_PartialFailureExitsSeven(t *testing.T) {
 
 func TestCollectRun_WireFailureFailsFastBeforeAnyRun(t *testing.T) {
 	resetCollectFlags(t)
+	useRawTreeEmitter(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir, config.ConversationConfig{
 		ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
@@ -1003,6 +1009,7 @@ func TestCollectRun_WireFailureFailsFastBeforeAnyRun(t *testing.T) {
 // work — instead of the unexpected exit a generic wiring failure takes.
 func TestCollectRun_WireAuthFailureExitsAuth(t *testing.T) {
 	resetCollectFlags(t)
+	useRawTreeEmitter(t)
 	dir := t.TempDir()
 	writeConversationsFile(t, dir, config.ConversationConfig{
 		ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,

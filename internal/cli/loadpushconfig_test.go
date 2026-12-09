@@ -19,20 +19,18 @@ import (
 // tunnel's loopback bind, so the remote host never appears in it — a
 // missing port defaults to 8765, an explicitly empty port is rejected as a
 // config error instead of surfacing later as a tunnel timeout, an omitted
-// sshTarget lands on the config default, an absent collector section
-// leaves push unconfigured (hasPush false), and a settings file that
-// cannot parse fails the load itself before any derivation.
+// sshTarget lands on the config default, an absent collector section or
+// an empty ingestEndpoint is refused with the `get-out init --role
+// collector` remedy (collect-push-required FR-001), and a settings file
+// that cannot parse fails the load itself before any derivation.
 func TestLoadPushConfig_Derivation(t *testing.T) {
 	tests := []struct {
 		name string
 		// settings writes the config directory's settings.json; the
 		// derivation runs against whatever it lays down.
 		settings func(t *testing.T, dir string)
-		// want is the full derived pushConfig on success; nil with
-		// wantHas false when push is unconfigured.
+		// want is the full derived pushConfig on success.
 		want *pushConfig
-		// wantHas is the hasPush return.
-		wantHas bool
 		// wantErrSub, when non-empty, must appear in the rejection.
 		wantErrSub string
 		// wantAbsent, when non-empty, must NOT appear in the derived
@@ -55,7 +53,6 @@ func TestLoadPushConfig_Derivation(t *testing.T) {
 				LocalAddr:      "127.0.0.1:9443",
 				RemoteAddr:     "127.0.0.1:9443",
 			},
-			wantHas:    true,
 			wantAbsent: "lap1.example.com",
 		},
 		{
@@ -74,7 +71,6 @@ func TestLoadPushConfig_Derivation(t *testing.T) {
 				LocalAddr:      "127.0.0.1:8765",
 				RemoteAddr:     "127.0.0.1:8765",
 			},
-			wantHas: true,
 		},
 		{
 			name: "portless endpoint defaults to 8765",
@@ -92,7 +88,6 @@ func TestLoadPushConfig_Derivation(t *testing.T) {
 				LocalAddr:      "127.0.0.1:8765",
 				RemoteAddr:     "127.0.0.1:8765",
 			},
-			wantHas: true,
 		},
 		{
 			name: "omitted sshTarget lands on the config default",
@@ -109,7 +104,6 @@ func TestLoadPushConfig_Derivation(t *testing.T) {
 				LocalAddr:      "127.0.0.1:9443",
 				RemoteAddr:     "127.0.0.1:9443",
 			},
-			wantHas: true,
 		},
 		{
 			name: "query string is preserved on the push target",
@@ -127,7 +121,6 @@ func TestLoadPushConfig_Derivation(t *testing.T) {
 				LocalAddr:      "127.0.0.1:9443",
 				RemoteAddr:     "127.0.0.1:9443",
 			},
-			wantHas: true,
 		},
 		{
 			name: "trailing-colon endpoint is rejected for its empty port",
@@ -151,13 +144,18 @@ func TestLoadPushConfig_Derivation(t *testing.T) {
 			wantErrSub: "loading settings",
 		},
 		{
-			name: "absent collector section leaves push unconfigured",
+			name: "absent collector section is refused with the init remedy",
 			settings: func(t *testing.T, dir string) {
 				writeSettingsFile(t, dir, map[string]any{
 					"slackWorkspaceUrl": "https://app.slack.com",
 				})
 			},
-			wantHas: false,
+			wantErrSub: "get-out init --role collector",
+		},
+		{
+			name:       "missing settings file is refused with the init remedy",
+			settings:   func(t *testing.T, dir string) {},
+			wantErrSub: "collector.ingestEndpoint is not configured",
 		},
 	}
 	for _, tt := range tests {
@@ -165,7 +163,7 @@ func TestLoadPushConfig_Derivation(t *testing.T) {
 			dir := t.TempDir()
 			tt.settings(t, dir)
 
-			cfg, _, hasPush, err := loadPushConfig(dir)
+			cfg, res, err := loadPushConfig(dir)
 			if tt.wantErrSub != "" {
 				if err == nil {
 					t.Fatalf("loadPushConfig() = nil error, want a rejection containing %q", tt.wantErrSub)
@@ -173,8 +171,8 @@ func TestLoadPushConfig_Derivation(t *testing.T) {
 				if !strings.Contains(err.Error(), tt.wantErrSub) {
 					t.Errorf("loadPushConfig() error = %v, want it to contain %q", err, tt.wantErrSub)
 				}
-				if hasPush {
-					t.Error("loadPushConfig() reported hasPush true alongside an error, want false")
+				if res != nil {
+					t.Error("loadPushConfig() returned settings alongside an error, want nil")
 				}
 				if cfg != nil {
 					t.Errorf("loadPushConfig() cfg = %+v alongside an error, want nil", cfg)
@@ -183,15 +181,6 @@ func TestLoadPushConfig_Derivation(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("loadPushConfig() failed: %v", err)
-			}
-			if hasPush != tt.wantHas {
-				t.Fatalf("loadPushConfig() hasPush = %v, want %v", hasPush, tt.wantHas)
-			}
-			if !tt.wantHas {
-				if cfg != nil {
-					t.Errorf("loadPushConfig() cfg = %+v with hasPush false, want nil", cfg)
-				}
-				return
 			}
 			if *cfg != *tt.want {
 				t.Errorf("loadPushConfig() = %+v, want %+v", *cfg, *tt.want)

@@ -579,6 +579,13 @@ exit status, not log content.
   debt with an explicit removal criterion: delete
   `rawTreeEmitter` when the v2 archive reader lands
   (the local-raw reading path it exists to serve).
+  *Superseded in part by
+  `openspec/changes/collect-refuses-without-ingest-endpoint`
+  (collect-push-required FR-001/FR-003): an absent
+  `collector` section is refused like an empty endpoint,
+  and `rawTreeEmitter` now lives only in `_test.go`
+  files — no production path writes a local `raw/`
+  tree.*
 
 - **FR-020**: The system MUST treat all record content as
   untrusted data on every boundary — Slack JSON, raw
