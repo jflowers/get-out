@@ -46,11 +46,13 @@ func resetCollectFlags(t *testing.T) {
 	collectConversation = ""
 	collectSSHPath = "ssh"
 	collectTunnelReadyTimeout = 5 * time.Second
+	collectEmitterOverride = nil
 	t.Cleanup(func() {
 		collectFull = false
 		collectConversation = ""
 		collectSSHPath = "ssh"
 		collectTunnelReadyTimeout = 5 * time.Second
+		collectEmitterOverride = nil
 	})
 }
 
