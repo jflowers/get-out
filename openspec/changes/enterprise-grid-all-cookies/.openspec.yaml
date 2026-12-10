@@ -1,0 +1,5 @@
+kind: change
+name: enterprise-grid-all-cookies
+created: "2026-12-10"
+status: implementing
+issue: "https://github.com/jflowers/get-out/issues/196"

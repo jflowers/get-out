@@ -720,7 +720,7 @@ func TestCheckTokenValid_AuthOK(t *testing.T) {
 	var gotToken, gotCookie string
 	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
 		targets: []chrome.TargetInfo{slackTabTarget()},
-		creds:   &chrome.SlackCredentials{Token: "xoxc-token-secret", Cookie: "d-cookie-secret", TeamID: "T000", TeamDomain: "get-out"},
+		creds:   &chrome.SlackCredentials{Token: "xoxc-token-secret", Cookie: "d-cookie-secret", CookieHeader: "d=d-cookie-secret; b=other", TeamID: "T000", TeamDomain: "get-out"},
 	}})
 	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
 		gotToken, gotCookie = token, cookie
@@ -736,7 +736,7 @@ func TestCheckTokenValid_AuthOK(t *testing.T) {
 	}
 	// The extracted credentials must cross into the validate seam unmodified
 	// — doctor tests the exact credentials collect would use.
-	if gotToken != "xoxc-token-secret" || gotCookie != "d-cookie-secret" {
+	if gotToken != "xoxc-token-secret" || gotCookie != "d=d-cookie-secret; b=other" {
 		t.Errorf("seam received token=%q cookie=%q; want the extracted credentials handed through unmodified", gotToken, gotCookie)
 	}
 	out := buf.String()
@@ -784,7 +784,7 @@ func TestCheckTokenValid_NoSlackTabSkippedNotFailed(t *testing.T) {
 func TestCheckTokenValid_AuthErrorFailsWithHint(t *testing.T) {
 	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
 		targets: []chrome.TargetInfo{slackTabTarget()},
-		creds:   &chrome.SlackCredentials{Token: "xoxc-token-secret", Cookie: "d-cookie-secret"},
+		creds:   &chrome.SlackCredentials{Token: "xoxc-token-secret", Cookie: "d-cookie-secret", CookieHeader: "d=d-cookie-secret"},
 	}})
 	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
 		return nil, errors.New("authentication error: invalid_auth")
@@ -2082,7 +2082,7 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			// SSH host, or ingest receiver.
 			withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
 				targets: []chrome.TargetInfo{slackTabTarget()},
-				creds:   &chrome.SlackCredentials{Token: tokenValue, Cookie: cookieValue, TeamID: "T000", TeamDomain: "get-out"},
+				creds:   &chrome.SlackCredentials{Token: tokenValue, Cookie: cookieValue, CookieHeader: "d=" + cookieValue, TeamID: "T000", TeamDomain: "get-out"},
 			}})
 			withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
 				return &slackapi.AuthTestResponse{OK: true, Team: "get-out", User: "op"}, nil
@@ -2794,7 +2794,7 @@ func TestRunDoctorDualRoleExitIndependence(t *testing.T) {
 
 	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
 		targets: []chrome.TargetInfo{slackTabTarget()},
-		creds:   &chrome.SlackCredentials{Token: tokenValue, Cookie: cookieValue, TeamID: "T000", TeamDomain: "get-out"},
+		creds:   &chrome.SlackCredentials{Token: tokenValue, Cookie: cookieValue, CookieHeader: "d=" + cookieValue, TeamID: "T000", TeamDomain: "get-out"},
 	}})
 	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
 		return &slackapi.AuthTestResponse{OK: true, Team: "get-out", User: "op"}, nil

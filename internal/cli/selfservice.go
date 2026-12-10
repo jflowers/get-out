@@ -2195,7 +2195,7 @@ func (d *doctor) checkTokenValid(port int) {
 		return
 	}
 
-	auth, err := slackValidateAuth(ctx, creds.Token, creds.Cookie)
+	auth, err := slackValidateAuth(ctx, creds.Token, creds.CookieHeader)
 	if err != nil {
 		d.fail("Slack token: not valid — " + err.Error())
 		d.hint("Run: get-out setup-browser")
@@ -2918,7 +2918,7 @@ func runSetupBrowser(cmd *cobra.Command, args []string) error {
 						pass("Credentials extracted")
 						fmt.Println(dimStyle.Render(fmt.Sprintf("    Token:  %s", safePreview(extracted.Token))))
 						fmt.Println(dimStyle.Render(fmt.Sprintf("    Cookie: %s", safePreview(extracted.Cookie))))
-						creds = &extractedCreds{token: extracted.Token, cookie: extracted.Cookie}
+						creds = &extractedCreds{token: extracted.Token, cookie: extracted.Cookie, cookieHeader: extracted.CookieHeader}
 					}
 				}
 			}
@@ -2931,7 +2931,7 @@ func runSetupBrowser(cmd *cobra.Command, args []string) error {
 		fmt.Println(dimStyle.Render("Skipped"))
 	} else {
 		ec := creds.(*extractedCreds)
-		slackClient := slackapi.NewBrowserClient(ec.token, ec.cookie)
+		slackClient := slackapi.NewBrowserClient(ec.token, ec.cookieHeader)
 		ctx5, cancel5 := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel5()
 		auth, err := slackClient.ValidateAuth(ctx5)
@@ -2967,8 +2967,9 @@ func runSetupBrowser(cmd *cobra.Command, args []string) error {
 
 // extractedCreds holds credentials extracted from the browser.
 type extractedCreds struct {
-	token  string
-	cookie string
+	token        string
+	cookie       string // d-cookie value (for display)
+	cookieHeader string // all slack.com cookies (for API requests)
 }
 
 func (e *extractedCreds) GetToken() string { return e.token }
