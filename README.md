@@ -129,7 +129,8 @@ SSH tunnel.
   password prompt.
 - **Ollama serving the Granite Guardian model** (`ollama pull
   granite3-guardian:8b`) — required on the collector: `collect` refuses to
-  run (exit 3) unless `settings.json` has `"ollama": {"enabled": true}`; see
+  run (exit 3) unless `settings.json` has `"ollama": {"enabled": true}`.
+  `init --role collector` writes that section for you; see
   `config/settings.json.example`.
 
 **Initialize the role:**
@@ -144,8 +145,10 @@ get-out init --role collector \
 when the URL omits one — must match the port the archive's ingest receiver
 binds, and its path is the ingest path. `--ssh-target` takes an
 `[user@]host[:port]` target and defaults to `lap1`. Interactive `init`
-prompts for the same fields; non-interactive use requires `--role`. See
-[Initialize Configuration](#1-initialize-configuration) for every flag.
+prompts for the same fields; non-interactive use requires `--role`. It also
+enables the `ollama` section (default endpoint and model when the section is
+absent; a disabled section is switched on and keeps its endpoint and model).
+See [Initialize Configuration](#1-initialize-configuration) for every flag.
 
 **Verify with [`get-out doctor`](#health-checks-get-out-doctor):**
 
@@ -156,8 +159,9 @@ get-out doctor
 With a `collector` section in `settings.json`, the collector suite runs:
 Chrome debug port reachable, Slack tab open, Slack token valid (via the
 `setup-browser` credential path), Ollama reachable with the model present
-(only when `ollama.enabled` is true), SSH reach to `collector.sshTarget`
-(default `lap1`), and ingest health at the endpoint's `/healthz`.
+(a failure when `ollama.enabled` is not true, because `collect` would
+refuse), SSH reach to `collector.sshTarget` (default `lap1`), and ingest
+health at the endpoint's `/healthz` (a failure when no endpoint is set).
 
 **Run collection:**
 
@@ -324,7 +328,7 @@ Run `init` to scaffold the config directory (`~/.get-out/`) and pick this host's
 get-out init
 ```
 
-The wizard asks **which role this host fills — `collector` or `server`** (a host can hold both by running `init` once per role), then prompts for that role's fields seeded with current values. Ctrl-C aborts with no write. This also migrates any existing `~/.config/get-out/` files.
+The wizard asks **which role this host fills — `collector` or `server`** (a host can hold both by running `init` once per role), then prompts for that role's fields seeded with current values. The collector role also enables the `ollama` section, which `collect` requires. Ctrl-C aborts with no write. This also migrates any existing `~/.config/get-out/` files.
 
 Non-interactive use requires `--role` when stdin is not a TTY (`get-out init --role collector|server`); every field is also flag-settable, and validation reuses `pkg/config`'s rules — `collector.ingestEndpoint` must be HTTPS with no userinfo, `collector.sshTarget` must match the `[user@]host[:port]` allow-list, `server.ingestBind` must be loopback-only, and no path field may contain `..` segments:
 
@@ -921,7 +925,7 @@ On subsequent runs, Chrome reuses the dedicated profile so you're already signed
 
 `doctor` is role-aware: it always runs the baseline checks (config dir, conversations.json, people.json, collector-state health, and hygiene warnings such as a plaintext `slackBotToken` or orphaned v1 Drive files), then runs the suite for each role configured in `settings.json`.
 
-**Collector suite (6 checks)** — Chrome debug port reachable, Slack tab open, Slack token valid (via the `setup-browser` credential path), Ollama reachable with the model present (only when `ollama.enabled` is true), SSH reach to `collector.sshTarget` (default `lap1`), and ingest health at the endpoint's `/healthz`.
+**Collector suite (6 checks)** — Chrome debug port reachable, Slack tab open, Slack token valid (via the `setup-browser` credential path), Ollama reachable with the model present (a failure when `ollama.enabled` is not true, because `collect` would refuse), SSH reach to `collector.sshTarget` (default `lap1`), and ingest health at the endpoint's `/healthz` (a failure when no `collector.ingestEndpoint` is set).
 
 **Server suite (4 checks)** — data dir present and writable, ingest listening on `server.ingestBind`, `slack.db` present and fresh (mtime within 24h), and MCP config parseable when configured.
 

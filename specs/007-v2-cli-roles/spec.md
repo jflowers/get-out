@@ -469,6 +469,13 @@ deterministically.
   `ollama.enabled == true`. When the filter is not enabled,
   the command MUST NOT check Ollama reachability or model
   presence.
+  *Amended by
+  `openspec/changes/collect-refuses-without-ingest-endpoint`
+  (collect-push-required FR-009/FR-010): on a collector,
+  a disabled or absent `ollama` section is reported as a
+  failure (still without probing), and an empty
+  `collector.ingestEndpoint` fails rather than warns,
+  because `collect` refuses to run in both cases.*
 
 - **FR-011**: `doctor` MUST exit 0 when all checks pass or
   only warnings exist, and MUST exit 1 when any check fails.
