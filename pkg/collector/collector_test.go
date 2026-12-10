@@ -6805,3 +6805,48 @@ func TestCollect_BoundedMemory_FiftyThousandMessagesPeakHeapUnderBudget(t *testi
 		)
 	}
 }
+
+// ---------- WireSlackClient seam tests ----------
+
+// TestNewBrowserSlackClient_PutsCookieHeaderOnTheWire pins the field choice
+// at the wiring seam: the client must carry the full multi-pair
+// CookieHeader, never the display-only Cookie. A regression to
+// creds.Cookie sends a header with no d= pair to Slack and breaks every
+// collect run on an Enterprise Grid workspace (#196). WireSlackClient's
+// success path needs a live CDP session, so the package-level seam —
+// mirroring internal/cli's withSlackValidateAuth — is the unit boundary:
+// build a client through it, drive one request at a stub server, and
+// assert the header that actually reaches the wire.
+func TestNewBrowserSlackClient_PutsCookieHeaderOnTheWire(t *testing.T) {
+	const wantCookie = "d=d-cookie-secret; b=abc123"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Cookie"); got != wantCookie {
+			t.Errorf("client sent Cookie = %q, want the full multi-pair header %q", got, wantCookie)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"ok":      true,
+			"url":     "https://get-out.slack.com/",
+			"team":    "get-out",
+			"user":    "op",
+			"team_id": "T000",
+			"user_id": "U000",
+		})
+	}))
+	defer server.Close()
+
+	creds := &chrome.SlackCredentials{
+		Token:        "xoxc-token-secret",
+		Cookie:       "d-cookie-secret", // display-only: must never reach the wire
+		CookieHeader: wantCookie,        // full header: what the API needs (#196)
+		TeamID:       "T000",
+	}
+	client := newBrowserSlackClient(creds,
+		slackapi.WithBaseURL(server.URL),
+		slackapi.WithHTTPClient(server.Client()),
+		slackapi.WithRateLimiter(slackapi.NoOpRateLimiter()),
+	)
+	if _, err := client.ValidateAuth(context.Background()); err != nil {
+		t.Fatalf("ValidateAuth() = %v, want success against the stub server", err)
+	}
+}
