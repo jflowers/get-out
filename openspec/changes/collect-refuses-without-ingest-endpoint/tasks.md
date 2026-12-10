@@ -46,13 +46,26 @@
   becomes a refusal test; `newSettingsRedactor` table
   expects the error for absent/disabled rows.
 
-## 5. Docs
+## 5. Init and doctor agree with collect
+
+- [x] 5.1 `mergeSettings` (collector role) enables
+  `ollama` — new section with defaults when absent,
+  `enabled: true` with endpoint/model kept when disabled,
+  untouched when enabled; `printProvisionedSettings`
+  echoes the `ollama.*` values (FR-008).
+- [x] 5.2 Doctor collector suite fails when `ollama` is
+  absent or disabled, with the init remedy (FR-009).
+- [x] 5.3 Doctor ingest check fails on an empty
+  `collector.ingestEndpoint` (FR-010).
+- [x] 5.4 Init and doctor tests updated.
+
+## 6. Docs
 
 - [x] 4.1 README: drop the "tests / pre-v2" fallback
   sentences; exit code 3 row names the remedy.
 - [x] 4.2 AGENTS.md Recent Changes entry.
 
-## 6. Verify
+## 7. Verify
 
 - [x] 5.1 `go build -v ./...`, `go vet ./...`,
   `go test -race -v -count=1 -coverprofile=coverage.out ./...`.
