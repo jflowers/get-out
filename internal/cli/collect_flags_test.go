@@ -147,7 +147,7 @@ func TestCollectFlags_FullRestreamRefetchesFromOldestAndHoldsCheckpoint(t *testi
 	// Run one — first run: no stored checkpoint, so the walk fetches with
 	// an empty oldest bound and emits both messages.
 	var out, errW bytes.Buffer
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("first run failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
 	}
 	if strings.Contains(out.String(), fullNotice) {
@@ -169,7 +169,7 @@ func TestCollectFlags_FullRestreamRefetchesFromOldestAndHoldsCheckpoint(t *testi
 	fake.History["C111AAAAA"] = append(fake.History["C111AAAAA"], &slackapi.HistoryResponse{OK: true})
 	out.Reset()
 	errW.Reset()
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("incremental re-run failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
 	}
 	if !strings.Contains(out.String(), "collect: C111AAAAA — 1 pages, 0 messages (no new data)") {
@@ -191,7 +191,7 @@ func TestCollectFlags_FullRestreamRefetchesFromOldestAndHoldsCheckpoint(t *testi
 	collectFull = true
 	out.Reset()
 	errW.Reset()
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("--full re-run failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
 	}
 
@@ -292,7 +292,7 @@ func TestCollectFlags_ConversationRestrictsRunToThatConversation(t *testing.T) {
 
 	collectConversation = "C222BBBBB"
 	var out, errW bytes.Buffer
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("--conversation run failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
 	}
 
@@ -385,7 +385,7 @@ func TestCollectFlags_UnknownConversationFailsFastWithExitTwo(t *testing.T) {
 
 	collectConversation = "C999ZZZZ9" // not in scope
 	var out, errW bytes.Buffer
-	err := collectRun(context.Background(), &out, &errW, dir, wire, nil)
+	err := collectRun(context.Background(), &out, &errW, dir, wire, cleanRedactor())
 	if err == nil {
 		t.Fatal("collectRun with an unknown --conversation ID exited clean, want the invalid-args failure")
 	}
@@ -472,7 +472,7 @@ func TestCollectFlags_FullAndConversationComposeRestreamOneFromOldest(t *testing
 	// Run one — plain run over the whole scope: both conversations
 	// collect, ack, and checkpoint.
 	var out, errW bytes.Buffer
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("first run failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
 	}
 	state := loadCollectorState(t, dir)
@@ -500,7 +500,7 @@ func TestCollectFlags_FullAndConversationComposeRestreamOneFromOldest(t *testing
 	collectConversation = "C111AAAAA"
 	out.Reset()
 	errW.Reset()
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("--full --conversation run failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
 	}
 

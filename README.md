@@ -128,8 +128,9 @@ SSH tunnel.
   spawning `ssh -N -L` non-interactively, so the key must work without a
   password prompt.
 - **Ollama serving the Granite Guardian model** (`ollama pull
-  granite3-guardian:8b`) — required only when the `ollama` section of
-  `settings.json` enables redaction; see `config/settings.json.example`.
+  granite3-guardian:8b`) — required on the collector: `collect` refuses to
+  run (exit 3) unless `settings.json` has `"ollama": {"enabled": true}`; see
+  `config/settings.json.example`.
 
 **Initialize the role:**
 
@@ -405,7 +406,7 @@ Application-wide settings:
 **Fields:**
 - `slackWorkspaceUrl`: Slack URL to open when Chrome launches (default: `https://app.slack.com`). Must be `https` and a `*.slack.com` domain. Use your workspace URL (e.g., `https://mycompany.slack.com`) to land directly in your workspace.
 - `logLevel`: Logging verbosity (`DEBUG`, `INFO`, `WARN`, `ERROR`)
-- `ollama` (optional): Sensitivity filtering config — `enabled`, `endpoint`, `model`. See `config/settings.json.example`.
+- `ollama` (required on the collector): Granite Guardian classification config — `enabled`, `endpoint`, `model`. `collect` refuses to run unless `enabled` is true. See `config/settings.json.example`.
 - `collector` (optional, M1): Collector role settings — `ingestEndpoint` (HTTPS URL), `sshTarget` (`[user@]host[:port]`), `stateDir` (resume directory). When absent the collector role is inert and `get-out collect` refuses to run (exit 3). See `config/settings.json.example`.
 - `server` (optional, lap1): Server role settings — `dataDir` (contains `raw/` and `slack.db`; `ingest`, `build`, and `serve` all resolve it, each overridable by flag — see the resolution chains under each command), `ingestBind` (loopback-only `127.0.0.1:8765`, the ingest bind), `mcpAccessConfig` (MCP access config path). When absent the server role is inert. See `config/settings.json.example`.
 - `build` (optional): Database rebuild settings — `debounceInterval` (default `"30s"`, minimum `1s`) and `lockTimeout` (default `"5s"`, must be positive). See `config/settings.json.example`.
@@ -970,7 +971,7 @@ Exit codes (FR-015, stable for launchd alerting):
 |------|---------|
 | 0 | Success or empty no-new-data |
 | 2 | Bad flags or unknown `--conversation` ID |
-| 3 | Missing scope, corrupt state, or unconfigured `collector.ingestEndpoint` (run `get-out init --role collector`) |
+| 3 | Missing scope, corrupt state, unconfigured `collector.ingestEndpoint` (run `get-out init --role collector`), or `ollama.enabled` not true |
 | 4 | Slack auth / session expired |
 | 5 | Lap1/transport unreachable (tunnel or ingest 5xx/413) |
 | 6 | Ollama/classifier down |
@@ -1066,7 +1067,7 @@ Each JSONL line is one raw `MessageRecord` (message, thread reply, edit revision
 
 ### Sensitivity Filtering (removed in #19 — `sensitivity.go` deleted with markdown layer; reintroduced in #22 with JSONL enrichment)
 
-> Sensitivity filtering returned in #22 as redaction-before-push: when the `ollama` section of `settings.json` enables it, `collect` classifies every record through Granite Guardian (via Ollama) and redacts sensitive text before the record leaves the collector host — see [Collect Messages](#collect-messages).
+> Sensitivity filtering returned in #22 as redaction-before-push: `collect` classifies every record through Granite Guardian (via Ollama) and redacts sensitive text before the record leaves the collector host — see [Collect Messages](#collect-messages).
 >
 > Classification uses Granite Guardian's own protocol: each message (split into 8 KiB pieces when longer) is asked one Yes/No question against a combined definition of workplace sensitivity (HR matters, compensation, legal matters, health, terminations about specific people; non-public financials), and a flagged message is asked once per category (`hr`, `financial`, `legal`, `health`, `termination`) to record which apply. Expect about 3 s per message on an Apple M1 with `granite3-guardian:8b` (about 8 s for a flagged one), so a large first backfill takes days; steady-state collection is unaffected. An Ollama failure aborts the push (exit 6) rather than guessing a verdict.
 
@@ -1181,7 +1182,7 @@ bot-token field.
 3. Extracts Slack credentials from the Chrome session (`xoxc` token + `d` cookie)
 4. Streams each conversation's history forward from its `last_seen_ts`, fetching thread replies inline
 5. Refreshes user profiles (full state-tracked set) and emits a snapshot only when a user's `updated` advances
-6. Redacts each record (Granite Guardian classification when the `ollama` section is enabled), POSTs it to the ingest endpoint over the SSH local forward, and advances the checkpoint atomically only after the ingest ack
+6. Redacts each record (Granite Guardian classification; `collect` refuses to run without an enabled `ollama` section), POSTs it to the ingest endpoint over the SSH local forward, and advances the checkpoint atomically only after the ingest ack
 
 ## Security Notes
 
