@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/chromedp/cdproto/network"
 )
 
 // ---------------------------------------------------------------------------
@@ -465,5 +467,105 @@ func TestFindSlackTarget_IgnoresNonPageTargets(t *testing.T) {
 	}
 	if target != nil {
 		t.Error("expected nil target on error")
+	}
+}
+
+// ---------- formatSlackCookies contract tests ----------
+
+// TestFormatSlackCookies pins the cookie-header contract behind the
+// Enterprise Grid fix (#196) with table-driven coverage: multi-cookie join
+// order, %3D decoding, the decode-error fallback, non-slack.com filtering,
+// the exact missing-d error, the empty jar, and d appearing after other
+// cookies. TestSlackCredentials_Fields checks struct assignment only; this
+// is the behavior table that guards the header build ExtractCredentials
+// hands to the API client.
+func TestFormatSlackCookies(t *testing.T) {
+	tests := []struct {
+		name       string
+		cookies    []*network.Cookie
+		wantD      string
+		wantHeader string
+		wantErr    string // "" expects success
+	}{
+		{
+			name: "join order preserved for multiple slack.com cookies",
+			cookies: []*network.Cookie{
+				{Name: "d", Value: "v1", Domain: ".slack.com"},
+				{Name: "d-s", Value: "a%20b", Domain: ".slack.com"},
+				{Name: "b", Value: "v2", Domain: ".slack.com"},
+			},
+			wantD:      "v1",
+			wantHeader: "d=v1; d-s=a b; b=v2",
+		},
+		{
+			name: "d appearing after other cookies is still captured",
+			cookies: []*network.Cookie{
+				{Name: "b", Value: "v2", Domain: ".slack.com"},
+				{Name: "d", Value: "v1", Domain: ".slack.com"},
+			},
+			wantD:      "v1",
+			wantHeader: "b=v2; d=v1",
+		},
+		{
+			name: "percent-encoded values are decoded for the Cookie header",
+			cookies: []*network.Cookie{
+				{Name: "d", Value: "xoxd-abc%3Ddef", Domain: ".slack.com"},
+			},
+			wantD:      "xoxd-abc=def",
+			wantHeader: "d=xoxd-abc=def",
+		},
+		{
+			name: "undecodable value falls back to the raw string",
+			cookies: []*network.Cookie{
+				{Name: "d", Value: "v1", Domain: ".slack.com"},
+				{Name: "b", Value: "bad%zz", Domain: ".slack.com"},
+			},
+			wantD:      "v1",
+			wantHeader: "d=v1; b=bad%zz",
+		},
+		{
+			name: "non-slack.com cookies are filtered out",
+			cookies: []*network.Cookie{
+				{Name: "d", Value: "v1", Domain: ".slack.com"},
+				{Name: "sessionid", Value: "x", Domain: "accounts.example.com"},
+				{Name: "other", Value: "y", Domain: "docs.google.com"},
+			},
+			wantD:      "v1",
+			wantHeader: "d=v1",
+		},
+		{
+			name:    "jar without a d cookie returns the exact error",
+			cookies: []*network.Cookie{{Name: "b", Value: "v2", Domain: ".slack.com"}},
+			wantErr: "no 'd' cookie found for slack.com",
+		},
+		{
+			name:    "empty jar returns the exact error",
+			cookies: nil,
+			wantErr: "no 'd' cookie found for slack.com",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotD, gotHeader, err := formatSlackCookies(tt.cookies)
+			if tt.wantErr != "" {
+				if err == nil {
+					t.Fatalf("formatSlackCookies() error = nil, want %q", tt.wantErr)
+				}
+				if err.Error() != tt.wantErr {
+					t.Errorf("formatSlackCookies() error = %q, want %q", err.Error(), tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("formatSlackCookies() error = %v, want nil", err)
+			}
+			if gotD != tt.wantD {
+				t.Errorf("dCookie = %q, want %q", gotD, tt.wantD)
+			}
+			if gotHeader != tt.wantHeader {
+				t.Errorf("cookieHeader = %q, want %q", gotHeader, tt.wantHeader)
+			}
+		})
 	}
 }

@@ -119,6 +119,20 @@ func (s *Session) extractSlackCookies(ctx context.Context) (dCookie string, cook
 		return "", "", fmt.Errorf("failed to get cookies: %w", err)
 	}
 
+	return formatSlackCookies(cookies)
+}
+
+// formatSlackCookies formats a CDP cookie jar for Slack API requests.
+// It keeps only slack.com cookies, URL-decodes CDP's percent-encoded values
+// (%3D for =) for the HTTP Cookie header, joins them as "name=value; ...",
+// and returns the decoded d-cookie value separately for display/logging.
+// The d cookie is required: an error is returned when the jar holds no
+// slack.com d cookie (#196, FR-002, FR-005).
+//
+// The pure-function split keeps the chromedp I/O stub thin and puts the
+// formatting contract where a table-driven test can pin it (PR #197
+// review).
+func formatSlackCookies(cookies []*network.Cookie) (dCookie string, cookieHeader string, err error) {
 	// Collect all slack.com cookies into a cookie header. CDP returns
 	// URL-encoded values (%3D for =); decode them for the HTTP Cookie
 	// header, which expects decoded values.
