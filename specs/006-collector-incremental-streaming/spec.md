@@ -456,6 +456,11 @@ collector backs off and then resumes and completes.
   metadata handling MUST follow #22 semantics;
   records with unredacted content MUST NOT leave the
   collector when redaction is configured.
+  *Superseded on the CLI push path by
+  `openspec/changes/collect-refuses-without-ingest-endpoint`
+  (collect-push-required FR-005): `get-out collect`
+  refuses to run when redaction is not configured, so
+  no record leaves the collector unclassified.*
 
 - **FR-012**: The collector MUST maintain
   per-conversation state in a single JSON file at

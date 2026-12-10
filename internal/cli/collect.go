@@ -113,12 +113,12 @@ func wireBrowserClient(ctx context.Context) (collectClient, error) {
 // collectRedactorFunc is the redaction wiring seam (T005): it resolves the
 // redaction pipeline from the run's loaded settings — settings.json is
 // read once by loadPushConfig and threaded here, so the file is never
-// loaded twice per run. A nil *redact.Redactor means redaction is
-// unconfigured — records pass unredacted with the collector's
-// unconfigured provenance (FR-011) — and a non-nil one makes the pushing
-// emitter classify and redact each record immediately before its batch-of-1
-// POST (FR-004). An error means the settings exist but cannot yield a
-// working redaction pipeline. A nil factory selects the production
+// loaded twice per run. The returned redactor makes the pushing emitter
+// classify and redact each record immediately before its batch-of-1 POST
+// (FR-004). An error — errRedactionUnconfigured when the ollama section is
+// absent or not enabled — refuses the run with exit 3, and so does a nil
+// redactor with a nil error (collect-push-required FR-005/FR-006): there is
+// no unredacted pass-through. A nil factory selects the production
 // settings-driven wiring (newSettingsRedactor); internal/cli tests inject a
 // factory that builds redact.NewRedactor over a fake Classifier, mirroring
 // the collectWireFunc seam's test pattern.
@@ -127,9 +127,8 @@ type collectRedactorFunc func(settings *config.LoadResult) (*redact.Redactor, er
 // collectRun orchestrates one `get-out collect` invocation.
 func collectRun(ctx context.Context, out, errW io.Writer, cfgDir string, wire collectWireFunc, redactorFor collectRedactorFunc) error {
 	// A nil redaction factory selects the production settings-driven wiring
-	// — the same default runCollect passes explicitly — so tests that do
-	// not exercise redaction pass nil and keep today's behavior for a
-	// settings.json without an enabled ollama section.
+	// — the same default runCollect passes explicitly — which refuses a
+	// settings.json without an enabled ollama section (FR-005).
 	if redactorFor == nil {
 		redactorFor = newSettingsRedactor
 	}
@@ -179,10 +178,28 @@ func collectRun(ctx context.Context, out, errW io.Writer, cfgDir string, wire co
 		pushCfg     *pushConfig
 		settingsRes *config.LoadResult
 	)
+	var redactor *redact.Redactor
 	if collectEmitterOverride == nil {
 		pushCfg, settingsRes, err = loadPushConfig(cfgDir)
 		if err != nil {
 			return &ExitError{Code: ExitConfigScope, Err: err}
+		}
+		// Resolve the redaction pipeline before any Slack or tunnel work
+		// (collect-push-required FR-005/FR-006): every pushed record must
+		// be classified by Granite Guardian first (constitution VIII), so
+		// an unconfigured classifier is a refusal, never a pass-through.
+		// A factory that returns neither a redactor nor an error is
+		// unconfigured too.
+		redactor, err = redactorFor(settingsRes)
+		if err == nil && redactor == nil {
+			err = errRedactionUnconfigured
+		}
+		if err != nil {
+			settingsPath := filepath.Join(resolveConfigDir(cfgDir), "settings.json")
+			if errors.Is(err, errRedactionUnconfigured) {
+				return &ExitError{Code: ExitConfigScope, Err: fmt.Errorf("collect: redaction: %w in %s: collect classifies every message with Granite Guardian before it leaves this host; add \"ollama\": {\"enabled\": true} to settings.json, then run `get-out doctor`", err, settingsPath)}
+			}
+			return &ExitError{Code: ExitConfigScope, Err: fmt.Errorf("collect: redaction: %w", err)}
 		}
 	}
 
@@ -227,19 +244,14 @@ func collectRun(ctx context.Context, out, errW io.Writer, cfgDir string, wire co
 			return &ExitError{Code: ExitTransport, Err: fmt.Errorf("collect: transport: %w", err)}
 		}
 		// T005: wire redaction. FR-004 classifies and redacts each record
-		// immediately before its batch-of-1 POST, so the redactor belongs to
-		// the pushing emitter: pushingEmitter.Emit runs RedactBatch, then
-		// POSTs, and wraps classification failures in the classifier-down
-		// sentinel so FR-005's per-record fail-closed surfaces as exit 6
-		// with the failed record's POST withheld. A nil redactor — the ollama
-		// section absent or not enabled — leaves records unredacted per
-		// FR-011's nil-Redactor semantics. The collector's own per-message
-		// Redactor seam stays nil: in the 007 design redaction belongs to the
-		// push boundary, not the collector.
-		redactor, err := redactorFor(settingsRes)
-		if err != nil {
-			return &ExitError{Code: ExitConfigScope, Err: fmt.Errorf("collect: redaction: %w", err)}
-		}
+		// immediately before its batch-of-1 POST, so the redactor (resolved
+		// above, never nil here) belongs to the pushing emitter:
+		// pushingEmitter.Emit runs RedactBatch, then POSTs, and wraps
+		// classification failures in the classifier-down sentinel so
+		// FR-005's per-record fail-closed surfaces as exit 6 with the failed
+		// record's POST withheld. The collector's own per-message Redactor
+		// seam stays nil: in the 007 design redaction belongs to the push
+		// boundary, not the collector.
 		emitter = newPushingEmitter(pusher, redactor)
 	}
 
@@ -401,8 +413,9 @@ func effectiveOllamaConfig(oc *config.OllamaConfig) (endpoint, model string) {
 // non-nil, which collectRun guarantees by failing on the load first) and
 // builds the production classification chain — ollama client →
 // Guardian → redact.GuardianClassifier adapter → redact.Redactor. When the
-// section is absent or not enabled it returns a nil Redactor, so records
-// pass unredacted exactly as before redaction was wired (FR-011).
+// section is absent or not enabled it returns errRedactionUnconfigured, so
+// collect refuses to run rather than push unclassified records
+// (collect-push-required FR-005, superseding specs/006 FR-011 here).
 //
 // Endpoint and model resolve through effectiveOllamaConfig, substituting
 // config.DefaultOllamaEndpoint and config.DefaultOllamaModel when the
@@ -414,7 +427,7 @@ func effectiveOllamaConfig(oc *config.OllamaConfig) (endpoint, model string) {
 func newSettingsRedactor(settings *config.LoadResult) (*redact.Redactor, error) {
 	oc := settings.Settings.Ollama
 	if oc == nil || !oc.Enabled {
-		return nil, nil
+		return nil, errRedactionUnconfigured
 	}
 	endpoint, model := effectiveOllamaConfig(oc)
 	classifier, err := redact.NewGuardianClassifier(ollama.NewGuardian(ollama.NewClient(endpoint, model)))
@@ -427,6 +440,10 @@ func newSettingsRedactor(settings *config.LoadResult) (*redact.Redactor, error) 
 	}
 	return redactor, nil
 }
+
+// errRedactionUnconfigured reports that settings.json has no enabled ollama
+// section, so no classifier can run (collect-push-required FR-005).
+var errRedactionUnconfigured = errors.New("ollama.enabled is not true")
 
 // pushingEmitter POSTs records via pusher with ack-gated semantics.
 // For FR-009 correctness, Emit POSTs immediately so collector's checkpoint
@@ -446,15 +463,17 @@ func (p *pushingEmitter) Emit(ctx context.Context, r *rawrecord.MessageRecord) e
 	if r == nil {
 		return errors.New("collect: emitting record: record is nil")
 	}
-	batch := []*rawrecord.MessageRecord{r}
-	var toPost []*rawrecord.MessageRecord = batch
-	if p.redactor != nil {
-		redacted, err := p.redactor.RedactBatch(ctx, batch)
-		if err != nil {
-			return fmt.Errorf("%w: %v", errClassifierDown, err)
-		}
-		toPost = redacted
+	// Fail closed (collect-push-required FR-007): with no redactor there
+	// is no classification, and an unclassified record never leaves the
+	// collector (constitution VIII).
+	if p.redactor == nil {
+		return fmt.Errorf("%w: no redactor configured, refusing to push an unclassified record", errClassifierDown)
 	}
+	redacted, err := p.redactor.RedactBatch(ctx, []*rawrecord.MessageRecord{r})
+	if err != nil {
+		return fmt.Errorf("%w: %v", errClassifierDown, err)
+	}
+	toPost := redacted
 	rawBatch := make([]json.RawMessage, 0, len(toPost))
 	for _, rec := range toPost {
 		b, err := json.Marshal(rec)
@@ -463,8 +482,7 @@ func (p *pushingEmitter) Emit(ctx context.Context, r *rawrecord.MessageRecord) e
 		}
 		rawBatch = append(rawBatch, b)
 	}
-	_, err := p.pusher.PostBatch(ctx, rawBatch)
-	if err != nil {
+	if _, err := p.pusher.PostBatch(ctx, rawBatch); err != nil {
 		return fmt.Errorf("transport: push failed: %w", err)
 	}
 	return nil

@@ -1,10 +1,11 @@
 <!--
   Requirement-numbering allocation (convention pack MP-014):
-  capability `collect-push-required`: FR-001 through FR-004 in this
-  change; FR-005 and above reserved.
+  capability `collect-push-required`: FR-001 through FR-007 in this
+  change; FR-008 and above reserved.
   FR-001 Refuse Without Ingest Endpoint; FR-002 Refusal Before Side
   Effects; FR-003 No Local Raw Tree In Production; FR-004 Test-Only
-  Emitter Seam.
+  Emitter Seam; FR-005 Refuse Without Classifier; FR-006 Classifier
+  Refusal Before Side Effects; FR-007 Pushing Emitter Fails Closed.
 -->
 
 ## ADDED Requirements
@@ -83,3 +84,62 @@ configuration MUST be required per FR-001.
   section
 - **THEN** the run uses the injected emitter, and
   resetting the seam restores the FR-001 refusal
+
+### Requirement: Refuse Without Classifier
+
+**ID: collect-push-required-FR-005**
+
+`get-out collect` MUST refuse to run when the redaction
+pipeline is not configured — `settings.json` has no
+`ollama` section, or its `ollama.enabled` is not `true` —
+and MUST NOT push any record that Granite Guardian has not
+classified. The refusal MUST exit 3 (`ExitConfigScope`)
+and its error MUST name the settings path and the remedy
+(`"ollama": {"enabled": true}`, then `get-out doctor`).
+This supersedes specs/006 FR-011's nil-Redactor
+pass-through on the CLI push path; `pkg/collector`'s own
+nil-Redactor seam is unchanged (collect never sets it).
+
+#### Scenario: ingest configured, ollama absent
+- **GIVEN** a valid `collector.ingestEndpoint` and no
+  `ollama` section
+- **WHEN** `get-out collect` runs
+- **THEN** it exits 3 naming `ollama.enabled` and the
+  settings path, and the ingest receiver receives nothing
+
+#### Scenario: ollama present but disabled
+- **GIVEN** `"ollama": {"enabled": false}`
+- **WHEN** `get-out collect` runs
+- **THEN** it exits 3 with the same error
+
+### Requirement: Classifier Refusal Before Side Effects
+
+**ID: collect-push-required-FR-006**
+
+The FR-005 refusal MUST happen before Slack credential
+extraction, tunnel setup, and any read or write of
+`collector-state.json`. A redaction factory that returns
+neither a redactor nor an error MUST be treated as
+unconfigured, not as pass-through.
+
+#### Scenario: nothing is consumed
+- **GIVEN** a valid endpoint and no `ollama` section
+- **WHEN** `get-out collect` runs
+- **THEN** the Slack client is never wired, no tunnel is
+  opened, and no `collector-state.json` exists afterwards
+
+### Requirement: Pushing Emitter Fails Closed
+
+**ID: collect-push-required-FR-007**
+
+The pushing emitter MUST refuse to POST when it holds no
+redactor, returning an error classified as a classifier
+failure (exit 6), so no code path can push an
+unclassified record even if the CLI check is bypassed.
+
+#### Scenario: emitter built without a redactor
+- **GIVEN** a pushing emitter constructed with a nil
+  redactor
+- **WHEN** it emits a record
+- **THEN** it returns a classifier-failure error and makes
+  no POST

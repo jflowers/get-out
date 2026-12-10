@@ -782,17 +782,19 @@ func TestRawTreeEmitter_EmitErrorPaths(t *testing.T) {
 	})
 }
 
-// TestPushingEmitter_EmitErrorPaths pins the pushing emitter's two
-// pre-POST defensive branches (review iteration 3): a nil record is
-// rejected before any classification or POST, and a record whose Raw
-// payload cannot marshal fails the encode before any POST — surfacing as
-// the encode error, never as a transport error or a silent success.
+// TestPushingEmitter_EmitErrorPaths pins the pushing emitter's pre-POST
+// defensive branches (review iteration 3): a nil record is rejected before
+// any classification or POST; an emitter holding no redactor fails closed
+// with a classifier-failure error (exit 6) instead of pushing an
+// unclassified record (collect-push-required FR-007); and a record whose
+// Raw payload cannot marshal is refused before any POST — never as a
+// transport error or a silent success.
 func TestPushingEmitter_EmitErrorPaths(t *testing.T) {
 	pusher, err := push.New(push.Options{IngestURL: "http://127.0.0.1:1/ingest"})
 	if err != nil {
 		t.Fatalf("building the pusher: %v", err)
 	}
-	em := newPushingEmitter(pusher, nil)
+	em := newPushingEmitter(pusher, newCleanRedactor(t))
 
 	t.Run("nil record is rejected before any POST", func(t *testing.T) {
 		err := em.Emit(context.Background(), nil)
@@ -803,15 +805,31 @@ func TestPushingEmitter_EmitErrorPaths(t *testing.T) {
 			t.Errorf("Emit(nil record) error = %v, want the nil-record rejection named", err)
 		}
 	})
-	t.Run("unmarshalable record fails the encode before any POST", func(t *testing.T) {
+	t.Run("nil redactor fails closed before any POST", func(t *testing.T) {
+		bare := newPushingEmitter(pusher, nil)
+		err := bare.Emit(context.Background(), fixtureRecord("T0123ABCD", "C123ABC45", "1712150400.000100"))
+		if err == nil {
+			t.Fatal("Emit with no redactor = nil error, want the fail-closed refusal")
+		}
+		if !IsClassifierError(err) {
+			t.Errorf("Emit with no redactor error = %v, want a classifier failure (exit 6)", err)
+		}
+		if strings.Contains(err.Error(), "transport") {
+			t.Errorf("Emit with no redactor error = %v, want no POST attempted", err)
+		}
+	})
+	t.Run("unmarshalable record is refused before any POST", func(t *testing.T) {
+		// The redactor validates each output record, so an invalid Raw
+		// payload is refused at redaction — before the encode step and
+		// before any POST — never as a transport error or a silent success.
 		record := fixtureRecord("T0123ABCD", "C123ABC45", "1712150400.000100")
 		record.Raw = json.RawMessage(`{invalid`) // json.Marshal validates RawMessage
 		err := em.Emit(context.Background(), record)
 		if err == nil {
-			t.Fatal("Emit with an unmarshalable raw object = nil error, want the encoding failure")
+			t.Fatal("Emit with an unmarshalable raw object = nil error, want a refusal")
 		}
-		if !strings.Contains(err.Error(), "encoding record for push") {
-			t.Errorf("error = %v, want the encoding step named (never a POST or a silent success)", err)
+		if strings.Contains(err.Error(), "transport") {
+			t.Errorf("error = %v, want the record refused before any POST", err)
 		}
 	})
 }

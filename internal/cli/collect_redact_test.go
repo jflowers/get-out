@@ -134,6 +134,26 @@ func redactorOver(fake *fakeRedactClassifier) collectRedactorFunc {
 	}
 }
 
+// cleanRedactor is the redaction factory tests inject when they push
+// through a real ingest receiver but do not exercise redaction: every text
+// classifies clean, so records POST with real classifier provenance. collect
+// has no unredacted pass-through (collect-push-required FR-005), so a push
+// test that passed a nil factory with no ollama section would be refused.
+func cleanRedactor() collectRedactorFunc {
+	return redactorOver(&fakeRedactClassifier{defaultResult: fakeClassifyResult(false)})
+}
+
+// newCleanRedactor builds the cleanRedactor pipeline directly, for tests
+// that construct a pushing emitter without collectRun.
+func newCleanRedactor(t *testing.T) *redact.Redactor {
+	t.Helper()
+	r, err := cleanRedactor()(nil)
+	if err != nil {
+		t.Fatalf("building the clean redactor: %v", err)
+	}
+	return r
+}
+
 // startLocalIngest starts a real pkg/ingest.Server on 127.0.0.1:0 against
 // archiveRoot and returns its listen address, following the
 // collect_e2e_test.go pattern. The listener is bound before this function
@@ -502,57 +522,87 @@ func TestCollectRedact_ClassifierErrorWithholdsPostAndExitsSix(t *testing.T) {
 	}
 }
 
-// TestCollectRedact_UnconfiguredOllamaPostsUnredacted covers FR-011's
-// nil-Redactor semantics through the production default wiring: with no
-// ollama section in settings.json and no injected factory, collectRun
-// resolves newSettingsRedactor, which yields a nil redactor, so records
-// POST unredacted carrying the collector's unconfigured provenance —
-// exactly the behavior that preceded redaction being wired.
-func TestCollectRedact_UnconfiguredOllamaPostsUnredacted(t *testing.T) {
-	resetCollectFlags(t)
-	dir := t.TempDir()
-	archiveRoot := t.TempDir()
-	addr := startLocalIngest(t, archiveRoot)
-	writeConversationsFile(t, dir, config.ConversationConfig{
-		ID: "C111AAAAA", Name: "c1", Type: models.ConversationTypeChannel, Export: true,
-	})
-	writePushSettings(t, dir, addr)
+// TestCollectRedact_UnconfiguredOllamaRefusesBeforeAnyPush pins
+// collect-push-required FR-005/FR-006 through the production default
+// wiring: with a valid ingest endpoint but the ollama section absent or
+// disabled, collectRun resolves newSettingsRedactor, which reports
+// errRedactionUnconfigured, and the run exits 3 naming ollama.enabled and
+// the settings path — before Slack is wired, so nothing reaches the ingest
+// receiver and no checkpoint is written. A factory returning (nil, nil)
+// is refused the same way rather than read as pass-through.
+func TestCollectRedact_UnconfiguredOllamaRefusesBeforeAnyPush(t *testing.T) {
+	cases := []struct {
+		name        string
+		ollama      map[string]any
+		redactorFor collectRedactorFunc
+	}{
+		{name: "ollama section absent"},
+		{name: "ollama present but disabled", ollama: map[string]any{"enabled": false}},
+		{
+			name: "factory returns no redactor and no error",
+			redactorFor: func(*config.LoadResult) (*redact.Redactor, error) {
+				return nil, nil
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetCollectFlags(t)
+			dir := t.TempDir()
+			archiveRoot := t.TempDir()
+			addr := startLocalIngest(t, archiveRoot)
+			writeConversationsFile(t, dir, config.ConversationConfig{
+				ID: "C111AAAAA", Name: "c1", Type: models.ConversationTypeChannel, Export: true,
+			})
+			settings := map[string]any{
+				"collector": map[string]any{"ingestEndpoint": "http://" + addr + "/ingest"},
+			}
+			if tc.ollama != nil {
+				settings["ollama"] = tc.ollama
+			}
+			writeSettingsFile(t, dir, settings)
 
-	fake := collector.NewFakeSlackClient()
-	fake.History["C111AAAAA"] = []*slackapi.HistoryResponse{
-		{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello c1", TS: "1712150400.000100"}}},
-	}
-	fake.Users["U111AAA11"] = &slackapi.User{ID: "U111AAA11", Updated: 100}
+			fake := collector.NewFakeSlackClient()
+			fake.History["C111AAAAA"] = []*slackapi.HistoryResponse{
+				{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello c1", TS: "1712150400.000100"}}},
+			}
+			wireCalls := 0
+			wire := func(ctx context.Context) (collectClient, error) {
+				wireCalls++
+				return collectClient{client: fake, teamID: "T0123ABCD"}, nil
+			}
 
-	var out, errW bytes.Buffer
-	// A nil factory selects the production settings-driven wiring
-	// (newSettingsRedactor) — the same default runCollect passes.
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
-		t.Fatalf("collectRun failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
-	}
-
-	lines := readDayLines(t, archiveRoot, "T0123ABCD", "C111AAAAA")
-	if len(lines) != 1 {
-		t.Fatalf("day file holds %d lines, want 1", len(lines))
-	}
-	rec := parseDayRecord(t, lines[0])
-	if rec.Text == nil || *rec.Text != "hello c1" {
-		t.Errorf("POSTed record text = %v, want the unchanged %q", rec.Text, "hello c1")
-	}
-	if rec.Redaction.Redacted {
-		t.Error("POSTed record is redacted, want unredacted when the ollama section is absent")
-	}
-	// The collector's nil-Redactor provenance (FR-011): the unredacted
-	// record still carries a classifier identifying that none ran.
-	if rec.Redaction.Classifier != "unconfigured" {
-		t.Errorf("POSTed record classifier provenance = %q, want %q", rec.Redaction.Classifier, "unconfigured")
+			var out, errW bytes.Buffer
+			err := collectRun(context.Background(), &out, &errW, dir, wire, tc.redactorFor)
+			if err == nil {
+				t.Fatal("collectRun without a configured classifier exited clean, want the refusal")
+			}
+			if code := ExitCode(err); code != ExitConfigScope {
+				t.Fatalf("exit code = %d, want ExitConfigScope (%d) (err: %v)", code, ExitConfigScope, err)
+			}
+			for _, sub := range []string{"ollama.enabled", filepath.Join(dir, "settings.json"), "get-out doctor"} {
+				if !strings.Contains(err.Error(), sub) {
+					t.Errorf("error = %v, want it to mention %q", err, sub)
+				}
+			}
+			if wireCalls != 0 {
+				t.Error("the client wiring ran, want the refusal before any Slack work")
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, collector.StateFileName)); statErr == nil {
+				t.Error("the state file exists, want no checkpoint for a refused run")
+			}
+			if entries, _ := os.ReadDir(filepath.Join(archiveRoot, "raw")); len(entries) != 0 {
+				t.Errorf("the ingest archive holds %d entries, want nothing pushed", len(entries))
+			}
+		})
 	}
 }
 
 // TestNewSettingsRedactor_OllamaSectionDrivesConfiguration pins the
 // production collectRedactorFunc contract (T005, FR-004): the top-level
 // ollama section decides whether redaction is configured — absent or not
-// enabled yields a nil Redactor so records pass unredacted (FR-011), and
+// enabled yields errRedactionUnconfigured so collect refuses
+// (collect-push-required FR-005), and
 // an enabled section yields a working pipeline built from the production
 // chain without contacting Ollama at construction time.
 func TestNewSettingsRedactor_OllamaSectionDrivesConfiguration(t *testing.T) {
@@ -624,6 +674,15 @@ func TestNewSettingsRedactor_OllamaSectionDrivesConfiguration(t *testing.T) {
 				t.Fatalf("loading settings: %v", err)
 			}
 			redactor, err := newSettingsRedactor(res)
+			if !tc.wantConfigured {
+				if !errors.Is(err, errRedactionUnconfigured) {
+					t.Fatalf("newSettingsRedactor error = %v, want errRedactionUnconfigured", err)
+				}
+				if redactor != nil {
+					t.Error("newSettingsRedactor returned a redactor alongside the unconfigured error, want nil")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("newSettingsRedactor error = %v, want nil (construction must not contact Ollama)", err)
 			}

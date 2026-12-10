@@ -97,7 +97,7 @@ func TestCollect_E2E_FakeSlackToLocalIngest_NoDuplicates(t *testing.T) {
 
 	// First run.
 	var out, errW bytes.Buffer
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("first collectRun failed: %v\nout:%s\nerrW:%s", err, out.String(), errW.String())
 	}
 	// Verify ingest files exist and hold expected records.
@@ -123,7 +123,7 @@ func TestCollect_E2E_FakeSlackToLocalIngest_NoDuplicates(t *testing.T) {
 	before := readFileBytes(t, statePath)
 	out.Reset()
 	errW.Reset()
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("second collectRun failed: %v\nout:%s\nerrW:%s", err, out.String(), errW.String())
 	}
 	after := readFileBytes(t, statePath)
@@ -206,7 +206,7 @@ func TestCollect_E2E_InterruptedPushResumesWithoutLoss(t *testing.T) {
 	// Collect with ingest down: the tunnel probe fails, the stub spawn
 	// dies, and the readiness timeout fails the run as transport.
 	var out, errW bytes.Buffer
-	err = collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil)
+	err = collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor())
 	if err == nil {
 		t.Fatalf("expected transport failure when ingest down, got nil")
 	}
@@ -257,7 +257,7 @@ func TestCollect_E2E_InterruptedPushResumesWithoutLoss(t *testing.T) {
 	fake2.Users["U222BBB22"] = &slackapi.User{ID: "U222BBB22", Updated: 100}
 	out.Reset()
 	errW.Reset()
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake2, "T0123ABCD"), nil); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake2, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("retry collectRun failed: %v\nout:%s\nerrW:%s", err, out.String(), errW.String())
 	}
 	// Make future empty re-run use fake2
@@ -287,7 +287,7 @@ func TestCollect_E2E_InterruptedPushResumesWithoutLoss(t *testing.T) {
 	errW.Reset()
 	fake.History["C111AAAAA"] = append(fake.History["C111AAAAA"], &slackapi.HistoryResponse{OK: true})
 	fake.History["C222BBBBB"] = append(fake.History["C222BBBBB"], &slackapi.HistoryResponse{OK: true})
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("empty re-run failed: %v", err)
 	}
 	after := readFileBytes(t, statePath)
