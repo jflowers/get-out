@@ -23,7 +23,7 @@ type Client struct {
 	httpClient *http.Client
 	baseURL    string
 	token      string // xoxc- or xoxb- token
-	cookie     string // xoxd- cookie (only for browser mode)
+	cookie     string // All slack.com cookies as "name=value; ..." header (browser mode)
 	mode       AuthMode
 	limiter    *RateLimiter
 }
@@ -64,6 +64,10 @@ func WithRateLimiter(rl *RateLimiter) ClientOption {
 
 // NewBrowserClient creates a client using browser-extracted credentials.
 // This mode can access DMs and group messages.
+//
+// The cookie parameter is the full cookie header string ("name=value; ...")
+// containing all slack.com cookies from the browser session. Enterprise Grid
+// workspaces require cookies beyond the d cookie for API authentication (#196).
 func NewBrowserClient(token, cookie string, opts ...ClientOption) *Client {
 	c := &Client{
 		httpClient: &http.Client{Timeout: defaultTimeout},
@@ -180,9 +184,11 @@ func (c *Client) doRequest(ctx context.Context, method, endpoint string, params 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Authorization", "Bearer "+c.token)
 
-	// Add cookie for browser mode
+	// Add cookies for browser mode. The cookie field carries the full
+	// "name=value; ..." header with all slack.com cookies from the browser
+	// session; Enterprise Grid requires more than just the d cookie (#196).
 	if c.mode == AuthModeBrowser && c.cookie != "" {
-		req.Header.Set("Cookie", "d="+c.cookie)
+		req.Header.Set("Cookie", c.cookie)
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -524,7 +530,7 @@ func (c *Client) DownloadFile(ctx context.Context, url string) ([]byte, error) {
 	// Set auth headers
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	if c.mode == AuthModeBrowser && c.cookie != "" {
-		req.Header.Set("Cookie", "d="+c.cookie)
+		req.Header.Set("Cookie", c.cookie)
 	}
 
 	resp, err := c.httpClient.Do(req)

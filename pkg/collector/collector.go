@@ -321,7 +321,7 @@ func WireSlackClient(ctx context.Context, cfg *chrome.Config) (*SlackClientWire,
 	}
 
 	return &SlackClientWire{
-		Client: slackapi.NewBrowserClient(creds.Token, creds.Cookie),
+		Client: slackapi.NewBrowserClient(creds.Token, creds.CookieHeader),
 		TeamID: creds.TeamID,
 	}, nil
 }

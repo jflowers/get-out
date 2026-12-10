@@ -155,16 +155,20 @@ func TestConfig_ZeroValue(t *testing.T) {
 
 func TestSlackCredentials_Fields(t *testing.T) {
 	c := SlackCredentials{
-		Token:      "xoxc-token-value",
-		Cookie:     "xoxd-cookie-value",
-		TeamID:     "T12345",
-		TeamDomain: "myteam",
+		Token:        "xoxc-token-value",
+		Cookie:       "xoxd-cookie-value",
+		CookieHeader: "d=xoxd-cookie-value; b=abc123",
+		TeamID:       "T12345",
+		TeamDomain:   "myteam",
 	}
 	if c.Token != "xoxc-token-value" {
 		t.Errorf("Token = %q", c.Token)
 	}
 	if c.Cookie != "xoxd-cookie-value" {
 		t.Errorf("Cookie = %q", c.Cookie)
+	}
+	if c.CookieHeader != "d=xoxd-cookie-value; b=abc123" {
+		t.Errorf("CookieHeader = %q", c.CookieHeader)
 	}
 	if c.TeamID != "T12345" {
 		t.Errorf("TeamID = %q", c.TeamID)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -14,10 +15,11 @@ import (
 
 // SlackCredentials contains the extracted Slack authentication tokens.
 type SlackCredentials struct {
-	Token      string // xoxc-... token from localStorage
-	Cookie     string // xoxd-... cookie value
-	TeamID     string // Team/workspace ID
-	TeamDomain string // Team domain (e.g., "mycompany")
+	Token        string // xoxc-... token from localStorage
+	Cookie       string // xoxd-... d-cookie value (for display/logging)
+	CookieHeader string // All slack.com cookies as "name=value; name=value" (for API requests)
+	TeamID       string // Team/workspace ID
+	TeamDomain   string // Team domain (e.g., "mycompany")
 }
 
 // localConfigV2 represents the structure of Slack's localStorage data.
@@ -84,12 +86,13 @@ func (s *Session) ExtractCredentials(ctx context.Context) (*SlackCredentials, er
 		return nil, fmt.Errorf("no valid xoxc token found in localStorage")
 	}
 
-	// Extract the d cookie (xoxd-...)
-	cookie, err := s.extractSlackCookie(tabCtx)
+	// Extract all slack.com cookies; the d cookie is required.
+	dCookie, cookieHeader, err := s.extractSlackCookies(tabCtx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to extract cookie: %w", err)
+		return nil, fmt.Errorf("failed to extract cookies: %w", err)
 	}
-	creds.Cookie = cookie
+	creds.Cookie = dCookie
+	creds.CookieHeader = cookieHeader
 
 	// Store in session for convenience
 	s.Token = creds.Token
@@ -98,11 +101,14 @@ func (s *Session) ExtractCredentials(ctx context.Context) (*SlackCredentials, er
 	return &creds, nil
 }
 
-// extractSlackCookie extracts the 'd' cookie from Slack domain.
-func (s *Session) extractSlackCookie(ctx context.Context) (string, error) {
+// extractSlackCookies extracts all slack.com cookies from the browser tab.
+// It returns the d-cookie value (for display), the full cookie header string
+// (for API requests), and an error. Enterprise Grid workspaces require
+// cookies beyond the d cookie for API authentication (#196).
+func (s *Session) extractSlackCookies(ctx context.Context) (dCookie string, cookieHeader string, err error) {
 	var cookies []*network.Cookie
 
-	err := chromedp.Run(ctx,
+	err = chromedp.Run(ctx,
 		chromedp.ActionFunc(func(ctx context.Context) error {
 			var err error
 			cookies, err = network.GetCookies().Do(cdp.WithExecutor(ctx, chromedp.FromContext(ctx).Target))
@@ -110,17 +116,32 @@ func (s *Session) extractSlackCookie(ctx context.Context) (string, error) {
 		}),
 	)
 	if err != nil {
-		return "", fmt.Errorf("failed to get cookies: %w", err)
+		return "", "", fmt.Errorf("failed to get cookies: %w", err)
 	}
 
-	// Look for the 'd' cookie on slack.com domain
+	// Collect all slack.com cookies into a cookie header. CDP returns
+	// URL-encoded values (%3D for =); decode them for the HTTP Cookie
+	// header, which expects decoded values.
+	var parts []string
 	for _, c := range cookies {
-		if c.Name == "d" && strings.Contains(c.Domain, "slack.com") {
-			return c.Value, nil
+		if !strings.Contains(c.Domain, "slack.com") {
+			continue
+		}
+		decoded, decErr := url.QueryUnescape(c.Value)
+		if decErr != nil {
+			decoded = c.Value
+		}
+		parts = append(parts, c.Name+"="+decoded)
+		if c.Name == "d" {
+			dCookie = decoded
 		}
 	}
 
-	return "", fmt.Errorf("no 'd' cookie found for slack.com")
+	if dCookie == "" {
+		return "", "", fmt.Errorf("no 'd' cookie found for slack.com")
+	}
+
+	return dCookie, strings.Join(parts, "; "), nil
 }
 
 // ExtractCredentialsForTeam extracts credentials for a specific team/workspace.
@@ -168,12 +189,13 @@ func (s *Session) ExtractCredentialsForTeam(ctx context.Context, teamDomain stri
 		return nil, fmt.Errorf("no token found for team domain %q", teamDomain)
 	}
 
-	// Extract the d cookie
-	cookie, err := s.extractSlackCookie(tabCtx)
+	// Extract all slack.com cookies; the d cookie is required.
+	dCookie, cookieHeader, err := s.extractSlackCookies(tabCtx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to extract cookie: %w", err)
+		return nil, fmt.Errorf("failed to extract cookies: %w", err)
 	}
-	creds.Cookie = cookie
+	creds.Cookie = dCookie
+	creds.CookieHeader = cookieHeader
 
 	s.Token = creds.Token
 	s.Cookie = creds.Cookie
