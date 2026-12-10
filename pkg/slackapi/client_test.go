@@ -99,6 +99,38 @@ func TestDoRequest_AuthHeaders_BrowserMode(t *testing.T) {
 	}
 }
 
+// TestDoRequest_SendsFullCookieHeader locks the Enterprise Grid fix (#196):
+// browser mode forwards the full multi-pair cookie header as-is. The
+// single-pair "d=test-cookie" fixture the other tests share is invariant
+// across the old d-only implementation and this one; only a multi-pair
+// header — kept verbatim, %20 encoding included — distinguishes as-is
+// forwarding of the full header from building "d=<value>" from a bare
+// value.
+func TestDoRequest_SendsFullCookieHeader(t *testing.T) {
+	const fullHeader = "d=v1; b=v2; d-s=a%20b"
+	var gotCookie string
+	server := newTestServer(t, map[string]http.HandlerFunc{
+		"/auth.test": func(w http.ResponseWriter, r *http.Request) {
+			gotCookie = r.Header.Get("Cookie")
+			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+		},
+	})
+	defer server.Close()
+
+	client := NewBrowserClient("test-token", fullHeader,
+		WithBaseURL(server.URL),
+		WithHTTPClient(server.Client()),
+		WithRateLimiter(NoOpRateLimiter()),
+	)
+	var resp AuthTestResponse
+	if err := client.doRequest(context.Background(), "POST", "auth.test", nil, &resp); err != nil {
+		t.Fatalf("doRequest() error = %v, want nil", err)
+	}
+	if gotCookie != fullHeader {
+		t.Errorf("Cookie header = %q, want full header %q forwarded verbatim", gotCookie, fullHeader)
+	}
+}
+
 func TestDoRequest_AuthHeaders_APIMode(t *testing.T) {
 	var gotAuth, gotCookie string
 	server := newTestServer(t, map[string]http.HandlerFunc{
@@ -1148,6 +1180,35 @@ func TestDownloadFile_AuthHeaders(t *testing.T) {
 	}
 	if gotCookie != "d=test-cookie" {
 		t.Errorf("expected Cookie='d=test-cookie', got %q", gotCookie)
+	}
+}
+
+// TestDownloadFile_SendsFullCookieHeader locks the Enterprise Grid fix
+// (#196) on the download path too: DownloadFile forwards the full
+// multi-pair cookie header as-is, verbatim. The shared single-pair
+// fixture cannot distinguish as-is forwarding from rebuilding a d-only
+// header; a multi-pair header can.
+func TestDownloadFile_SendsFullCookieHeader(t *testing.T) {
+	const fullHeader = "d=v1; b=v2; d-s=a%20b"
+	var gotCookie string
+	server := newTestServer(t, map[string]http.HandlerFunc{
+		"/files/download": func(w http.ResponseWriter, r *http.Request) {
+			gotCookie = r.Header.Get("Cookie")
+			w.Write([]byte("ok"))
+		},
+	})
+	defer server.Close()
+
+	client := NewBrowserClient("test-token", fullHeader,
+		WithBaseURL(server.URL),
+		WithHTTPClient(server.Client()),
+		WithRateLimiter(NoOpRateLimiter()),
+	)
+	if _, err := client.DownloadFile(context.Background(), server.URL+"/files/download"); err != nil {
+		t.Fatalf("DownloadFile() error = %v, want nil", err)
+	}
+	if gotCookie != fullHeader {
+		t.Errorf("Cookie header = %q, want full header %q forwarded verbatim", gotCookie, fullHeader)
 	}
 }
 
