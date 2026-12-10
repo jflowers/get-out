@@ -2804,6 +2804,9 @@ func TestRunDoctorDualRoleExitIndependence(t *testing.T) {
 		return conn, nil
 	})
 	withHTTPClient(t, &fakeHTTPGetter{status: http.StatusInternalServerError})
+	withNewOllamaClient(t, func(endpoint, model string, opts ...ollama.Option) ollamaClient {
+		return &fakeOllamaClient{modelOK: true}
+	})
 
 	var buf bytes.Buffer
 	home := t.TempDir()
