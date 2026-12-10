@@ -130,7 +130,7 @@ func TestCollectExitCode_MidRunAuthAbortExitsFourKeepsAckedPredecessorDurable(t 
 	fake.Users["U111AAA11"] = &slackapi.User{ID: "U111AAA11", Updated: 100}
 
 	var out, errW bytes.Buffer
-	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil); err != nil {
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("run one failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
 	}
 	statePath := filepath.Join(dir, collector.StateFileName)
@@ -164,7 +164,7 @@ func TestCollectExitCode_MidRunAuthAbortExitsFourKeepsAckedPredecessorDurable(t 
 
 	out.Reset()
 	errW.Reset()
-	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake2, "T0123ABCD"), nil)
+	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake2, "T0123ABCD"), cleanRedactor())
 	if err == nil {
 		t.Fatal("run two exited clean despite the mid-stream auth failure, want the abort")
 	}
@@ -254,7 +254,7 @@ func TestCollectExitCode_AuthBeatsTransportWhenClassesCoexist(t *testing.T) {
 	fake.Users["U222BBB22"] = &slackapi.User{ID: "U222BBB22", Updated: 100}
 
 	var out, errW bytes.Buffer
-	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil)
+	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor())
 	if err == nil {
 		t.Fatal("collectRun exited clean with a transport failure and an auth failure in one run, want the abort")
 	}
@@ -524,7 +524,7 @@ func TestCollectExitCode_AllConversationsFailedExitsThree(t *testing.T) {
 	fake.HistoryErrors["C222BBBBB"] = []error{cause}
 
 	var out, errW bytes.Buffer
-	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil)
+	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor())
 	if err == nil {
 		t.Fatal("collectRun with every conversation failed exited clean, want the all-failed exit")
 	}
@@ -617,7 +617,7 @@ func TestCollectExitCode_EndpointMisconfigurationFailsFastExitsThree(t *testing.
 			}
 
 			var out, errW bytes.Buffer
-			err := collectRun(context.Background(), &out, &errW, dir, wire, nil)
+			err := collectRun(context.Background(), &out, &errW, dir, wire, cleanRedactor())
 			if err == nil {
 				t.Fatal("collectRun with a misconfigured endpoint exited clean, want the fail-fast error")
 			}
@@ -694,7 +694,7 @@ func TestCollectExitCode_SSHTargetInjectionFailsFast(t *testing.T) {
 			}
 
 			var out, errW bytes.Buffer
-			err := collectRun(context.Background(), &out, &errW, dir, wire, nil)
+			err := collectRun(context.Background(), &out, &errW, dir, wire, cleanRedactor())
 			if err == nil {
 				t.Fatal("collectRun with an injectable sshTarget exited clean, want the fail-fast error")
 			}
@@ -788,7 +788,7 @@ func TestCollectExitCode_StateSaveFailureExitsThreeStagedCheckpointsNotPromoted(
 	})
 
 	var out, errW bytes.Buffer
-	err = collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), nil)
+	err = collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor())
 	if err == nil {
 		t.Fatal("collectRun with a failing state save exited clean, want the state failure surfaced")
 	}

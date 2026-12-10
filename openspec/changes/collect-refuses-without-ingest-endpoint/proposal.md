@@ -35,6 +35,15 @@ govern this command:
   exercised only below the CLI layer, which the
   production fallback branch violated.
 
+A second pass-through had the same shape. When
+`collector.ingestEndpoint` was configured but the
+`ollama` section was absent or disabled,
+`newSettingsRedactor` returned a nil redactor and the
+pushing emitter POSTed records **unclassified**, stamped
+`classifier: "unconfigured"`. Constitution VIII says
+redaction is never skipped, so this change closes that
+path too.
+
 ## What Changes
 
 - `collect` refuses to run when
@@ -44,6 +53,15 @@ govern this command:
   Slack, tunnel, emitter, or checkpoint work, with an
   error naming the settings path and the remedy
   `get-out init --role collector`.
+- `collect` also refuses (exit 3, before any Slack,
+  tunnel, or checkpoint work) when the `ollama` section is
+  absent or not enabled, naming the settings path and the
+  remedy. `newSettingsRedactor` returns an error instead
+  of a nil redactor, and `collectRun` resolves the
+  redactor before wiring Slack. A factory returning
+  `(nil, nil)` is refused the same way.
+- The pushing emitter fails closed on a nil redactor
+  (classifier-failure error, exit 6, no POST).
 - The raw-tree emitter (`rawTreeEmitter`,
   `newRawTreeEmitter`, `rejectSymlinkComponents`) moves
   out of the production binary into a `_test.go` file.
@@ -77,6 +95,9 @@ govern this command:
 ### Removed Capabilities
 
 - The pre-v2 local raw-tree collection path.
+- specs/006 FR-011's unredacted pass-through on the push
+  path (the `classifier: "unconfigured"` provenance is no
+  longer produced by `collect`).
 
 ## Impact
 
@@ -88,6 +109,11 @@ govern this command:
   emitter; new tests pin the refusal for both the
   absent-section and empty-endpoint cases, and that no
   state file or `raw/` tree appears.
+- Operator-visible: a collector without
+  `"ollama": {"enabled": true}` now exits 3 instead of
+  pushing unclassified records. `get-out init --role
+  collector` does not write an `ollama` section today, so
+  operators add it by hand (follow-up).
 - Operator-visible: a host with a v1 `settings.json`
   that runs `collect` now exits 3 with a remedy instead
   of writing unredacted local files. launchd keeps

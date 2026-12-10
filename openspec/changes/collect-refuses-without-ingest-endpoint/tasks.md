@@ -29,13 +29,30 @@
   both exit 3 with the remedy, never wire Slack, and
   leave no state file and no `raw/` (FR-001, FR-002).
 
-## 4. Docs
+## 4. Classifier required
+
+- [x] 4.1 `newSettingsRedactor` returns
+  `errRedactionUnconfigured` when the `ollama` section is
+  absent or not enabled (FR-005).
+- [x] 4.2 `collectRun` resolves the redactor right after
+  `loadPushConfig`, before wiring Slack or the tunnel,
+  and refuses `(nil, nil)` with exit 3 naming the
+  settings path and remedy (FR-005, FR-006).
+- [x] 4.3 `pushingEmitter.Emit` returns a
+  classifier-failure error when its redactor is nil
+  (FR-007).
+- [x] 4.4 Tests that pushed with a nil factory inject a
+  clean fake classifier; the unredacted-pass-through test
+  becomes a refusal test; `newSettingsRedactor` table
+  expects the error for absent/disabled rows.
+
+## 5. Docs
 
 - [x] 4.1 README: drop the "tests / pre-v2" fallback
   sentences; exit code 3 row names the remedy.
 - [x] 4.2 AGENTS.md Recent Changes entry.
 
-## 5. Verify
+## 6. Verify
 
 - [x] 5.1 `go build -v ./...`, `go vet ./...`,
   `go test -race -v -count=1 -coverprofile=coverage.out ./...`.
