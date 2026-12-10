@@ -303,6 +303,19 @@ type SlackClientWire struct {
 // (FR-001), so a connection or extraction failure returns an error
 // here and a run never starts — the fail-fast contract of the auth
 // edge case.
+
+// newBrowserSlackClient builds the browser-mode Slack API client from the
+// extracted credentials, choosing the fields the client needs: the token
+// and the full multi-pair CookieHeader. It must never pass creds.Cookie —
+// the bare d-cookie value that exists for display and logging — because
+// Enterprise Grid authentication needs every slack.com cookie on the wire
+// (#196). It is a package-level variable, mirroring internal/cli's
+// slackValidateAuth seam: the success path of WireSlackClient needs a live
+// CDP session, so tests exercise the seam directly to pin the field choice.
+var newBrowserSlackClient = func(creds *chrome.SlackCredentials, opts ...slackapi.ClientOption) *slackapi.Client {
+	return slackapi.NewBrowserClient(creds.Token, creds.CookieHeader, opts...)
+}
+
 func WireSlackClient(ctx context.Context, cfg *chrome.Config) (*SlackClientWire, error) {
 	session, err := chrome.Connect(ctx, cfg)
 	if err != nil {
@@ -321,7 +334,7 @@ func WireSlackClient(ctx context.Context, cfg *chrome.Config) (*SlackClientWire,
 	}
 
 	return &SlackClientWire{
-		Client: slackapi.NewBrowserClient(creds.Token, creds.CookieHeader),
+		Client: newBrowserSlackClient(creds),
 		TeamID: creds.TeamID,
 	}, nil
 }
