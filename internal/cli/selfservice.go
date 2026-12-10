@@ -501,8 +501,11 @@ func buildServerConfig(flags initFlags, existing *config.Settings) (*config.Serv
 //     lives in the runInit wiring (T021), which is why a nil existing is
 //     rejected here rather than quietly defaulted.
 //   - merged := *existing copies the top-level Settings by value, so every
-//     non-role field — slackWorkspaceUrl, logLevel, and the optional
-//     ollama section — survives the merge untouched.
+//     non-role field — slackWorkspaceUrl, logLevel, and the ollama section
+//     — survives the merge untouched, with one exception: the collector
+//     role enables the ollama section (collectorOllama), because collect
+//     refuses to run without Granite Guardian (collect-push-required
+//     FR-005/FR-008).
 //   - Only the chosen role's pointer is replaced. The inactive role's
 //     pointer is carried over by the copy, byte-equal: the merged file
 //     re-marshals the exact section the loader produced — never a rebuilt
@@ -545,6 +548,7 @@ func mergeSettings(existing *config.Settings, role string, newSection any) (*con
 			return nil, fmt.Errorf("role %s requires a non-nil *config.CollectorConfig section, got %T", role, newSection)
 		}
 		merged.Collector = section
+		merged.Ollama = collectorOllama(existing.Ollama)
 	case initRoleServer:
 		section, ok := newSection.(*config.ServerConfig)
 		if !ok || section == nil {
@@ -563,6 +567,30 @@ func mergeSettings(existing *config.Settings, role string, newSection any) (*con
 		return nil, fmt.Errorf("invalid merged settings: %w", err)
 	}
 	return &merged, nil
+}
+
+// collectorOllama returns the ollama section a collector needs
+// (collect-push-required FR-008): collect classifies every message with
+// Granite Guardian and refuses to run when ollama.enabled is not true. An
+// absent section becomes an enabled one with the default endpoint and model
+// written out; a disabled one is enabled with its endpoint and model kept;
+// an enabled one is returned as is, so re-running init stays byte-equal.
+// The existing section is never written through — a disabled one is copied
+// before it is changed.
+func collectorOllama(existing *config.OllamaConfig) *config.OllamaConfig {
+	if existing == nil {
+		return &config.OllamaConfig{
+			Enabled:  true,
+			Endpoint: config.DefaultOllamaEndpoint,
+			Model:    config.DefaultOllamaModel,
+		}
+	}
+	if existing.Enabled {
+		return existing
+	}
+	enabled := *existing
+	enabled.Enabled = true
+	return &enabled
 }
 
 // ---------------------------------------------------------------------------
@@ -1239,6 +1267,12 @@ func printProvisionedSettings(role string, s *config.Settings) {
 		fmt.Printf("✓ collector.ingestEndpoint = %s\n", endpoint)
 		fmt.Printf("✓ collector.sshTarget = %s\n", s.Collector.SSHTarget)
 		fmt.Printf("✓ collector.stateDir = %s\n", s.Collector.StateDir)
+		if s.Ollama != nil {
+			endpoint, model := effectiveOllamaConfig(s.Ollama)
+			fmt.Printf("✓ ollama.enabled = %t\n", s.Ollama.Enabled)
+			fmt.Printf("✓ ollama.endpoint = %s\n", endpoint)
+			fmt.Printf("✓ ollama.model = %s\n", model)
+		}
 	case initRoleServer:
 		if s.Server == nil {
 			return
@@ -1336,7 +1370,7 @@ Checks:
   3.  people.json is present
   4.  Chrome is reachable on the configured port
   5.  A Slack tab is open in Chrome
-  6.  Ollama sensitivity filter reachable (only when configured)
+  6.  Ollama sensitivity filter reachable (collector: fails when ollama.enabled is not true)
   7.  Orphaned Drive credentials warning (credentials.json/token.json if present)
   8.  Legacy v1 background service warning (hourly scheduler removed in #19, if installed)
   9.  Collector checkpoint health (collector-state.json; a corrupt file is a warning)
@@ -1635,13 +1669,18 @@ func (d *doctor) runCollectorSuite(settings *config.Settings) {
 		d.warn("Slack token check skipped (Chrome not reachable)")
 	}
 
-	// C4: Ollama sensitivity filter — gated on ollama.enabled per FR-010
-	// (spec Edge Case 5): when the filter is disabled or the section is
-	// absent, no Ollama pass or fail is counted at all. When enabled, the
-	// endpoint and model fall back to their defaults when unset, so
+	// C4: Ollama sensitivity filter. collect refuses to run without an
+	// enabled classifier (collect-push-required FR-005), so a collector
+	// whose ollama section is absent or disabled is a failure here
+	// (FR-009, superseding 007-v2-cli-roles FR-010's silence) — never
+	// probed, since there is nothing configured to probe. When enabled,
+	// the endpoint and model fall back to their defaults when unset, so
 	// `{"ollama": {"enabled": true}}` probes the defaults rather than
 	// empty strings.
-	if settings.Ollama != nil && settings.Ollama.Enabled {
+	if settings.Ollama == nil || !settings.Ollama.Enabled {
+		d.fail("Ollama: classifier disabled (ollama.enabled is not true) — get-out collect will refuse to run")
+		d.hint("Run: get-out init --role collector (enables ollama), then ollama pull " + config.DefaultOllamaModel)
+	} else {
 		endpoint := settings.Ollama.Endpoint
 		if endpoint == "" {
 			endpoint = config.DefaultOllamaEndpoint
@@ -2277,8 +2316,11 @@ func (d *doctor) checkSSHReach(target string) {
 // health check must not pollute raw/).
 func (d *doctor) checkIngestHealth(endpoint string) {
 	if endpoint == "" {
-		d.warn("Ingest: no ingestEndpoint configured")
-		d.hint("Set collector.ingestEndpoint to the archive host's ingest URL")
+		// collect refuses to run without an endpoint
+		// (collect-push-required FR-001), so this is a failure, not a
+		// warning (FR-010).
+		d.fail("Ingest: no ingestEndpoint configured — get-out collect will refuse to run")
+		d.hint("Run: get-out init --role collector --ingest-endpoint <url>")
 		return
 	}
 

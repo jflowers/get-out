@@ -1,11 +1,13 @@
 <!--
   Requirement-numbering allocation (convention pack MP-014):
-  capability `collect-push-required`: FR-001 through FR-007 in this
-  change; FR-008 and above reserved.
+  capability `collect-push-required`: FR-001 through FR-010 in this
+  change; FR-011 and above reserved.
   FR-001 Refuse Without Ingest Endpoint; FR-002 Refusal Before Side
   Effects; FR-003 No Local Raw Tree In Production; FR-004 Test-Only
   Emitter Seam; FR-005 Refuse Without Classifier; FR-006 Classifier
-  Refusal Before Side Effects; FR-007 Pushing Emitter Fails Closed.
+  Refusal Before Side Effects; FR-007 Pushing Emitter Fails Closed;
+  FR-008 Init Enables The Classifier; FR-009 Doctor Fails Without
+  Classifier; FR-010 Doctor Fails Without Ingest Endpoint.
 -->
 
 ## ADDED Requirements
@@ -143,3 +145,63 @@ unclassified record even if the CLI check is bypassed.
 - **WHEN** it emits a record
 - **THEN** it returns a classifier-failure error and makes
   no POST
+
+### Requirement: Init Enables The Classifier
+
+**ID: collect-push-required-FR-008**
+
+`get-out init --role collector` MUST leave `settings.json`
+with `ollama.enabled` set to `true`. When the `ollama`
+section is absent, init MUST write one with `enabled:
+true` and the default `endpoint` and `model`. When it is
+present but disabled, init MUST set `enabled` to `true`
+and keep the configured `endpoint` and `model`. When it is
+already enabled, init MUST leave it byte-equal. Init MUST
+print the resulting `ollama.*` values. `init --role
+server` MUST NOT touch the `ollama` section.
+
+#### Scenario: v1 settings without an ollama section
+- **GIVEN** a `settings.json` with no `ollama` section
+- **WHEN** `get-out init --role collector` runs
+- **THEN** the written file has `ollama.enabled: true`,
+  `endpoint` `http://localhost:11434`, and `model`
+  `granite3-guardian:8b`
+
+#### Scenario: disabled section keeps its endpoint
+- **GIVEN** `"ollama": {"enabled": false, "endpoint": "http://gpu:11434"}`
+- **WHEN** `get-out init --role collector` runs
+- **THEN** the written file has `enabled: true` and
+  `endpoint` `http://gpu:11434`
+
+### Requirement: Doctor Fails Without Classifier
+
+**ID: collect-push-required-FR-009**
+
+On a host with a `collector` section, `doctor` MUST
+report a failure (exit 1) when the `ollama` section is
+absent or not enabled, naming why `collect` will refuse
+and the remedy `get-out init --role collector`. This
+supersedes specs/007-v2-cli-roles FR-010 for the
+collector suite; the reachability and model checks still
+run only when enabled.
+
+#### Scenario: collector with ollama disabled
+- **GIVEN** a `collector` section and
+  `"ollama": {"enabled": false}`
+- **WHEN** `get-out doctor` runs
+- **THEN** it reports an Ollama failure, does not probe
+  Ollama, and exits 1
+
+### Requirement: Doctor Fails Without Ingest Endpoint
+
+**ID: collect-push-required-FR-010**
+
+On a host with a `collector` section and an empty
+`collector.ingestEndpoint`, `doctor`'s ingest check MUST
+be a failure rather than a warning, because `collect`
+refuses to run (FR-001).
+
+#### Scenario: collector section without an endpoint
+- **GIVEN** `"collector": {}`
+- **WHEN** `get-out doctor` runs
+- **THEN** the ingest row is a failure and doctor exits 1

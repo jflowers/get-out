@@ -62,6 +62,10 @@ path too.
   `(nil, nil)` is refused the same way.
 - The pushing emitter fails closed on a nil redactor
   (classifier-failure error, exit 6, no POST).
+- `init --role collector` enables the `ollama` section
+  (writing defaults when it is absent); `doctor` fails on
+  a collector with the classifier off or no ingest
+  endpoint, instead of passing or warning.
 - The raw-tree emitter (`rawTreeEmitter`,
   `newRawTreeEmitter`, `rejectSymlinkComponents`) moves
   out of the production binary into a `_test.go` file.
@@ -112,8 +116,10 @@ path too.
 - Operator-visible: a collector without
   `"ollama": {"enabled": true}` now exits 3 instead of
   pushing unclassified records. `get-out init --role
-  collector` does not write an `ollama` section today, so
-  operators add it by hand (follow-up).
+  collector` now enables the `ollama` section, and
+  `doctor` fails (exit 1) on a collector whose classifier
+  is off or whose ingest endpoint is empty, so init,
+  doctor, and collect agree on what a ready collector is.
 - Operator-visible: a host with a v1 `settings.json`
   that runs `collect` now exits 3 with a remedy instead
   of writing unredacted local files. launchd keeps

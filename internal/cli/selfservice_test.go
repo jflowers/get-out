@@ -1039,7 +1039,11 @@ func TestCheckSSHReach_EmptyTargetDefaultsToLap1(t *testing.T) {
 	}
 }
 
-func TestCheckIngestHealth_NotConfiguredWarns(t *testing.T) {
+// TestCheckIngestHealth_NotConfiguredFails pins collect-push-required
+// FR-010: collect refuses to run without an ingest endpoint, so doctor
+// reports the empty endpoint as a failure with the init remedy, never a
+// warning — and never probes.
+func TestCheckIngestHealth_NotConfiguredFails(t *testing.T) {
 	fake := &fakeHTTPGetter{status: http.StatusOK}
 	withHTTPClient(t, fake)
 
@@ -1047,8 +1051,11 @@ func TestCheckIngestHealth_NotConfiguredWarns(t *testing.T) {
 	d := newDoctor(&buf)
 	d.checkIngestHealth("")
 
-	if d.warnCount != 1 || d.passCount != 0 || d.failCount != 0 {
-		t.Errorf("counts = pass %d, warn %d, fail %d; want 0/1/0 (unconfigured is a setup state, not a fault)\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	if d.warnCount != 0 || d.passCount != 0 || d.failCount != 1 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 0/0/1 (collect refuses without an endpoint)\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	}
+	if !strings.Contains(buf.String(), "get-out init --role collector") {
+		t.Errorf("output missing the init remedy\noutput: %s", buf.String())
 	}
 	if fake.calls != 0 {
 		t.Errorf("probe reached the seam %d time(s); an empty endpoint must not probe", fake.calls)
@@ -1195,12 +1202,13 @@ func TestRunCollectorSuite_StateDirTraversalGuard(t *testing.T) {
 	d := newDoctor(&buf)
 	d.runCollectorSuite(settings)
 
-	// Guard fail + Chrome fail; C2/C3 skip warns and the unset ingest
-	// endpoint warns; SSH passes through the fake dial; Ollama nil → no
-	// rows. The remaining checks run — only state-derived probing is
-	// suppressed, and none of them read stateDir.
-	if d.failCount != 2 || d.warnCount != 3 || d.passCount != 1 {
-		t.Errorf("counts = pass %d, warn %d, fail %d; want 1/3/2\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	// Guard fail + Chrome fail; C2/C3 skip warns; Ollama nil and the
+	// unset ingest endpoint each fail (collect-push-required FR-009/
+	// FR-010); SSH passes through the fake dial. The remaining checks
+	// run — only state-derived probing is suppressed, and none of them
+	// read stateDir.
+	if d.failCount != 4 || d.warnCount != 2 || d.passCount != 1 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 1/2/4\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
 	}
 	if !strings.Contains(buf.String(), `collector.stateDir "../escape" contains a ".." path segment`) {
 		t.Errorf("output missing the pkg/config validation-error text\noutput: %s", buf.String())
@@ -1733,8 +1741,8 @@ func TestRunDoctor(t *testing.T) {
 			},
 			dirMode:  0700,
 			wantPass: 3, // config directory, collector-state first run, SSH reach (fake dial)
-			wantWarn: 4, // people.json missing, Slack tab skipped, Slack token skipped, no ingestEndpoint
-			wantFail: 3, // conversations.json missing, Chrome unreachable, Ollama unreachable
+			wantWarn: 3, // people.json missing, Slack tab skipped, Slack token skipped
+			wantFail: 4, // conversations.json missing, Chrome unreachable, Ollama unreachable, no ingestEndpoint
 			wantOutput: []string{
 				"Ollama: not reachable at http://127.0.0.1:1",
 				"Start Ollama: ollama serve",
@@ -1960,38 +1968,42 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			notOutput: []string{"Slack tab found", "Slack token: valid", "── Collector ──"},
 		},
 		{
-			// Edge Case 5 (FR-010): ollama.enabled == false → no Ollama or
-			// model rows at all and the Ollama seam is never reached.
-			name:           "ollama disabled emits no ollama rows",
+			// collect-push-required FR-009 (superseding 007-v2-cli-roles
+			// FR-010 for the collector suite): ollama.enabled == false is a
+			// failure — collect refuses without a classifier — and the
+			// Ollama seam is never reached.
+			name:           "ollama disabled fails without probing",
 			settingsJSON:   staticSettings(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": false}}`),
 			chromeUp:       true,
 			wantPass:       9, // 4 baseline + Chrome, Slack tab, token, SSH, ingest
 			wantWarn:       0,
-			wantFail:       0,
+			wantFail:       1, // classifier disabled
 			wantDialed:     []string{"lap1:22"},
 			wantOllamaPing: 0,
 			wantIngestGet:  1,
-			notOutput:      []string{"Ollama:", "Sensitivity model:", "── Collector ──"},
+			wantOutput:     []string{"Ollama: classifier disabled", "get-out init --role collector"},
+			notOutput:      []string{"Sensitivity model:", "── Collector ──"},
 		},
 		{
 			// Edge Case 6 + the unset-ingest contract: `collector: {}`
-			// loads with sshTarget defaulted to lap1 (no ollama section at
-			// all — the MISSING half of Edge Case 5) and the empty
-			// ingestEndpoint warns, never fails.
-			name:           "empty collector section defaults ssh target and warns on unset ingest",
+			// loads with sshTarget defaulted to lap1. With no ollama
+			// section and an empty ingestEndpoint, collect would refuse,
+			// so both are failures (collect-push-required FR-009/FR-010).
+			name:           "empty collector section defaults ssh target and fails on unset ingest and classifier",
 			settingsJSON:   staticSettings(`{"collector": {}}`),
 			chromeUp:       true,
 			wantPass:       8, // 4 baseline + Chrome, Slack tab, token, SSH
-			wantWarn:       1, // no ingestEndpoint configured
-			wantFail:       0,
+			wantWarn:       0,
+			wantFail:       2, // no ingestEndpoint, classifier disabled
 			wantDialed:     []string{"lap1:22"},
 			wantOllamaPing: 0,
 			wantIngestGet:  0,
 			wantOutput: []string{
 				"SSH: lap1 reachable",
 				"Ingest: no ingestEndpoint configured",
+				"Ollama: classifier disabled",
 			},
-			notOutput: []string{"── Collector ──", "No role configured", "Ollama:"},
+			notOutput: []string{"── Collector ──", "No role configured"},
 		},
 		{
 			// Dual-role config (collector + server sections): both suites
@@ -2006,8 +2018,8 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			extraFiles:     map[string]string{"slack.db": "{}"},
 			chromeUp:       true,
 			wantPass:       11, // 4 baseline + Chrome, tab, token, SSH + data dir, ingest listening, slack.db
-			wantWarn:       1,  // no ingestEndpoint configured (collector)
-			wantFail:       0,
+			wantWarn:       0,
+			wantFail:       2, // collector: no ingestEndpoint, classifier disabled
 			wantDialed:     []string{"lap1:22", "127.0.0.1:8765"},
 			wantOllamaPing: 0,
 			wantIngestGet:  0,
@@ -2755,7 +2767,7 @@ func TestRunDoctorDualRoleExitIndependence(t *testing.T) {
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	settings := fmt.Sprintf(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "server": {"dataDir": %q}}`, dir)
+	settings := fmt.Sprintf(`{"collector": {"ingestEndpoint": "https://lap1.example:8765"}, "ollama": {"enabled": true}, "server": {"dataDir": %q}}`, dir)
 	files := map[string]string{
 		"settings.json":      settings,
 		"conversations.json": `{"conversations":[{"id":"C123ABCDEFG","name":"general","type":"channel","mode":"browser","export":true}]}`,
@@ -2797,11 +2809,11 @@ func TestRunDoctorDualRoleExitIndependence(t *testing.T) {
 	home := t.TempDir()
 	d := runDoctorChecks(&buf, home, "linux")
 
-	// 4 baseline + collector (Chrome, Slack tab, token, SSH) + server
-	// (data dir, ingest listening, slack.db); the collector's ingest
-	// health check fails on the HTTP 500.
-	if d.passCount != 11 || d.warnCount != 0 || d.failCount != 1 {
-		t.Errorf("counts = pass %d, warn %d, fail %d; want 11/0/1\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
+	// 4 baseline + collector (Chrome, Slack tab, token, Ollama, model,
+	// SSH) + server (data dir, ingest listening, slack.db); the
+	// collector's ingest health check fails on the HTTP 500.
+	if d.passCount != 13 || d.warnCount != 0 || d.failCount != 1 {
+		t.Errorf("counts = pass %d, warn %d, fail %d; want 13/0/1\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
 	}
 	if d.failCount <= 0 {
 		t.Fatalf("failCount = %d; runDoctor would not exit 1 with a failing collector suite", d.failCount)
@@ -3126,6 +3138,11 @@ func TestRunInit_NewCollectorWritesCollectorSection(t *testing.T) {
 			result, err := config.LoadSettings(settingsPath)
 			if err != nil {
 				t.Fatalf("LoadSettings round-trip failed: %v", err)
+			}
+			// collect-push-required FR-008: a collector init enables the
+			// Granite Guardian classifier collect requires.
+			if oc := result.Settings.Ollama; oc == nil || !oc.Enabled {
+				t.Errorf("ollama = %+v after init --role collector, want enabled (FR-008):\n%s", oc, raw)
 			}
 			if err := result.Settings.Validate(); err != nil {
 				t.Errorf("round-tripped settings failed Settings.Validate: %v", err)
@@ -4556,8 +4573,17 @@ func TestMergeSettings_ReplacesChosenRoleAndPreservesInactive(t *testing.T) {
 			if merged.LogLevel != tt.existing.LogLevel {
 				t.Errorf("logLevel = %q after the merge, want the loaded %q", merged.LogLevel, tt.existing.LogLevel)
 			}
-			if merged.Ollama != tt.existing.Ollama {
-				t.Errorf("ollama section pointer changed across the merge — the optional filter config must survive role merges untouched")
+			// The ollama section survives a server merge untouched and an
+			// already-enabled one survives a collector merge untouched; a
+			// collector merge onto a host without one enables it
+			// (collect-push-required FR-008, pinned in
+			// TestCollectorOllama_EnablesClassifier).
+			if tt.role == initRoleServer || tt.existing.Ollama != nil {
+				if merged.Ollama != tt.existing.Ollama {
+					t.Errorf("ollama section pointer changed across the merge — want it untouched here")
+				}
+			} else if merged.Ollama == nil || !merged.Ollama.Enabled {
+				t.Errorf("ollama = %+v after a collector merge onto a host without one, want it enabled (FR-008)", merged.Ollama)
 			}
 
 			// The caller's settings are never mutated.
@@ -5694,4 +5720,36 @@ func TestSetupBrowserCmd_RetainedAndDocumented(t *testing.T) {
 	if !strings.Contains(setupBrowserCmd.Long, "5-step") {
 		t.Error("setupBrowserCmd.Long must still describe the 5-step wizard")
 	}
+}
+
+// TestCollectorOllama_EnablesClassifier pins collect-push-required FR-008:
+// init --role collector leaves ollama enabled — an absent section becomes
+// one with the default endpoint and model, a disabled one is enabled with
+// its endpoint and model kept (without writing through the caller's
+// struct), and an enabled one is returned as is so re-runs stay
+// byte-equal.
+func TestCollectorOllama_EnablesClassifier(t *testing.T) {
+	t.Run("absent section gets defaults", func(t *testing.T) {
+		got := collectorOllama(nil)
+		want := config.OllamaConfig{Enabled: true, Endpoint: config.DefaultOllamaEndpoint, Model: config.DefaultOllamaModel}
+		if got == nil || *got != want {
+			t.Errorf("collectorOllama(nil) = %+v, want %+v", got, want)
+		}
+	})
+	t.Run("disabled section is enabled and keeps its endpoint", func(t *testing.T) {
+		existing := &config.OllamaConfig{Enabled: false, Endpoint: "http://gpu:11434"}
+		got := collectorOllama(existing)
+		if got == nil || !got.Enabled || got.Endpoint != "http://gpu:11434" || got.Model != "" {
+			t.Errorf("collectorOllama(disabled) = %+v, want enabled with endpoint kept and model untouched", got)
+		}
+		if existing.Enabled {
+			t.Error("collectorOllama wrote through the caller's section, want a copy")
+		}
+	})
+	t.Run("enabled section is returned as is", func(t *testing.T) {
+		existing := &config.OllamaConfig{Enabled: true, Model: "custom"}
+		if got := collectorOllama(existing); got != existing {
+			t.Errorf("collectorOllama(enabled) = %p, want the same pointer %p", got, existing)
+		}
+	})
 }
