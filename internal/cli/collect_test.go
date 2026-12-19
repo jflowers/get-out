@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/collector"
@@ -1105,6 +1107,56 @@ func TestCollectRun_WireChromeAuthErrorsExit4AndCloseRuns(t *testing.T) {
 			t.Errorf("wire.close called %d times, want 1", closed)
 		}
 	})
+}
+
+// TestCollectRun_WireConnectFailureFromRealDialExitsOne pins the provenance
+// of the non-auth wiring failure (FR-015): the wire error must come from a
+// genuine collector.WireSlackClient connection failure — Chrome unreachable —
+// not a synthetic lookalike. A real connection-refused keeps
+// IsAuthError=false and exits 1; if WireSlackClient's connect step ever grew
+// an auth sentinel, this test flips with it while the synthetic-error tests
+// would stay green.
+func TestCollectRun_WireConnectFailureFromRealDialExitsOne(t *testing.T) {
+	// Reserve a loopback port, then release it so nothing listens there.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserving loopback port: %v", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	if err := l.Close(); err != nil {
+		t.Fatalf("releasing loopback port: %v", err)
+	}
+
+	resetCollectFlags(t)
+	useRawTreeEmitter(t)
+	dir := t.TempDir()
+	writeConversationsFile(t, dir, config.ConversationConfig{
+		ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
+	})
+
+	var wireErr error
+	wire := func(ctx context.Context) (collectClient, error) {
+		_, wireErr = collector.WireSlackClient(ctx, &chrome.Config{DebugPort: port, Timeout: 2 * time.Second})
+		return collectClient{}, wireErr
+	}
+
+	var out, errW bytes.Buffer
+	err = collectRun(context.Background(), &out, &errW, dir, wire, nil)
+	if err == nil {
+		t.Fatal("collectRun should fail when Chrome is unreachable")
+	}
+	if wireErr == nil {
+		t.Fatal("WireSlackClient returned nil error for a connection-refused dial")
+	}
+	if collector.IsAuthError(wireErr) {
+		t.Errorf("IsAuthError(wireErr) = true, want false: a refused dial is a transport failure, not auth (%v)", wireErr)
+	}
+	if code := ExitCode(err); code != ExitUnexpected {
+		t.Errorf("exit code = %d, want ExitUnexpected (%d) for the real dial failure (err: %v)", code, ExitUnexpected, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, collector.StateFileName)); statErr == nil {
+		t.Error("the state file exists, want no state write for a run that never started")
+	}
 }
 
 // TestPortFromHostPort pins the port derivation loadPushConfig leans on:
