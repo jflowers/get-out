@@ -122,8 +122,13 @@ This supersedes `openspec/changes/enterprise-grid-all-cookies` (#196/#197).
   removes `extractedCreds` and token/cookie previews.
 - `.specify/memory/constitution.md`, `README.md`, `AGENTS.md`: Updated to match
   the in-browser execution model.
-- No new external Go dependencies (uses existing `chromedp` / `cdproto/runtime`
-  and stdlib `net/http`).
+- Website: unbound-force/website#826 tracks the post-merge documentation work
+  (setup guide, collect troubleshooting, doctor docs, and blog/tutorial
+  opportunities), filed before merge per the docs gate.
+- No new external Go dependencies: `gobwas/ws` (already an indirect dependency
+  via `chromedp`) is promoted to a direct `require` for the hermetic CDP
+  stand-in test; production code uses existing `chromedp` / `cdproto/runtime`
+  and stdlib `net/http`.
 - Operator-visible: `collect` depends on the Slack tab staying alive and signed
   in for the duration of a run; if the tab is not signed in or signs out
   mid-run, `collect` stops cleanly with exit `4` without sending unauthenticated
