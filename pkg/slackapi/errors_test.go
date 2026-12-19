@@ -113,7 +113,7 @@ func TestClassifyError(t *testing.T) {
 
 func TestIsAuthError_FromAPIError(t *testing.T) {
 	// APIError with auth-related codes should be detected as auth errors
-	authCodes := []string{ErrCodeInvalidAuth, ErrCodeTokenRevoked, ErrCodeAccountInactive, ErrCodeNotAuthed}
+	authCodes := []string{ErrCodeInvalidAuth, ErrCodeTokenRevoked, ErrCodeAccountInactive, ErrCodeNotAuthed, ErrCodeDBSCCookieInvalid}
 	for _, code := range authCodes {
 		err := &APIError{Code: code}
 		if !IsAuthError(err) {

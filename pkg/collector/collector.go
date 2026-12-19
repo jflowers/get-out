@@ -170,6 +170,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"regexp"
 	"slices"
@@ -252,90 +253,70 @@ type SlackClient interface {
 // double the same way.
 var _ SlackClient = (*slackapi.Client)(nil)
 
-// SlackClientWire is the production Slack wiring WireSlackClient
-// returns: the real browser-mode *slackapi.Client together with the
-// workspace identity its credentials were extracted for — exactly the
-// two browser-session values Options carries (Client and TeamID).
+// SlackClientWire is the production Slack wiring WireSlackClient returns: the
+// Chrome-backed *slackapi.Client, the non-secret workspace identity discovered
+// from the signed-in tab, and a Close cleanup hook that releases the CDP
+// WebSocket connection without closing the user's browser tabs.
 //
-// The token and cookie never surface on this type: they are sealed
-// inside the client, whose request loop keeps them off every error
-// path the collector observes (credential hygiene, research.md NFR).
+// No Slack credentials ever cross into Go memory: the in-browser transport
+// reads xoxc- inside Chrome and relies on Chrome's native DBSC cookie jar.
 type SlackClientWire struct {
-	// Client is the browser-mode *slackapi.Client (xoxc token + d
-	// cookie). It satisfies SlackClient by structural typing, and every
-	// fetch the collector issues flows through its request loop behind
-	// the shared rate limiter (FR-016).
+	// Client is the Chrome-backed *slackapi.Client. It satisfies SlackClient
+	// by structural typing, and every fetch the collector issues flows through
+	// its request loop behind the shared rate limiter (FR-016).
 	Client *slackapi.Client
 
-	// TeamID is the workspace identity the credentials belong to, read
-	// from the same localConfig_v2 team entry that yielded the token —
-	// the identity auth.test would report for these credentials. It
-	// feeds Options.TeamID, which New validates against the rawrecord
-	// safe-ID charset before any RecordPath derivation.
+	// TeamID is the workspace or Enterprise Grid org identity discovered
+	// passively from the signed-in tab's localConfig_v2.
 	TeamID string
+
+	// Close closes the underlying Chrome CDP WebSocket connection without
+	// sending Target.closeTarget. Always non-nil on a successful wire; safe
+	// to call multiple times.
+	Close func()
 }
 
-// WireSlackClient extracts Slack credentials from the machine's browser
-// session and constructs the real *slackapi.Client the collector runs
-// on in production (FR-001, FR-002, FR-016; research.md Decision 5).
-//
-// The wiring is: chrome.Connect attaches to the Chrome debug port (a
-// nil cfg selects chrome.DefaultConfig — port 9222, 30s timeout);
-// Session.ExtractCredentials reads the xoxc token from localStorage's
-// localConfig_v2 and the d cookie from the Slack tab; and
-// slackapi.NewBrowserClient builds the browser-mode client, whose
-// request loop paces every call through a RateLimiter built from
-// DefaultTierIntervals — Tier 3, 1200ms, for conversations.history and
-// conversations.replies, and Tier 4, 600ms, for users.info. The
-// collector adds no second limiter, retry loop, or sleep: each fetch
-// waits on the limiter, records success or rate limit, and retries a
-// 429 up to 3 times inside that loop, and the collector's strictly
-// sequential walks are what keep every call behind it (FR-016).
-//
-// ctx bounds the target-discovery call and is handed to pkg/chrome per
-// its contract; the CDP session itself deliberately outlives caller
-// cancellation so a Ctrl+C never closes the user's browser tabs (see
-// pkg/chrome).
-//
-// The returned wire carries the client and the TeamID the extraction
-// observed, with the credentials themselves sealed inside the client.
-// Credentials are extracted before the collector is constructed
-// (FR-001), so a connection or extraction failure returns an error
-// here and a run never starts — the fail-fast contract of the auth
-// edge case.
-
-// newBrowserSlackClient builds the browser-mode Slack API client from the
-// extracted credentials, choosing the fields the client needs: the token
-// and the full multi-pair CookieHeader. It must never pass creds.Cookie —
-// the bare d-cookie value that exists for display and logging — because
-// Enterprise Grid authentication needs every slack.com cookie on the wire
-// (#196). It is a package-level variable, mirroring internal/cli's
-// slackValidateAuth seam: the success path of WireSlackClient needs a live
-// CDP session, so tests exercise the seam directly to pin the field choice.
-var newBrowserSlackClient = func(creds *chrome.SlackCredentials, opts ...slackapi.ClientOption) *slackapi.Client {
-	return slackapi.NewBrowserClient(creds.Token, creds.CookieHeader, opts...)
+// newChromeSlackClient builds the Chrome-backed Slack API client from the
+// in-browser transport and discovered WorkspaceInfo, targeting the workspace's
+// API base URL (e.g., https://redhat.enterprise.slack.com/api). Package-level
+// variable so unit tests can exercise the client construction without a live
+// Chrome process.
+var newChromeSlackClient = func(transport http.RoundTripper, ws *chrome.WorkspaceInfo, opts ...slackapi.ClientOption) *slackapi.Client {
+	baseOpts := []slackapi.ClientOption{slackapi.WithBaseURL(ws.APIBaseURL())}
+	baseOpts = append(baseOpts, opts...)
+	return slackapi.NewChromeClient(transport, baseOpts...)
 }
 
+// WireSlackClient connects to Chrome's CDP port, passively discovers an
+// authenticated Slack tab, constructs a Chrome-backed *slackapi.Client routed
+// through that tab's window.fetch, and validates the session with auth.test
+// before returning.
+//
+// Chrome connection failures return a non-auth error (exit 1 in collect);
+// missing/unsigned-in Slack tabs or failed auth.test return an error matching
+// IsAuthError (exit 4 in collect).
 func WireSlackClient(ctx context.Context, cfg *chrome.Config) (*SlackClientWire, error) {
 	session, err := chrome.Connect(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("collector: connecting to the browser session: %w", err)
 	}
-	// Close is a documented no-op today — the CDP session intentionally
-	// outlives this call so cancellation never closes the user's tabs —
-	// but the defer keeps the wiring correct should pkg/chrome ever grow
-	// real cleanup. The extracted credentials are all the client needs;
-	// nothing downstream touches the session.
-	defer session.Close()
 
-	creds, err := session.ExtractCredentials(ctx)
+	transport, ws, err := session.SlackTransport(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("collector: extracting Slack credentials from the browser session: %w", err)
+		session.Close()
+		return nil, fmt.Errorf("collector: attaching to the Slack browser tab: %w", err)
+	}
+
+	client := newChromeSlackClient(transport, ws)
+	if _, err := client.ValidateAuth(ctx); err != nil {
+		session.Close()
+		return nil, fmt.Errorf("collector: validating Slack browser session: %w", err)
 	}
 
 	return &SlackClientWire{
-		Client: newBrowserSlackClient(creds),
-		TeamID: creds.TeamID,
+		Client: client,
+		TeamID: ws.TeamID,
+		Close:  session.Close,
 	}, nil
 }
 

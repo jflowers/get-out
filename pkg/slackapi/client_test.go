@@ -23,10 +23,10 @@ func newTestServer(t *testing.T, handlers map[string]http.HandlerFunc) *httptest
 	return httptest.NewServer(mux)
 }
 
-// newBrowserTestClient creates a browser-mode client wired to the test server.
+// newBrowserTestClient creates a Chrome-mode client wired to the test server.
 // Uses a no-op rate limiter to avoid real pacing delays in tests.
 func newBrowserTestClient(server *httptest.Server) *Client {
-	return NewBrowserClient("test-token", "d=test-cookie",
+	return NewChromeClient(server.Client().Transport,
 		WithBaseURL(server.URL),
 		WithHTTPClient(server.Client()),
 		WithRateLimiter(NoOpRateLimiter()),
@@ -73,7 +73,7 @@ func TestDoRequest_Success(t *testing.T) {
 	}
 }
 
-func TestDoRequest_AuthHeaders_BrowserMode(t *testing.T) {
+func TestDoRequest_AuthHeaders_ChromeModeSendsNoCredentials(t *testing.T) {
 	var gotAuth, gotCookie string
 	server := newTestServer(t, map[string]http.HandlerFunc{
 		"/auth.test": func(w http.ResponseWriter, r *http.Request) {
@@ -91,43 +91,63 @@ func TestDoRequest_AuthHeaders_BrowserMode(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if gotAuth != "Bearer test-token" {
-		t.Errorf("expected Authorization='Bearer test-token', got %q", gotAuth)
+	if gotAuth != "" {
+		t.Errorf("expected no Authorization header in Chrome mode, got %q", gotAuth)
 	}
-	if gotCookie != "d=test-cookie" {
-		t.Errorf("expected Cookie='d=test-cookie', got %q", gotCookie)
+	if gotCookie != "" {
+		t.Errorf("expected no Cookie header in Chrome mode, got %q", gotCookie)
 	}
 }
 
-// TestDoRequest_SendsFullCookieHeader locks the Enterprise Grid fix (#196):
-// browser mode forwards the full multi-pair cookie header as-is. The
-// single-pair "d=test-cookie" fixture the other tests share is invariant
-// across the old d-only implementation and this one; only a multi-pair
-// header — kept verbatim, %20 encoding included — distinguishes as-is
-// forwarding of the full header from building "d=<value>" from a bare
-// value.
-func TestDoRequest_SendsFullCookieHeader(t *testing.T) {
-	const fullHeader = "d=v1; b=v2; d-s=a%20b"
-	var gotCookie string
+func TestDoRequest_HTTPAuthStatusCodes(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusFound} {
+		t.Run(fmt.Sprintf("HTTP_%d", code), func(t *testing.T) {
+			server := newTestServer(t, map[string]http.HandlerFunc{
+				"/auth.test": func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(code)
+				},
+			})
+			defer server.Close()
+
+			httpClient := server.Client()
+			httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+			client := NewChromeClient(httpClient.Transport,
+				WithBaseURL(server.URL),
+				WithHTTPClient(httpClient),
+				WithRateLimiter(NoOpRateLimiter()),
+			)
+			var resp AuthTestResponse
+			err := client.doRequest(context.Background(), "POST", "auth.test", nil, &resp)
+			if err == nil {
+				t.Fatalf("doRequest() = nil, want AuthError for HTTP %d", code)
+			}
+			if !IsAuthError(err) {
+				t.Errorf("IsAuthError(%v) = false, want true for HTTP %d", err, code)
+			}
+		})
+	}
+}
+
+func TestValidateAuth_DBSCCookieInvalid(t *testing.T) {
 	server := newTestServer(t, map[string]http.HandlerFunc{
 		"/auth.test": func(w http.ResponseWriter, r *http.Request) {
-			gotCookie = r.Header.Get("Cookie")
-			json.NewEncoder(w).Encode(map[string]interface{}{"ok": true})
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"ok":    false,
+				"error": ErrCodeDBSCCookieInvalid,
+			})
 		},
 	})
 	defer server.Close()
 
-	client := NewBrowserClient("test-token", fullHeader,
-		WithBaseURL(server.URL),
-		WithHTTPClient(server.Client()),
-		WithRateLimiter(NoOpRateLimiter()),
-	)
-	var resp AuthTestResponse
-	if err := client.doRequest(context.Background(), "POST", "auth.test", nil, &resp); err != nil {
-		t.Fatalf("doRequest() error = %v, want nil", err)
+	client := newBrowserTestClient(server)
+	_, err := client.ValidateAuth(context.Background())
+	if err == nil {
+		t.Fatal("ValidateAuth() = nil, want AuthError")
 	}
-	if gotCookie != fullHeader {
-		t.Errorf("Cookie header = %q, want full header %q forwarded verbatim", gotCookie, fullHeader)
+	if !IsAuthError(err) {
+		t.Errorf("IsAuthError(%v) = false, want true for dbsc_cookie_invalid", err)
 	}
 }
 
@@ -1155,7 +1175,7 @@ func TestDownloadFile_Success(t *testing.T) {
 	}
 }
 
-func TestDownloadFile_AuthHeaders(t *testing.T) {
+func TestDownloadFile_ChromeModeSendsNoCredentials(t *testing.T) {
 	var gotAuth, gotCookie string
 	server := newTestServer(t, map[string]http.HandlerFunc{
 		"/files/download": func(w http.ResponseWriter, r *http.Request) {
@@ -1175,40 +1195,11 @@ func TestDownloadFile_AuthHeaders(t *testing.T) {
 		t.Errorf("expected data='ok', got %q", string(data))
 	}
 
-	if gotAuth != "Bearer test-token" {
-		t.Errorf("expected Authorization='Bearer test-token', got %q", gotAuth)
+	if gotAuth != "" {
+		t.Errorf("expected no Authorization header in Chrome mode, got %q", gotAuth)
 	}
-	if gotCookie != "d=test-cookie" {
-		t.Errorf("expected Cookie='d=test-cookie', got %q", gotCookie)
-	}
-}
-
-// TestDownloadFile_SendsFullCookieHeader locks the Enterprise Grid fix
-// (#196) on the download path too: DownloadFile forwards the full
-// multi-pair cookie header as-is, verbatim. The shared single-pair
-// fixture cannot distinguish as-is forwarding from rebuilding a d-only
-// header; a multi-pair header can.
-func TestDownloadFile_SendsFullCookieHeader(t *testing.T) {
-	const fullHeader = "d=v1; b=v2; d-s=a%20b"
-	var gotCookie string
-	server := newTestServer(t, map[string]http.HandlerFunc{
-		"/files/download": func(w http.ResponseWriter, r *http.Request) {
-			gotCookie = r.Header.Get("Cookie")
-			w.Write([]byte("ok"))
-		},
-	})
-	defer server.Close()
-
-	client := NewBrowserClient("test-token", fullHeader,
-		WithBaseURL(server.URL),
-		WithHTTPClient(server.Client()),
-		WithRateLimiter(NoOpRateLimiter()),
-	)
-	if _, err := client.DownloadFile(context.Background(), server.URL+"/files/download"); err != nil {
-		t.Fatalf("DownloadFile() error = %v, want nil", err)
-	}
-	if gotCookie != fullHeader {
-		t.Errorf("Cookie header = %q, want full header %q forwarded verbatim", gotCookie, fullHeader)
+	if gotCookie != "" {
+		t.Errorf("expected no Cookie header in Chrome mode, got %q", gotCookie)
 	}
 }
 
@@ -1436,7 +1427,7 @@ func TestClientMode(t *testing.T) {
 		newFn    func(*httptest.Server) *Client
 		wantMode AuthMode
 	}{
-		{"browser mode", AuthModeBrowser, newBrowserTestClient, AuthModeBrowser},
+		{"chrome mode", AuthModeChrome, newBrowserTestClient, AuthModeChrome},
 		{"api mode", AuthModeAPI, newAPITestClient, AuthModeAPI},
 	}
 

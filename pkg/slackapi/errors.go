@@ -20,18 +20,19 @@ func (e *APIError) Error() string {
 
 // Common Slack API error codes
 const (
-	ErrCodeRateLimited     = "ratelimited"
-	ErrCodeInvalidAuth     = "invalid_auth"
-	ErrCodeTokenRevoked    = "token_revoked"
-	ErrCodeAccountInactive = "account_inactive"
-	ErrCodeNotAuthed       = "not_authed"
-	ErrCodeChannelNotFound = "channel_not_found"
-	ErrCodeUserNotFound    = "user_not_found"
-	ErrCodeMissingScope    = "missing_scope"
-	ErrCodeAccessDenied    = "access_denied"
-	ErrCodeNotInChannel    = "not_in_channel"
-	ErrCodeThreadNotFound  = "thread_not_found"
-	ErrCodeMessageNotFound = "message_not_found"
+	ErrCodeRateLimited       = "ratelimited"
+	ErrCodeInvalidAuth       = "invalid_auth"
+	ErrCodeTokenRevoked      = "token_revoked"
+	ErrCodeAccountInactive   = "account_inactive"
+	ErrCodeNotAuthed         = "not_authed"
+	ErrCodeDBSCCookieInvalid = "dbsc_cookie_invalid"
+	ErrCodeChannelNotFound   = "channel_not_found"
+	ErrCodeUserNotFound      = "user_not_found"
+	ErrCodeMissingScope      = "missing_scope"
+	ErrCodeAccessDenied      = "access_denied"
+	ErrCodeNotInChannel      = "not_in_channel"
+	ErrCodeThreadNotFound    = "thread_not_found"
+	ErrCodeMessageNotFound   = "message_not_found"
 )
 
 // RateLimitError indicates the API rate limit was exceeded.
@@ -84,7 +85,7 @@ func IsAuthError(err error) bool {
 	}
 	if apiErr, ok := err.(*APIError); ok {
 		switch apiErr.Code {
-		case ErrCodeInvalidAuth, ErrCodeTokenRevoked, ErrCodeAccountInactive, ErrCodeNotAuthed:
+		case ErrCodeInvalidAuth, ErrCodeTokenRevoked, ErrCodeAccountInactive, ErrCodeNotAuthed, ErrCodeDBSCCookieInvalid:
 			return true
 		}
 	}
@@ -118,7 +119,7 @@ func classifyError(code string, retryAfter time.Duration) error {
 	switch code {
 	case ErrCodeRateLimited:
 		return &RateLimitError{RetryAfter: retryAfter}
-	case ErrCodeInvalidAuth, ErrCodeTokenRevoked, ErrCodeAccountInactive, ErrCodeNotAuthed:
+	case ErrCodeInvalidAuth, ErrCodeTokenRevoked, ErrCodeAccountInactive, ErrCodeNotAuthed, ErrCodeDBSCCookieInvalid:
 		return &AuthError{Code: code}
 	case ErrCodeChannelNotFound:
 		return &NotFoundError{ResourceType: "channel"}

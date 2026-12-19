@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -2233,8 +2234,11 @@ func newScriptedSlackServer(t *testing.T, log *slackRequestLog, history, replies
 // credentials are dummies: the server never validates them, and they never
 // surface on any error path the collector observes.
 func newScriptedBrowserClient(server *httptest.Server, opts ...slackapi.ClientOption) *slackapi.Client {
-	opts = append([]slackapi.ClientOption{slackapi.WithBaseURL(server.URL)}, opts...)
-	return slackapi.NewBrowserClient("xoxc-scripted", "d-scripted", opts...)
+	opts = append([]slackapi.ClientOption{
+		slackapi.WithBaseURL(server.URL),
+		slackapi.WithHTTPClient(server.Client()),
+	}, opts...)
+	return slackapi.NewChromeClient(server.Client().Transport, opts...)
 }
 
 // TestCollect_RateLimit_Transient429OnHistoryPage_BacksOffRetriesSamePageAndCompletes
@@ -2388,7 +2392,7 @@ func TestCollect_RateLimit_RepliesBurst_PacesThroughSharedLimiter_NoOpVsRealPaci
 		return summary, emitter
 	}
 
-	// The paced run uses the limiter NewBrowserClient builds by default —
+	// The paced run uses the limiter NewChromeClient builds by default —
 	// the production wiring's DefaultTierIntervals.
 	pacedSummary, pacedEmitter := runOnce(t)
 	pacedGaps := log.gapsFor("conversations.replies")
@@ -6808,45 +6812,53 @@ func TestCollect_BoundedMemory_FiftyThousandMessagesPeakHeapUnderBudget(t *testi
 
 // ---------- WireSlackClient seam tests ----------
 
-// TestNewBrowserSlackClient_PutsCookieHeaderOnTheWire pins the field choice
-// at the wiring seam: the client must carry the full multi-pair
-// CookieHeader, never the display-only Cookie. A regression to
-// creds.Cookie sends a header with no d= pair to Slack and breaks every
-// collect run on an Enterprise Grid workspace (#196). WireSlackClient's
-// success path needs a live CDP session, so the package-level seam —
-// mirroring internal/cli's withSlackValidateAuth — is the unit boundary:
-// build a client through it, drive one request at a stub server, and
-// assert the header that actually reaches the wire.
-func TestNewBrowserSlackClient_PutsCookieHeaderOnTheWire(t *testing.T) {
-	const wantCookie = "d=d-cookie-secret; b=abc123"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.Header.Get("Cookie"); got != wantCookie {
-			t.Errorf("client sent Cookie = %q, want the full multi-pair header %q", got, wantCookie)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"ok":      true,
-			"url":     "https://get-out.slack.com/",
-			"team":    "get-out",
-			"user":    "op",
-			"team_id": "T000",
-			"user_id": "U000",
-		})
-	}))
-	defer server.Close()
+// TestNewChromeSlackClient_UsesWorkspaceBaseURLAndSendsNoCredentials pins the
+// Chrome-backed wiring seam: the client targets the workspace API origin and
+// never attaches Authorization or Cookie headers in Go (authentication happens
+// exclusively inside the Chrome tab).
+func TestNewChromeSlackClient_UsesWorkspaceBaseURLAndSendsNoCredentials(t *testing.T) {
+	var gotURL, gotAuth, gotCookie string
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotURL = req.URL.String()
+		gotAuth = req.Header.Get("Authorization")
+		gotCookie = req.Header.Get("Cookie")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{
+				"ok": true,
+				"url": "https://redhat.enterprise.slack.com/",
+				"team": "Red Hat",
+				"user": "jflowers",
+				"team_id": "E030G10V24F",
+				"user_id": "U000"
+			}`)),
+			Request: req,
+		}, nil
+	})
 
-	creds := &chrome.SlackCredentials{
-		Token:        "xoxc-token-secret",
-		Cookie:       "d-cookie-secret", // display-only: must never reach the wire
-		CookieHeader: wantCookie,        // full header: what the API needs (#196)
-		TeamID:       "T000",
+	ws := &chrome.WorkspaceInfo{
+		TeamID:     "E030G10V24F",
+		TeamDomain: "redhat",
+		TeamURL:    "https://redhat.enterprise.slack.com/",
 	}
-	client := newBrowserSlackClient(creds,
-		slackapi.WithBaseURL(server.URL),
-		slackapi.WithHTTPClient(server.Client()),
-		slackapi.WithRateLimiter(slackapi.NoOpRateLimiter()),
-	)
+	client := newChromeSlackClient(rt, ws, slackapi.WithRateLimiter(slackapi.NoOpRateLimiter()))
 	if _, err := client.ValidateAuth(context.Background()); err != nil {
-		t.Fatalf("ValidateAuth() = %v, want success against the stub server", err)
+		t.Fatalf("ValidateAuth() = %v, want success", err)
 	}
+	if gotURL != "https://redhat.enterprise.slack.com/api/auth.test" {
+		t.Errorf("request URL = %q, want https://redhat.enterprise.slack.com/api/auth.test", gotURL)
+	}
+	if gotAuth != "" {
+		t.Errorf("Authorization = %q, want empty (in-page auth only)", gotAuth)
+	}
+	if gotCookie != "" {
+		t.Errorf("Cookie = %q, want empty (Chrome manages DBSC cookies)", gotCookie)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }

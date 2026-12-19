@@ -21,17 +21,30 @@ All data extraction MUST leverage an active authenticated Slack browser session 
 - Slack monitors for "Headless" flags; collection MUST attach to a headed Chrome session running the dedicated profile (`~/.get-out/chrome-data/`) — headless mode is not used
 - Rate limiting MUST be handled with exponential backoff for 429 responses
 
-### IV. Browser-Session API Extraction
+### IV. In-Browser Session API Execution
 
-Extraction speaks Slack's internal web API with credentials taken from the browser session — never a user-configured API token.
+Extraction speaks Slack's internal web API directly from inside the signed-in
+Chrome Slack tab via CDP `Runtime.evaluate` calling `window.fetch` — never by
+copying session cookies or `xoxc` tokens out of Chrome and never via a
+user-configured API token.
 
-- Extract the `xoxc` token from `localStorage.getItem('localConfig_v2')` and the `xoxd` session cookie (`pkg/chrome`)
-- Use authenticated POST requests to internal Slack endpoints:
+- Execute requests inside the authenticated Slack tab (`pkg/chrome.TabTransport`
+  implementing `http.RoundTripper` over direct page-target CDP WebSocket via
+  `chromedp.DialContext`), reading the `xoxc` token from
+  `localStorage.getItem('localConfig_v2')` in-page into the form POST body and
+  relying on Chrome's `credentials: "include"` cookie jar (preserving Device
+  Bound Session Credentials / DBSC rotation on Enterprise Grid)
+- Use authenticated POST requests (`?_x_gantry=true`, `redirect: "manual"`) to
+  internal Slack endpoints on the workspace API origin:
   - `/api/conversations.history` for message streams
   - `/api/conversations.replies` for nested threads
   - `/api/users.info` to resolve IDs to real names
+- Fail fast with exit 4 (`ExitAuth`) whenever the Slack tab is missing, stuck on
+  SSO/sign-in, missing `localConfig_v2`, or returns HTTP 401/403/3xx or
+  `dbsc_cookie_invalid`/`invalid_auth`; never copy cookies out of Chrome
 
-The DOM-scraping fallback designed for v1 was never implemented; the browser-session API path above is v2's only extraction mode.
+The DOM-scraping fallback designed for v1 was never implemented; in-browser API
+execution above is v2's only extraction mode.
 
 ### V. Concurrency & Resilience
 
@@ -43,7 +56,7 @@ The DOM-scraping fallback designed for v1 was never implemented; the browser-ses
 ### VI. Security First
 
 - NEVER hardcode `xoxc` tokens or session cookies in source code
-- Tokens MUST be read from the active browser session or environment variables at runtime
+- Slack session credentials (`xoxc` tokens and all `slack.com` cookies) MUST remain inside Chrome and MUST NOT be extracted into `get-out` memory, logs, or disk; Go reads only non-secret workspace metadata (`TeamID`, `TeamDomain`, `TeamURL`)
 - No credentials SHALL be persisted to disk in a form accessible beyond the owning user. Acceptable persistence methods: (a) explicitly encrypted storage, or (b) plain-text files written with mode 0600 (owner read/write only) on user-owned local storage. `token.json` and `credentials.json` use method (b); this is the approved pattern for this CLI tool.
 - Slack credentials live only on the collector host: the archive host's components (`ingest`, `build`, `serve`) neither read nor require them, and `serve` rejects credential-bearing settings keys at startup
 - The collector's `ingestEndpoint` MUST be an HTTPS URL, validated at configuration load
@@ -105,8 +118,8 @@ Access to the archive is gated by two independent layers.
 ├── internal/cli/         # Cobra commands: root, selfservice (init/doctor/setup-browser),
 │                         #   collect, ingest, build, serve, status; exit codes, helpers, spinner
 ├── pkg/
-│   ├── chrome/           # CDP client + browser-session credential extraction (xoxc/xoxd)
-│   ├── slackapi/         # Slack web API client (browser session) + rate limiting
+│   ├── chrome/           # Direct CDP page-target client + in-browser TabTransport (no credential extraction)
+│   ├── slackapi/         # Slack web API client (Chrome transport) + rate limiting
 │   ├── rawrecord/        # Raw JSONL record contract: schema, layout, dedup, validation
 │   ├── collector/        # Incremental streaming + ack-gated collector-state.json checkpoint
 │   ├── redact/           # Granite Guardian classification + redaction-before-push
@@ -158,4 +171,4 @@ When making changes, review and update as needed:
 - Security-related changes require explicit review
 - **All feature changes require documentation review before commit**
 
-**Version**: 2.0.0 | **Ratified**: 2026-02-03 | **Last Amended**: 2026-12-06 (#34 update-readme-agents-md-and-constitution)
+**Version**: 2.1.0 | **Ratified**: 2026-02-03 | **Last Amended**: 2026-12-18 (chrome-tab-slack-transport)

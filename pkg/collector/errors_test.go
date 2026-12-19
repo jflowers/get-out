@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/slackapi"
 )
 
@@ -442,5 +443,26 @@ func TestIsAuthError_TraversesJoinedErrors(t *testing.T) {
 	negative := errors.Join(errors.New("first failure"), errors.New("second failure"))
 	if IsAuthError(negative) {
 		t.Errorf("IsAuthError(joined plain errors) = true, want false")
+	}
+}
+
+func TestIsAuthError_RecognizesChromeAuthErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "ErrNoSlackTab", err: chrome.ErrNoSlackTab, want: true},
+		{name: "ErrNotSignedIn wrapped", err: fmt.Errorf("collector: %w", chrome.ErrNotSignedIn), want: true},
+		{name: "ErrAuthRedirect in ConversationError", err: &ConversationError{ConversationID: "C123", Op: OpConversationHistory, Err: chrome.ErrAuthRedirect}, want: true},
+		{name: "dbsc_cookie_invalid", err: &slackapi.AuthError{Code: slackapi.ErrCodeDBSCCookieInvalid}, want: true},
+		{name: "Chrome unreachable connection error stays non-auth", err: fmt.Errorf("connecting to Chrome: connection refused"), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsAuthError(tt.err); got != tt.want {
+				t.Errorf("IsAuthError(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
 	}
 }
