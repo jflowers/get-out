@@ -47,6 +47,7 @@ change adds a user-facing CLI command
 documentation MUST be filed before the
 implementing PR merges (alongside T048/T049
 local docs tasks).
+*(Superseded 2026-12-07: get-out is not an Unbound Force project and has no website; the gate was removed from AGENTS.md and no `unbound-force/website` issue is required.)*
 
 ## Project Structure
 

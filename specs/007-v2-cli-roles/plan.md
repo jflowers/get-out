@@ -39,7 +39,7 @@ Update the three self-service CLI commands `init`, `doctor`, and `status` for th
 
 **Re-check after Phase 1 design: PASS.** Detailed design in `research.md`, `data-model.md`, and `contracts/cli.md` preserves all principles: browser-only token path (I), Go single binary (II), bounded probe timeouts without new stealth surface (III), no extraction change (IV), atomic init + non-blocking status preserving checkpoint contract (V), 0600/no-secret-log/traversal/HTTPS/allow-list/loopback enforced by reusing `pkg/config` validators (VI), retired output surfaces stay retired (VII/VIII), docs tracked.
 
-**Website Documentation Gate (AGENTS.md)**: This change updates user-facing CLI commands (`get-out init --role`, role-aware `get-out doctor`, `get-out status --source`) and the onboarding flow for both v2 roles. A GitHub issue in `unbound-force/website` tracking required documentation updates MUST be filed before the implementing PR merges.
+**Website Documentation Gate (AGENTS.md)**: This change updates user-facing CLI commands (`get-out init --role`, role-aware `get-out doctor`, `get-out status --source`) and the onboarding flow for both v2 roles. A GitHub issue in `unbound-force/website` tracking required documentation updates MUST be filed before the implementing PR merges. *(Superseded 2026-12-07: get-out is not an Unbound Force project and has no website; the gate was removed from AGENTS.md and no `unbound-force/website` issue is required.)*
 
 ## Project Structure
 
