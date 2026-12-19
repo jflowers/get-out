@@ -725,6 +725,7 @@ preserves the single-responsibility boundary.
   issue in `unbound-force/website` MUST be filed before the
   implementing PR merges: the onboarding CLI surface for
   both v2 roles changed.
+  *(Superseded 2026-12-07: get-out is not an Unbound Force project and has no website; the gate was removed from AGENTS.md and no `unbound-force/website` issue is required.)*
 - Content opportunity acknowledgment (curator
   thresholds): the role-aware init wizard and two-host v2
   onboarding flow are tutorial-eligible (multi-step

@@ -84,7 +84,7 @@ SSH (VI), bounded-memory streaming (V).
 flags (`get-out collect --full`, `--conversation`) and a behavioral contract
 (exit codes, SSH tunnel reuse). An issue in `unbound-force/website` tracking
 required docs MUST be filed before the implementing PR merges (tracked as
-task in phase).
+task in phase). *(Superseded 2026-12-07: get-out is not an Unbound Force project and has no website; the gate was removed from AGENTS.md and no `unbound-force/website` issue is required.)*
 
 ## Project Structure
 
