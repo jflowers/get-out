@@ -1,5 +1,7 @@
-// Package chrome provides browser automation for connecting to existing
-// Chrome/Chromium sessions and extracting Slack authentication tokens.
+// Package chrome connects to an existing headed Chrome/Chromium browser over
+// the Chrome DevTools Protocol (CDP), discovers an authenticated Slack tab, and
+// executes Slack Web API calls inside that tab via window.fetch so session
+// tokens and Device Bound Session Credentials (DBSC) cookies never leave Chrome.
 package chrome
 
 import (
@@ -10,29 +12,33 @@ import (
 	"net/http"
 	neturl "net/url"
 	"strings"
+	"sync"
 	"time"
-
-	"github.com/chromedp/chromedp"
 )
 
-// Session represents a connection to a Chrome browser with an active Slack session.
+// Session represents a connection to a Chrome browser's CDP debugging port.
+// Connections to individual Slack page targets are dialed on demand via
+// chromedp.DialContext and closed safely on Session.Close without ever creating
+// blank tabs or sending Target.closeTarget.
 type Session struct {
-	allocCtx    context.Context
-	allocCancel context.CancelFunc
-	ctx         context.Context
-	debugPort   int
+	debugPort  int
+	timeout    time.Duration
+	httpClient *http.Client
 
-	// Extracted credentials
-	Token  string // xoxc token from localStorage
-	Cookie string // xoxd cookie value
+	mu      sync.Mutex
+	closers []io.Closer
+
+	// dialTarget dials a page target's webSocketDebuggerUrl. Nil selects the
+	// production chromedp.DialContext executor; tests may override it.
+	dialTarget func(ctx context.Context, wsURL string) (TabExecutor, error)
 }
 
 // Config holds configuration for connecting to Chrome.
 type Config struct {
-	// DebugPort is the Chrome DevTools Protocol port (default: 9222)
+	// DebugPort is the Chrome DevTools Protocol port (default: 9222).
 	DebugPort int
 
-	// Timeout for operations
+	// Timeout for CDP discovery operations (default: 30s).
 	Timeout time.Duration
 }
 
@@ -44,82 +50,118 @@ func DefaultConfig() *Config {
 	}
 }
 
-// Connect establishes a connection to an existing Chrome browser session.
-// The browser must be started with remote debugging enabled:
-//
-//	Chrome: --remote-debugging-port=9222
-//	Zen:    Similar flag or via browser settings
-//
-// Example browser launch:
-//
-//	/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome --remote-debugging-port=9222
+type cdpVersion struct {
+	Browser              string `json:"Browser"`
+	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+}
+
+// Connect verifies that Chrome is listening on the configured CDP debugging
+// port without creating any new browser tabs.
 func Connect(ctx context.Context, cfg *Config) (*Session, error) {
 	if cfg == nil {
 		cfg = DefaultConfig()
 	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
 
-	debugURL := fmt.Sprintf("ws://127.0.0.1:%d", cfg.DebugPort)
+	httpClient := &http.Client{Timeout: timeout}
+	versionURL := fmt.Sprintf("http://127.0.0.1:%d/json/version", cfg.DebugPort)
 
-	// IMPORTANT: Use context.Background() for the allocator, NOT the caller's ctx.
-	// If we used the caller's ctx (which is cancelled on Ctrl+C), the cancellation
-	// would cascade through chromedp and send Target.closeTarget CDP commands,
-	// closing the user's browser tabs (including the Slack tab).
-	allocCtx, allocCancel := chromedp.NewRemoteAllocator(context.Background(), debugURL)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
-	// Create browser context — this opens a new blank tab for our use.
-	// We intentionally discard the cancel func: calling it would send
-	// Target.closeTarget and close the blank tab or attached target.
-	browserCtx, _ := chromedp.NewContext(allocCtx)
-
-	// Test connection using the caller's timeout, but don't attach
-	// the caller's ctx to the chromedp tree.
-	testCtx, testCancel := context.WithTimeout(browserCtx, cfg.Timeout)
-	defer testCancel()
-
-	var title string
-	err := chromedp.Run(testCtx,
-		chromedp.Title(&title),
-	)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, versionURL, nil)
 	if err != nil {
-		allocCancel()
-		return nil, fmt.Errorf("failed to connect to browser at %s: %w", debugURL, err)
+		return nil, fmt.Errorf("failed to create browser version request: %w", err)
+	}
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to browser at http://127.0.0.1:%d: %w", cfg.DebugPort, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("browser at http://127.0.0.1:%d returned HTTP %d on /json/version", cfg.DebugPort, resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1*1024*1024))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read browser version response: %w", err)
+	}
+
+	var ver cdpVersion
+	if err := json.Unmarshal(body, &ver); err != nil {
+		return nil, fmt.Errorf("failed to parse browser version response: %w", err)
+	}
+	if ver.WebSocketDebuggerURL == "" {
+		return nil, fmt.Errorf("browser at http://127.0.0.1:%d did not advertise webSocketDebuggerUrl", cfg.DebugPort)
 	}
 
 	return &Session{
-		allocCtx:    allocCtx,
-		allocCancel: allocCancel,
-		ctx:         browserCtx,
-		debugPort:   cfg.DebugPort,
+		debugPort:  cfg.DebugPort,
+		timeout:    timeout,
+		httpClient: httpClient,
 	}, nil
 }
 
-// Close releases resources associated with the session.
-// It intentionally does NOT close any browser tabs.
-// The allocator and browser contexts are decoupled from the caller's
-// context specifically to prevent Ctrl+C from closing tabs.
+// Close releases any CDP WebSocket connections opened through this session.
+// It closes only the client-side sockets and never sends Target.closeTarget,
+// leaving all user browser tabs open.
 func (s *Session) Close() {
-	// No-op: we intentionally don't cancel any chromedp contexts.
-	// Canceling the allocator or browser contexts would send CDP
-	// Target.closeTarget commands and close browser tabs.
-	// For a CLI process, resources are cleaned up on exit.
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	closers := s.closers
+	s.closers = nil
+	s.mu.Unlock()
+
+	for _, c := range closers {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
 }
 
-// Context returns the chromedp context for running actions.
-func (s *Session) Context() context.Context {
-	return s.ctx
+func (s *Session) registerCloser(c io.Closer) {
+	if c == nil {
+		return
+	}
+	s.mu.Lock()
+	s.closers = append(s.closers, c)
+	s.mu.Unlock()
+}
+
+func (s *Session) getHTTPClient() *http.Client {
+	if s.httpClient != nil {
+		return s.httpClient
+	}
+	return http.DefaultClient
 }
 
 // cdpTarget is the JSON structure returned by Chrome's /json/list endpoint.
 type cdpTarget struct {
-	ID    string `json:"id"`
-	Type  string `json:"type"`
-	Title string `json:"title"`
-	URL   string `json:"url"`
+	ID                   string `json:"id"`
+	Type                 string `json:"type"`
+	Title                string `json:"title"`
+	URL                  string `json:"url"`
+	WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
 }
 
-// ListTargets returns information about all browser tabs/targets.
-// Uses the CDP HTTP endpoint directly, which is more reliable than
-// chromedp.Targets() when connected to a remote browser.
+// TargetInfo contains information about a browser tab.
+type TargetInfo struct {
+	TargetID             string
+	Type                 string
+	Title                string
+	URL                  string
+	WebSocketDebuggerURL string
+}
+
+// ListTargets returns information about all browser tabs/targets from Chrome's
+// /json/list CDP HTTP endpoint.
 func (s *Session) ListTargets(ctx context.Context) ([]TargetInfo, error) {
 	listURL := fmt.Sprintf("http://127.0.0.1:%d/json/list", s.debugPort)
 
@@ -128,7 +170,7 @@ func (s *Session) ListTargets(ctx context.Context) ([]TargetInfo, error) {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := s.getHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list targets: %w", err)
 	}
@@ -147,44 +189,36 @@ func (s *Session) ListTargets(ctx context.Context) ([]TargetInfo, error) {
 	var result []TargetInfo
 	for _, t := range targets {
 		result = append(result, TargetInfo{
-			TargetID: t.ID,
-			Type:     t.Type,
-			Title:    t.Title,
-			URL:      t.URL,
+			TargetID:             t.ID,
+			Type:                 t.Type,
+			Title:                t.Title,
+			URL:                  t.URL,
+			WebSocketDebuggerURL: t.WebSocketDebuggerURL,
 		})
 	}
 	return result, nil
 }
 
-// TargetInfo contains information about a browser tab.
-type TargetInfo struct {
-	TargetID string
-	Type     string
-	Title    string
-	URL      string
-}
-
-// FindSlackTarget finds a browser tab with Slack loaded.
-// It looks for tabs with URLs containing "slack.com".
+// FindSlackTarget finds the highest-priority authenticated Slack page tab in
+// Chrome (preferring app.slack.com/client/... tabs over workspace-picker tabs).
+// Returns ErrNoSlackTab when Chrome is reachable but has no qualifying Slack tab.
 func (s *Session) FindSlackTarget(ctx context.Context) (*TargetInfo, error) {
 	targets, err := s.ListTargets(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	for _, t := range targets {
-		if t.Type == "page" && isSlackURL(t.URL) {
-			return &t, nil
-		}
+	candidates := orderSlackTargets(targets)
+	if len(candidates) == 0 {
+		return nil, ErrNoSlackTab
 	}
-
-	return nil, fmt.Errorf("no Slack tab found in browser")
+	t := candidates[0]
+	return &t, nil
 }
 
 // IsSlackURL checks if a URL belongs to Slack (slack.com or any *.slack.com subdomain).
 // It parses the URL and inspects the Host field to avoid false positives from URLs
 // that merely contain "slack.com" as a path segment (e.g. https://evil.com/slack.com).
-// Exported so CLI and other packages can use the same definition without duplicating it.
 func IsSlackURL(rawURL string) bool {
 	if rawURL == "" {
 		return false
@@ -193,9 +227,89 @@ func IsSlackURL(rawURL string) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	host := u.Hostname() // strips port if present
+	host := strings.ToLower(u.Hostname()) // strips port if present
 	return host == "slack.com" || strings.HasSuffix(host, ".slack.com")
 }
 
 // isSlackURL is the unexported alias used internally within this package.
 func isSlackURL(url string) bool { return IsSlackURL(url) }
+
+// unauthenticatedSlackPathPrefixes are path prefixes on *.slack.com that
+// represent sign-in, SSO, or onboarding flows rather than an active session.
+var unauthenticatedSlackPathPrefixes = []string{
+	"/signin",
+	"/sso/",
+	"/sso",
+	"/ssb/",
+	"/workspace-signin",
+	"/get-started",
+}
+
+// IsAuthenticatedSlackURL reports whether rawURL looks like an authenticated
+// Slack workspace page (rather than a sign-in page, SSO bounce, bare slack.com
+// marketing URL, or bare https://app.slack.com/ redirect root).
+func IsAuthenticatedSlackURL(rawURL string) bool {
+	if rawURL == "" {
+		return false
+	}
+	u, err := neturl.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	// Bare slack.com serves marketing/signin/API endpoints, never an active client tab.
+	if host == "slack.com" || !strings.HasSuffix(host, ".slack.com") {
+		return false
+	}
+
+	path := strings.ToLower(u.Path)
+	for _, prefix := range unauthenticatedSlackPathPrefixes {
+		if path == prefix || strings.HasPrefix(path, prefix) {
+			if prefix == "/sso" && path != "/sso" && !strings.HasPrefix(path, "/sso/") {
+				continue
+			}
+			return false
+		}
+	}
+
+	// app.slack.com only represents an open workspace when on /client/<teamID>...
+	if host == "app.slack.com" {
+		return extractClientTeamID(rawURL) != ""
+	}
+	return true
+}
+
+// isAppSlackClientURL reports whether rawURL is an https://app.slack.com/client/<team>...
+// URL, which holds Slack's localConfig_v2 in localStorage.
+func isAppSlackClientURL(rawURL string) bool {
+	u, err := neturl.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") &&
+		strings.EqualFold(u.Hostname(), "app.slack.com") &&
+		extractClientTeamID(rawURL) != ""
+}
+
+// orderSlackTargets filters targets to authenticated Slack page targets and
+// orders app.slack.com/client/... tabs first (preserving relative order within
+// each tier). On Enterprise Grid, Chrome often also holds a workspace-picker
+// tab at https://<org>.enterprise.slack.com/ whose origin does not contain
+// localConfig_v2.
+func orderSlackTargets(targets []TargetInfo) []TargetInfo {
+	var primary, secondary []TargetInfo
+	for _, t := range targets {
+		if t.Type != "page" || !IsAuthenticatedSlackURL(t.URL) {
+			continue
+		}
+		if isAppSlackClientURL(t.URL) {
+			primary = append(primary, t)
+		} else {
+			secondary = append(secondary, t)
+		}
+	}
+	return append(primary, secondary...)
+}

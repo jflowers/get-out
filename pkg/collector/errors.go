@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/slackapi"
 )
 
@@ -155,17 +156,16 @@ func (e *UserError) Error() string {
 func (e *UserError) Unwrap() error { return e.Err }
 
 // IsAuthError reports whether err — bare, wrapped in *ConversationError,
-// or wrapped in any other %w chain — is a Slack authentication failure.
-// It walks every link of the error chain and delegates each to
-// slackapi.IsAuthError.
+// or wrapped in any other %w chain — is a Slack authentication failure from
+// either pkg/slackapi (invalid_auth, dbsc_cookie_invalid, HTTP 401/403/3xx)
+// or pkg/chrome (missing Slack tab, unsigned-in tab, SSO redirect).
 //
 // Auth failures are global: the collector aborts the run immediately,
 // discards in-flight staging, and writes no state — per-conversation
-// isolation does not apply (spec auth edge case). Without the chain
-// walk a wrapped *slackapi.AuthError would silently lose that
-// run-aborting signal.
+// isolation does not apply (spec auth edge case). Chrome CDP connection
+// failures intentionally do NOT classify as auth errors (exit 1).
 func IsAuthError(err error) bool {
-	return anyChainLink(err, slackapi.IsAuthError)
+	return chrome.IsAuthError(err) || anyChainLink(err, slackapi.IsAuthError)
 }
 
 // IsNotFoundError reports whether err — bare or wrapped — is a Slack

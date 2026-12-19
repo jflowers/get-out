@@ -2148,24 +2148,15 @@ func (d *doctor) evalSlackTargets(targets []chrome.TargetInfo, slackURL string) 
 	d.pass(fmt.Sprintf("Slack tab found (%d tab(s))", slackCount))
 }
 
-// checkTokenValid checks C3 — the browser-credential token collect would
-// actually use (FR-008): the same pkg/chrome extraction path setup-browser
-// verifies (ExtractCredentials: xoxc token plus d cookie), validated
-// through slackapi's auth.test via a browser-mode client. Reusing that
-// path is the point — doctor must test the credentials collect will use,
-// not a parallel keychain read (research.md Decision 4 rejected the
-// keychain alternative for exactly this divergence risk).
+// checkTokenValid checks C3 — the in-browser Chrome session collect would
+// actually use (FR-008): attaches to the signed-in Slack tab via
+// session.SlackTransport and runs slackapi's auth.test inside Chrome, without
+// extracting cookies or tokens into Go memory.
 //
-// Outcomes: auth ok → pass naming the team; auth error → fail with the
-// setup-browser remediation; no Slack tab → a SKIP reported as warn,
-// never a pass and never a fail (spec Edge Case 4 — extraction needs a
-// signed-in tab, and its absence is C2's signal, not C3's). Connection
-// and listing failures are skips for the same reason C2 treats them as
-// warns: the browser state is unavailable, not the credentials.
-//
-// The credentials themselves never appear in output (FR-011: no token,
-// no cookie — only outcomes and remediation commands); the extracted
-// values cross straight from ExtractCredentials into the validate seam.
+// Outcomes: auth ok → pass naming the team; auth error or unsigned-in tab →
+// fail with the setup-browser remediation; no Slack tab → a SKIP reported as
+// warn, never a pass and never a fail (spec Edge Case 4). Connection and
+// listing failures are skips for the same reason C2 treats them as warns.
 func (d *doctor) checkTokenValid(port int) {
 	cfg := &chrome.Config{DebugPort: port, Timeout: 5 * time.Second}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2188,14 +2179,14 @@ func (d *doctor) checkTokenValid(port int) {
 		return
 	}
 
-	creds, err := session.ExtractCredentials(ctx)
+	transport, ws, err := session.SlackTransport(ctx)
 	if err != nil {
-		d.fail("Slack token: browser credentials unavailable — " + err.Error())
+		d.fail("Slack token: browser session unavailable — " + err.Error())
 		d.hint("Run: get-out setup-browser")
 		return
 	}
 
-	auth, err := slackValidateAuth(ctx, creds.Token, creds.CookieHeader)
+	auth, err := slackValidateAuth(ctx, transport, ws)
 	if err != nil {
 		d.fail("Slack token: not valid — " + err.Error())
 		d.hint("Run: get-out setup-browser")
@@ -2595,15 +2586,12 @@ var httpClient httpGetter = &http.Client{
 }
 
 // chromeSession is the subset of *chrome.Session the doctor checks rely
-// on: Decision 4's checkSlackTab (ListTargets, existing) and
-// checkTokenValid (ExtractCredentials, T026). The method signatures
-// mirror pkg/chrome's Session methods exactly, so *chrome.Session
-// satisfies the interface with no adapter. Close is part of the surface
-// because every check that connects defers session.Close(), matching the
-// existing checkSlackTab shape.
+// on: checkSlackTab (ListTargets) and checkTokenValid (SlackTransport).
+// The method signatures mirror pkg/chrome's Session methods exactly, so
+// *chrome.Session satisfies the interface with no adapter.
 type chromeSession interface {
 	ListTargets(ctx context.Context) ([]chrome.TargetInfo, error)
-	ExtractCredentials(ctx context.Context) (*chrome.SlackCredentials, error)
+	SlackTransport(ctx context.Context) (*chrome.TabTransport, *chrome.WorkspaceInfo, error)
 	Close()
 }
 
@@ -2651,16 +2639,12 @@ var newOllamaClient = func(endpoint, model string, opts ...ollama.Option) ollama
 	return ollama.NewClient(endpoint, model, opts...)
 }
 
-// slackValidateAuth validates extracted browser credentials against Slack's
-// auth.test through the same client construction collect's browser path
-// uses (Decision 4's checkTokenValid): a browser-mode client built from
-// the xoxc token and d cookie. A function var rather than a client var
-// because the credentials only exist mid-check; tests override it to hand
-// back a canned AuthTestResponse or error with no Slack session. The
-// credentials never cross this seam into output — only the auth outcome
-// does (FR-011: no token, no cookie).
-var slackValidateAuth = func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
-	return slackapi.NewBrowserClient(token, cookie).ValidateAuth(ctx)
+// slackValidateAuth validates the signed-in Chrome tab session against Slack's
+// auth.test through the same in-browser Chrome client construction collect
+// uses: slackapi.NewChromeClient over TabTransport with the workspace API base
+// URL. Credentials never leave Chrome.
+var slackValidateAuth = func(ctx context.Context, transport http.RoundTripper, ws *chrome.WorkspaceInfo) (*slackapi.AuthTestResponse, error) {
+	return slackapi.NewChromeClient(transport, slackapi.WithBaseURL(ws.APIBaseURL())).ValidateAuth(ctx)
 }
 
 // ---------------------------------------------------------------------------
@@ -2742,8 +2726,8 @@ Steps:
   1. Set up a dedicated Chrome profile for get-out
   2. Launch Chrome with remote debugging (or detect existing instance)
   3. Interactive prompt for Slack authentication
-  4. Detect Slack tab and extract credentials (token + cookie)
-  5. Validate credentials against the Slack API`,
+  4. Verify Slack tab & workspace (credentials stay inside Chrome)
+  5. Validate session against the Slack API inside Chrome`,
 	RunE: runSetupBrowser,
 }
 
@@ -2860,10 +2844,14 @@ func runSetupBrowser(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// Step 4: Verify Slack tab & extract credentials
-	fmt.Print("Step 4  Verify Slack & extract credentials ... ")
+	// Step 4: Verify Slack tab & attach in-browser transport
+	fmt.Print("Step 4  Verify Slack tab & workspace ... ")
 	slackTabFound := false
-	var creds interface{ GetToken() string }
+	var (
+		chromeSess *chrome.Session
+		transport  *chrome.TabTransport
+		workspace  *chrome.WorkspaceInfo
+	)
 	if stepFailed {
 		fmt.Println(dimStyle.Render("Skipped"))
 	} else {
@@ -2877,7 +2865,8 @@ func runSetupBrowser(cmd *cobra.Command, args []string) error {
 			fmt.Println(dimStyle.Render("  Could not connect to Chrome: " + err.Error()))
 			stepFailed = true
 		} else {
-			defer session.Close()
+			chromeSess = session
+			defer chromeSess.Close()
 
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel2()
@@ -2907,31 +2896,30 @@ func runSetupBrowser(cmd *cobra.Command, args []string) error {
 					fmt.Println()
 					pass(msg)
 
-					// Extract credentials
+					// Attach in-browser transport and inspect non-secret workspace metadata.
 					ctx3, cancel3 := context.WithTimeout(context.Background(), 15*time.Second)
 					defer cancel3()
-					extracted, err := session.ExtractCredentials(ctx3)
+					tr, ws, err := session.SlackTransport(ctx3)
 					if err != nil {
-						fail("Credential extraction failed: " + err.Error())
+						fail("Slack tab not signed in: " + err.Error())
 						stepFailed = true
 					} else {
-						pass("Credentials extracted")
-						fmt.Println(dimStyle.Render(fmt.Sprintf("    Token:  %s", safePreview(extracted.Token))))
-						fmt.Println(dimStyle.Render(fmt.Sprintf("    Cookie: %s", safePreview(extracted.Cookie))))
-						creds = &extractedCreds{token: extracted.Token, cookie: extracted.Cookie, cookieHeader: extracted.CookieHeader}
+						transport = tr
+						workspace = ws
+						pass("Slack workspace verified (credentials stay in Chrome)")
+						fmt.Println(dimStyle.Render(fmt.Sprintf("    Workspace: %s (%s)", ws.TeamDomain, ws.TeamID)))
 					}
 				}
 			}
 		}
 	}
 
-	// Step 5: Validate against Slack API
+	// Step 5: Validate against Slack API inside Chrome
 	fmt.Print("Step 5  Validate against Slack API ... ")
-	if stepFailed || creds == nil {
+	if stepFailed || transport == nil || workspace == nil {
 		fmt.Println(dimStyle.Render("Skipped"))
 	} else {
-		ec := creds.(*extractedCreds)
-		slackClient := slackapi.NewBrowserClient(ec.token, ec.cookieHeader)
+		slackClient := slackapi.NewChromeClient(transport, slackapi.WithBaseURL(workspace.APIBaseURL()))
 		ctx5, cancel5 := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel5()
 		auth, err := slackClient.ValidateAuth(ctx5)
@@ -2964,12 +2952,3 @@ func runSetupBrowser(cmd *cobra.Command, args []string) error {
 	}
 	return nil
 }
-
-// extractedCreds holds credentials extracted from the browser.
-type extractedCreds struct {
-	token        string
-	cookie       string // d-cookie value (for display)
-	cookieHeader string // all slack.com cookies (for API requests)
-}
-
-func (e *extractedCreds) GetToken() string { return e.token }

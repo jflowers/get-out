@@ -18,12 +18,12 @@ const (
 	defaultTimeout = 30 * time.Second
 )
 
-// Client is a Slack API client supporting both browser and bot authentication.
+// Client is a Slack API client supporting both in-browser Chrome transport and
+// bot API token authentication.
 type Client struct {
 	httpClient *http.Client
 	baseURL    string
-	token      string // xoxc- or xoxb- token
-	cookie     string // All slack.com cookies as "name=value; ..." header (browser mode)
+	token      string // xoxb- token (API mode only; Chrome mode reads xoxc- inside Chrome)
 	mode       AuthMode
 	limiter    *RateLimiter
 }
@@ -32,8 +32,10 @@ type Client struct {
 type AuthMode int
 
 const (
-	// AuthModeBrowser uses xoxc token + xoxd cookie (for DMs, groups)
-	AuthModeBrowser AuthMode = iota
+	// AuthModeChrome routes requests through a Chrome-backed http.RoundTripper
+	// where the signed-in tab reads xoxc- from localStorage and attaches DBSC
+	// cookies natively. No credentials enter Go memory.
+	AuthModeChrome AuthMode = iota
 	// AuthModeAPI uses xoxb token (currently unused; retained for API compatibility)
 	AuthModeAPI
 )
@@ -62,20 +64,19 @@ func WithRateLimiter(rl *RateLimiter) ClientOption {
 	}
 }
 
-// NewBrowserClient creates a client using browser-extracted credentials.
-// This mode can access DMs and group messages.
-//
-// The cookie parameter is the full cookie header string ("name=value; ...")
-// containing all slack.com cookies from the browser session. Enterprise Grid
-// workspaces require cookies beyond the d cookie for API authentication (#196).
-func NewBrowserClient(token, cookie string, opts ...ClientOption) *Client {
+// NewChromeClient creates a Slack API client backed by an in-browser Chrome
+// http.RoundTripper (e.g., *chrome.TabTransport). Authentication happens
+// exclusively inside the signed-in Chrome tab: this client sends no
+// Authorization or Cookie headers.
+func NewChromeClient(transport http.RoundTripper, opts ...ClientOption) *Client {
 	c := &Client{
-		httpClient: &http.Client{Timeout: defaultTimeout},
-		baseURL:    defaultBaseURL,
-		token:      token,
-		cookie:     cookie,
-		mode:       AuthModeBrowser,
-		limiter:    NewRateLimiter(DefaultTierIntervals()),
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   defaultTimeout,
+		},
+		baseURL: defaultBaseURL,
+		mode:    AuthModeChrome,
+		limiter: NewRateLimiter(DefaultTierIntervals()),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -180,15 +181,12 @@ func (c *Client) doRequest(ctx context.Context, method, endpoint string, params 
 		return fmt.Errorf("failed to create request: %w", err)
 	}
 
-	// Set headers
+	// Set headers. In Chrome mode authentication happens inside the tab
+	// (form-body xoxc- + browser cookies), so no Authorization or Cookie
+	// header is set here.
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Authorization", "Bearer "+c.token)
-
-	// Add cookies for browser mode. The cookie field carries the full
-	// "name=value; ..." header with all slack.com cookies from the browser
-	// session; Enterprise Grid requires more than just the d cookie (#196).
-	if c.mode == AuthModeBrowser && c.cookie != "" {
-		req.Header.Set("Cookie", c.cookie)
+	if c.mode == AuthModeAPI && c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -206,6 +204,14 @@ func (c *Client) doRequest(ctx context.Context, method, endpoint string, params 
 			}
 		}
 		return &RateLimitError{RetryAfter: retryAfter}
+	}
+
+	// Classify HTTP authentication failures and redirects (e.g., empty-body
+	// 403 or 302 SSO bounce) as AuthError before JSON decoding.
+	if resp.StatusCode == http.StatusUnauthorized ||
+		resp.StatusCode == http.StatusForbidden ||
+		(resp.StatusCode >= 300 && resp.StatusCode < 400) {
+		return &AuthError{Code: fmt.Sprintf("http_%d", resp.StatusCode)}
 	}
 
 	// Read response body (capped at 10 MB to prevent unbounded memory use)
@@ -527,10 +533,9 @@ func (c *Client) DownloadFile(ctx context.Context, url string) ([]byte, error) {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	// Set auth headers
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	if c.mode == AuthModeBrowser && c.cookie != "" {
-		req.Header.Set("Cookie", c.cookie)
+	// Set auth headers (API mode only; Chrome mode authenticates inside Chrome).
+	if c.mode == AuthModeAPI && c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 
 	resp, err := c.httpClient.Do(req)

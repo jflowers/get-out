@@ -658,10 +658,11 @@ func TestCheckOllama_ModelMissing(t *testing.T) {
 // Chrome. It satisfies the chromeSession seam exactly, so checkSlackTab and
 // checkTokenValid run against it unmodified.
 type fakeChromeSession struct {
-	targets  []chrome.TargetInfo
-	listErr  error
-	creds    *chrome.SlackCredentials
-	credsErr error
+	targets      []chrome.TargetInfo
+	listErr      error
+	transport    *chrome.TabTransport
+	workspace    *chrome.WorkspaceInfo
+	transportErr error
 }
 
 // ListTargets returns the canned target list (or error).
@@ -669,9 +670,9 @@ func (s *fakeChromeSession) ListTargets(ctx context.Context) ([]chrome.TargetInf
 	return s.targets, s.listErr
 }
 
-// ExtractCredentials returns the canned credentials (or error).
-func (s *fakeChromeSession) ExtractCredentials(ctx context.Context) (*chrome.SlackCredentials, error) {
-	return s.creds, s.credsErr
+// SlackTransport returns the canned in-browser transport and workspace metadata (or error).
+func (s *fakeChromeSession) SlackTransport(ctx context.Context) (*chrome.TabTransport, *chrome.WorkspaceInfo, error) {
+	return s.transport, s.workspace, s.transportErr
 }
 
 // Close is a no-op: the fake owns no browser to close.
@@ -703,7 +704,7 @@ func withChromeConnect(t *testing.T, c chromeConnector) {
 // withSlackValidateAuth installs f as the slackValidateAuth seam for the
 // test's duration and restores the production closure via t.Cleanup. Same
 // no-t.Parallel discipline as withChromeConnect.
-func withSlackValidateAuth(t *testing.T, f func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error)) {
+func withSlackValidateAuth(t *testing.T, f func(ctx context.Context, transport http.RoundTripper, ws *chrome.WorkspaceInfo) (*slackapi.AuthTestResponse, error)) {
 	t.Helper()
 	orig := slackValidateAuth
 	slackValidateAuth = f
@@ -717,13 +718,17 @@ func slackTabTarget() chrome.TargetInfo {
 }
 
 func TestCheckTokenValid_AuthOK(t *testing.T) {
-	var gotToken, gotCookie string
+	wantTransport := chrome.NewTabTransport(nil)
+	wantWS := &chrome.WorkspaceInfo{TeamID: "T000", TeamDomain: "get-out", TeamURL: "https://get-out.slack.com/"}
+	var gotTransport http.RoundTripper
+	var gotWS *chrome.WorkspaceInfo
 	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
-		targets: []chrome.TargetInfo{slackTabTarget()},
-		creds:   &chrome.SlackCredentials{Token: "xoxc-token-secret", Cookie: "d-cookie-secret", CookieHeader: "d=d-cookie-secret; b=other", TeamID: "T000", TeamDomain: "get-out"},
+		targets:   []chrome.TargetInfo{slackTabTarget()},
+		transport: wantTransport,
+		workspace: wantWS,
 	}})
-	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
-		gotToken, gotCookie = token, cookie
+	withSlackValidateAuth(t, func(ctx context.Context, transport http.RoundTripper, ws *chrome.WorkspaceInfo) (*slackapi.AuthTestResponse, error) {
+		gotTransport, gotWS = transport, ws
 		return &slackapi.AuthTestResponse{OK: true, Team: "get-out", User: "op"}, nil
 	})
 
@@ -734,21 +739,13 @@ func TestCheckTokenValid_AuthOK(t *testing.T) {
 	if d.passCount != 1 || d.warnCount != 0 || d.failCount != 0 {
 		t.Errorf("counts = pass %d, warn %d, fail %d; want 1/0/0\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
 	}
-	// The extracted credentials must cross into the validate seam unmodified
-	// — doctor tests the exact credentials collect would use.
-	if gotToken != "xoxc-token-secret" || gotCookie != "d=d-cookie-secret; b=other" {
-		t.Errorf("seam received token=%q cookie=%q; want the extracted credentials handed through unmodified", gotToken, gotCookie)
+	if gotTransport != wantTransport || gotWS != wantWS {
+		t.Errorf("seam received transport=%v ws=%v; want the session's transport and workspace handed through", gotTransport, gotWS)
 	}
 	out := buf.String()
 	for _, sub := range []string{"Slack token: valid", "team get-out", "user op"} {
 		if !strings.Contains(out, sub) {
 			t.Errorf("output missing %q\noutput: %s", sub, out)
-		}
-	}
-	// FR-011: the token and cookie values never print.
-	for _, secret := range []string{"xoxc-token-secret", "d-cookie-secret"} {
-		if strings.Contains(out, secret) {
-			t.Errorf("output leaked %q\noutput: %s", secret, out)
 		}
 	}
 }
@@ -761,7 +758,7 @@ func TestCheckTokenValid_NoSlackTabSkippedNotFailed(t *testing.T) {
 		targets: []chrome.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://example.com/"}},
 	}})
 	authCalled := false
-	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
+	withSlackValidateAuth(t, func(ctx context.Context, transport http.RoundTripper, ws *chrome.WorkspaceInfo) (*slackapi.AuthTestResponse, error) {
 		authCalled = true
 		return &slackapi.AuthTestResponse{OK: true}, nil
 	})
@@ -774,7 +771,7 @@ func TestCheckTokenValid_NoSlackTabSkippedNotFailed(t *testing.T) {
 		t.Errorf("counts = pass %d, warn %d, fail %d; want 0/1/0 (skipped, not passed, not failed)\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
 	}
 	if authCalled {
-		t.Error("auth seam reached without a Slack tab — the skip must happen before extraction")
+		t.Error("auth seam reached without a Slack tab — the skip must happen before transport attachment")
 	}
 	if !strings.Contains(buf.String(), "Slack token check skipped (no Slack tab in Chrome)") {
 		t.Errorf("output missing skip diagnostic\noutput: %s", buf.String())
@@ -783,10 +780,11 @@ func TestCheckTokenValid_NoSlackTabSkippedNotFailed(t *testing.T) {
 
 func TestCheckTokenValid_AuthErrorFailsWithHint(t *testing.T) {
 	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
-		targets: []chrome.TargetInfo{slackTabTarget()},
-		creds:   &chrome.SlackCredentials{Token: "xoxc-token-secret", Cookie: "d-cookie-secret", CookieHeader: "d=d-cookie-secret"},
+		targets:   []chrome.TargetInfo{slackTabTarget()},
+		transport: chrome.NewTabTransport(nil),
+		workspace: &chrome.WorkspaceInfo{TeamID: "T000", TeamDomain: "get-out"},
 	}})
-	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
+	withSlackValidateAuth(t, func(ctx context.Context, transport http.RoundTripper, ws *chrome.WorkspaceInfo) (*slackapi.AuthTestResponse, error) {
 		return nil, errors.New("authentication error: invalid_auth")
 	})
 
@@ -803,23 +801,18 @@ func TestCheckTokenValid_AuthErrorFailsWithHint(t *testing.T) {
 			t.Errorf("output missing %q\noutput: %s", sub, out)
 		}
 	}
-	for _, secret := range []string{"xoxc-token-secret", "d-cookie-secret"} {
-		if strings.Contains(out, secret) {
-			t.Errorf("output leaked %q\noutput: %s", secret, out)
-		}
-	}
 }
 
 func TestCheckTokenValid_ExtractErrorFailsWithHint(t *testing.T) {
-	// A Slack tab exists but localStorage has no usable xoxc token — the
-	// credential path is broken, which is a fail (the operator must re-run
+	// A Slack tab exists but localStorage has no usable xoxc session — the
+	// session is not signed in, which is a fail (the operator must re-run
 	// setup-browser), never a silent skip.
 	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
-		targets:  []chrome.TargetInfo{slackTabTarget()},
-		credsErr: errors.New("no valid xoxc token found in localStorage"),
+		targets:      []chrome.TargetInfo{slackTabTarget()},
+		transportErr: chrome.ErrNotSignedIn,
 	}})
-	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
-		t.Error("auth seam reached despite extraction failure")
+	withSlackValidateAuth(t, func(ctx context.Context, transport http.RoundTripper, ws *chrome.WorkspaceInfo) (*slackapi.AuthTestResponse, error) {
+		t.Error("auth seam reached despite unsigned-in tab failure")
 		return nil, errors.New("unreachable")
 	})
 
@@ -831,7 +824,7 @@ func TestCheckTokenValid_ExtractErrorFailsWithHint(t *testing.T) {
 		t.Errorf("counts = pass %d, warn %d, fail %d; want 0/0/1\noutput: %s", d.passCount, d.warnCount, d.failCount, buf.String())
 	}
 	out := buf.String()
-	for _, sub := range []string{"Slack token: browser credentials unavailable", "Run: get-out setup-browser"} {
+	for _, sub := range []string{"Slack token: browser session unavailable", "Run: get-out setup-browser"} {
 		if !strings.Contains(out, sub) {
 			t.Errorf("output missing %q\noutput: %s", sub, out)
 		}
@@ -2081,10 +2074,11 @@ func TestRunDoctorCollectorMatrix(t *testing.T) {
 			// Every collector seam faked: no live Chrome, Slack, Ollama,
 			// SSH host, or ingest receiver.
 			withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
-				targets: []chrome.TargetInfo{slackTabTarget()},
-				creds:   &chrome.SlackCredentials{Token: tokenValue, Cookie: cookieValue, CookieHeader: "d=" + cookieValue, TeamID: "T000", TeamDomain: "get-out"},
+				targets:   []chrome.TargetInfo{slackTabTarget()},
+				transport: chrome.NewTabTransport(nil),
+				workspace: &chrome.WorkspaceInfo{TeamID: "T000", TeamDomain: "get-out"},
 			}})
-			withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
+			withSlackValidateAuth(t, func(ctx context.Context, transport http.RoundTripper, ws *chrome.WorkspaceInfo) (*slackapi.AuthTestResponse, error) {
 				return &slackapi.AuthTestResponse{OK: true, Team: "get-out", User: "op"}, nil
 			})
 			fakeOllama := &fakeOllamaClient{modelOK: true}
@@ -2793,10 +2787,11 @@ func TestRunDoctorDualRoleExitIndependence(t *testing.T) {
 	t.Cleanup(func() { secretStore, secretBackend = origStore, origBackend })
 
 	withChromeConnect(t, fakeChromeConnector{session: &fakeChromeSession{
-		targets: []chrome.TargetInfo{slackTabTarget()},
-		creds:   &chrome.SlackCredentials{Token: tokenValue, Cookie: cookieValue, CookieHeader: "d=" + cookieValue, TeamID: "T000", TeamDomain: "get-out"},
+		targets:   []chrome.TargetInfo{slackTabTarget()},
+		transport: chrome.NewTabTransport(nil),
+		workspace: &chrome.WorkspaceInfo{TeamID: "T000", TeamDomain: "get-out"},
 	}})
-	withSlackValidateAuth(t, func(ctx context.Context, token, cookie string) (*slackapi.AuthTestResponse, error) {
+	withSlackValidateAuth(t, func(ctx context.Context, transport http.RoundTripper, ws *chrome.WorkspaceInfo) (*slackapi.AuthTestResponse, error) {
 		return &slackapi.AuthTestResponse{OK: true, Team: "get-out", User: "op"}, nil
 	})
 	withDialFunc(t, func(network, addr string, timeout time.Duration) (net.Conn, error) {

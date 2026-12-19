@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jflowers/get-out/pkg/chrome"
 	"github.com/jflowers/get-out/pkg/collector"
 	"github.com/jflowers/get-out/pkg/config"
 	"github.com/jflowers/get-out/pkg/models"
@@ -1051,6 +1052,59 @@ func TestCollectRun_WireAuthFailureExitsAuth(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(dir, collector.StateFileName)); statErr == nil {
 		t.Error("the state file exists, want no state write for a run that never started")
 	}
+}
+
+func TestCollectRun_WireChromeAuthErrorsExit4AndCloseRuns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "no Slack tab", err: chrome.ErrNoSlackTab},
+		{name: "not signed in", err: fmt.Errorf("attaching: %w", chrome.ErrNotSignedIn)},
+		{name: "SSO redirect", err: fmt.Errorf("validating: %w", chrome.ErrAuthRedirect)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetCollectFlags(t)
+			useRawTreeEmitter(t)
+			dir := t.TempDir()
+			writeConversationsFile(t, dir, config.ConversationConfig{
+				ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
+			})
+			var out, errW bytes.Buffer
+			err := collectRun(context.Background(), &out, &errW, dir, func(ctx context.Context) (collectClient, error) {
+				return collectClient{}, tc.err
+			}, nil)
+			if code := ExitCode(err); code != ExitAuth {
+				t.Fatalf("exit code = %d, want ExitAuth (%d) for %v", code, ExitAuth, err)
+			}
+		})
+	}
+
+	t.Run("defers wire close on run completion", func(t *testing.T) {
+		resetCollectFlags(t)
+		useRawTreeEmitter(t)
+		dir := t.TempDir()
+		writeConversationsFile(t, dir, config.ConversationConfig{
+			ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true,
+		})
+		closed := 0
+		fake := collector.NewFakeSlackClient()
+		fake.History["C123ABC45"] = []*slackapi.HistoryResponse{{OK: true}}
+		var out, errW bytes.Buffer
+		err := collectRun(context.Background(), &out, &errW, dir, func(ctx context.Context) (collectClient, error) {
+			return collectClient{
+				client: fake,
+				teamID: "T0123ABCD",
+				close:  func() { closed++ },
+			}, nil
+		}, nil)
+		if err != nil {
+			t.Fatalf("collectRun() error = %v", err)
+		}
+		if closed != 1 {
+			t.Errorf("wire.close called %d times, want 1", closed)
+		}
+	})
 }
 
 // TestPortFromHostPort pins the port derivation loadPushConfig leans on:

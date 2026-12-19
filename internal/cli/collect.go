@@ -33,12 +33,13 @@ var collectCmd = &cobra.Command{
 	Long: `Run one incremental collection pass over every conversation conversations.json
 marks export enabled, in sorted ID order.
 
-The command loads the scope from <configDir>/conversations.json, extracts Slack
-credentials from the existing browser session via the Chrome DevTools Protocol
-(--chrome-port), streams history pages, thread replies, and user profiles
-through the collector, classifies through Granite Guardian and redacts per the
-#22 policy, opens or reuses an SSH local forward to lap1 (collector.sshTarget
-from settings.json), POSTs batches to the ingest receiver, and advances the
+The command loads the scope from <configDir>/conversations.json, attaches to
+the signed-in Slack tab via the Chrome DevTools Protocol (--chrome-port) so
+Slack API calls execute inside Chrome without credentials ever leaving the
+browser, streams history pages, thread replies, and user profiles through the
+collector, classifies through Granite Guardian and redacts per the #22 policy,
+opens or reuses an SSH local forward to lap1 (collector.sshTarget from
+settings.json), POSTs batches to the ingest receiver, and advances the
 <configDir>/collector-state.json checkpoint atomically only after the ingest
 acks (FR-009/FR-010). An empty re-run leaves it byte-equal.
 
@@ -96,6 +97,7 @@ func runCollect(cmd *cobra.Command, args []string) error {
 type collectClient struct {
 	client collector.SlackClient
 	teamID string
+	close  func()
 }
 
 type collectWireFunc func(ctx context.Context) (collectClient, error)
@@ -107,7 +109,7 @@ func wireBrowserClient(ctx context.Context) (collectClient, error) {
 	if err != nil {
 		return collectClient{}, err
 	}
-	return collectClient{client: wire.Client, teamID: wire.TeamID}, nil
+	return collectClient{client: wire.Client, teamID: wire.TeamID, close: wire.Close}, nil
 }
 
 // collectRedactorFunc is the redaction wiring seam (T005): it resolves the
@@ -209,6 +211,9 @@ func collectRun(ctx context.Context, out, errW io.Writer, cfgDir string, wire co
 			return &ExitError{Code: ExitAuth, Err: fmt.Errorf("collect: %w", err)}
 		}
 		return &ExitError{Code: ExitUnexpected, Err: fmt.Errorf("collect: %w", err)}
+	}
+	if client.close != nil {
+		defer client.close()
 	}
 
 	var (

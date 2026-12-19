@@ -408,7 +408,7 @@ Application-wide settings:
 ```
 
 **Fields:**
-- `slackWorkspaceUrl`: Slack URL to open when Chrome launches (default: `https://app.slack.com`). Must be `https` and a `*.slack.com` domain. Use your workspace URL (e.g., `https://mycompany.slack.com`) to land directly in your workspace.
+- `slackWorkspaceUrl`: Slack URL to open when Chrome launches (default: `https://app.slack.com`). Must be `https` and a `*.slack.com` domain. On Enterprise Grid / SSO workspaces, set this to your direct workspace/channel URL (e.g., `https://redhat.enterprise.slack.com/archives/C06PUAB74JW`) so Chrome restarts land in your workspace rather than bouncing through `app.slack.com`. For multi-day backfills, consider disabling Chrome Memory Saver (`--disable-features=HighEfficiencyModeAvailable` or Chrome's Performance settings) in `~/.get-out/chrome-data/` so Chrome does not discard the background Slack tab.
 - `logLevel`: Logging verbosity (`DEBUG`, `INFO`, `WARN`, `ERROR`)
 - `ollama` (required on the collector): Granite Guardian classification config — `enabled`, `endpoint`, `model`. `collect` refuses to run unless `enabled` is true. See `config/settings.json.example`.
 - `collector` (optional, M1): Collector role settings — `ingestEndpoint` (HTTPS URL), `sshTarget` (`[user@]host[:port]`), `stateDir` (resume directory). When absent the collector role is inert and `get-out collect` refuses to run (exit 3). See `config/settings.json.example`.
@@ -915,9 +915,9 @@ get-out setup-browser
 The wizard will:
 1. Create a dedicated Chrome profile at `~/.get-out/chrome-data/`
 2. Launch Chrome with remote debugging enabled (or detect an existing instance)
-3. Open `https://app.slack.com` for you to sign in
-4. Wait for you to authenticate, then verify credentials
-5. Validate against the Slack API
+3. Open your configured `slackWorkspaceUrl` (default `https://app.slack.com`) for you to sign in
+4. Wait for you to authenticate, then verify the signed-in Slack tab and workspace metadata (credentials stay inside Chrome)
+5. Validate the session against the Slack API via in-browser `fetch`
 
 On subsequent runs, Chrome reuses the dedicated profile so you're already signed in.
 
@@ -925,7 +925,7 @@ On subsequent runs, Chrome reuses the dedicated profile so you're already signed
 
 `doctor` is role-aware: it always runs the baseline checks (config dir, conversations.json, people.json, collector-state health, and hygiene warnings such as a plaintext `slackBotToken` or orphaned v1 Drive files), then runs the suite for each role configured in `settings.json`.
 
-**Collector suite (6 checks)** — Chrome debug port reachable, Slack tab open, Slack token valid (via the `setup-browser` credential path), Ollama reachable with the model present (a failure when `ollama.enabled` is not true, because `collect` would refuse), SSH reach to `collector.sshTarget` (default `lap1`), and ingest health at the endpoint's `/healthz` (a failure when no `collector.ingestEndpoint` is set).
+**Collector suite (6 checks)** — Chrome debug port reachable, Slack tab open, Slack session valid (running `auth.test` inside the signed-in Chrome tab via the exact in-browser transport `collect` uses — no cookies or tokens leave Chrome), Ollama reachable with the model present (a failure when `ollama.enabled` is not true, because `collect` would refuse), SSH reach to `collector.sshTarget` (default `lap1`), and ingest health at the endpoint's `/healthz` (a failure when no `collector.ingestEndpoint` is set).
 
 **Server suite (4 checks)** — data dir present and writable, ingest listening on `server.ingestBind`, `slack.db` present and fresh (mtime within 24h), and MCP config parseable when configured.
 
@@ -957,7 +957,7 @@ get-out collect --conversation C04KFBJTDJR
 get-out collect --full --conversation C04KFBJTDJR
 ```
 
-Each pass loads scope, extracts Slack credentials from the Chrome session (`setup-browser` must have run first), streams history pages and inline thread replies (FR-003) with `oldest` bound from `collector-state.json`, classifies through Granite Guardian and redacts sensitive text (FR-004), opens or reuses an SSH local forward to lap1 (`collector.sshTarget`, `collector.ingestEndpoint` from `settings.json`), POSTs batches to the ingest receiver, and advances the checkpoint atomically only after the ingest acks (FR-009/FR-010). M1's only durable artifact is `collector-state.json`; records live durably on lap1 after ack — `collect` never writes Slack records to the collector's local disk. When `collector.ingestEndpoint` is not configured (no `collector` section, as in a v1 `settings.json`, or an empty endpoint), `collect` refuses to run: it exits 3 before any Slack, tunnel, or checkpoint work, naming the settings path and the remedy `get-out init --role collector`. A re-run with no new activity emits no records and leaves the checkpoint byte-equal.
+Each pass loads scope, attaches to the signed-in Slack tab via CDP (`setup-browser` must have run first) so every Slack API call executes inside Chrome with credentials never leaving the browser, streams history pages and inline thread replies (FR-003) with `oldest` bound from `collector-state.json`, classifies through Granite Guardian and redacts sensitive text (FR-004), opens or reuses an SSH local forward to lap1 (`collector.sshTarget`, `collector.ingestEndpoint` from `settings.json`), POSTs batches to the ingest receiver, and advances the checkpoint atomically only after the ingest acks (FR-009/FR-010). M1's only durable artifact is `collector-state.json`; records live durably on lap1 after ack — `collect` never writes Slack records to the collector's local disk. When `collector.ingestEndpoint` is not configured (no `collector` section, as in a v1 `settings.json`, or an empty endpoint), `collect` refuses to run: it exits 3 before any Slack, tunnel, or checkpoint work, naming the settings path and the remedy `get-out init --role collector`. If the Slack tab is not signed in or expires mid-run, `collect` exits 4 cleanly without advancing unacknowledged checkpoints; if Chrome is unreachable on `--chrome-port`, it exits 1. A re-run with no new activity emits no records and leaves the checkpoint byte-equal.
 
 Example output:
 
@@ -1165,33 +1165,32 @@ The `Gaze quality report` step requires an `OPENCODE_API_KEY` secret set in the 
 
 ## How It Works
 
-### Browser Mode (DMs, groups, and channels)
+### In-Browser Chrome Transport (DMs, groups, and channels)
 
-1. Connects to Chrome via DevTools Protocol (port 9222)
-2. Finds active Slack tab and extracts `xoxc` token from localStorage
-3. Extracts `xoxd` cookie for authentication
-4. Makes authenticated API calls to Slack's internal endpoints
+1. Connects to Chrome's CDP port (default 9222) via `/json/version` and `/json/list` without opening blank tabs
+2. Locates the authenticated Slack tab (`app.slack.com/client/...` preferred), passively reads non-secret workspace metadata (`TeamID`, `TeamDomain`, `TeamURL`) from `localConfig_v2`, and attaches directly to the tab's CDP WebSocket
+3. Executes every Slack Web API request inside the tab via `window.fetch` (`?_x_gantry=true`, `credentials: "include"`, `redirect: "manual"`), reading the `xoxc-` token from `localStorage` in-page into the POST body so Chrome manages cookies and Device Bound Session Credentials (DBSC) natively
+4. Detaches by closing only the client WebSocket — never closing the user's Slack tab
 
 ### API Mode (not used in v2)
 
 `pkg/slackapi` retains a bot-token (`xoxb`) client, but no v2 command
 configures or uses one: `collect` streams channels, DMs, and groups
-through the browser session above, and `settings.json` carries no
+through the in-browser Chrome transport above, and `settings.json` carries no
 bot-token field.
 
 ### Collection Process
 
 1. Loads the scope from `conversations.json` (export-enabled entries only)
 2. Reads the checkpoint (`collector-state.json`) — a corrupt file fails fast naming the path
-3. Extracts Slack credentials from the Chrome session (`xoxc` token + `d` cookie)
+3. Attaches to the signed-in Slack tab in Chrome and validates the session via `auth.test` inside Chrome (exits 4 if not signed in, exit 1 if Chrome is unreachable)
 4. Streams each conversation's history forward from its `last_seen_ts`, fetching thread replies inline
 5. Refreshes user profiles (full state-tracked set) and emits a snapshot only when a user's `updated` advances
 6. Redacts each record (Granite Guardian classification; `collect` refuses to run without an enabled `ollama` section), POSTs it to the ingest endpoint over the SSH local forward, and advances the checkpoint atomically only after the ingest ack
 
 ## Security Notes
 
-- Tokens are extracted at runtime from active browser sessions
-- Slack tokens and secrets are stored in the OS keychain (macOS Keychain, Linux Secret Service) by default; use `--no-keyring` to fall back to 0600 plaintext files in `~/.get-out/`
+- Slack credentials (`xoxc-` tokens and all `slack.com` cookies, including DBSC-bound cookies) never leave Chrome and never enter `get-out` memory, logs, or disk
 - Never commit `conversations.json` with real data; orphaned `credentials.json`/`token.json` from pre-#19 should be deleted (see Breaking Change notice)
 - The `.gitignore` excludes sensitive files by default
 
@@ -1199,16 +1198,13 @@ bot-token field.
 
 Run `get-out doctor` to check all common setup issues at once. It prints actionable fixes for each failing check.
 
-### "No Slack tab found in browser"
+### "No authenticated Slack tab found in browser" / "Slack tab is not signed in"
 Run `get-out setup-browser` — it will launch Chrome and guide you through Slack authentication.
-If Chrome is already running, make sure you have a Slack tab open at `https://app.slack.com`.
+If Chrome is already running, make sure the Slack tab is open and signed into your workspace (not sitting on an SSO or sign-in page). On Enterprise Grid, set `slackWorkspaceUrl` in `~/.get-out/settings.json` (and your Chrome launch command) to a direct workspace/channel URL so Chrome restarts land in your workspace.
 
 ### "Failed to connect to browser"
 Run `get-out setup-browser` to launch Chrome with the correct debugging flags.
 If you prefer manual control, check that Chrome is running with `--remote-debugging-port=9222` and the port matches `--chrome-port`.
-
-### "No valid xoxc token found"
-Ensure you're logged into Slack in the browser. Try refreshing the Slack tab.
 
 
 ## License
