@@ -1,7 +1,7 @@
 ---
 topic: test-quality
 tier: draft
-compiled_at: 2026-12-15T13:16:10Z
+compiled_at: 2026-12-21T23:35:07Z
 compiled_by: dewey-distill-auto
 synthesis_model: gpt-6.2-sol
 sources:
@@ -36,6 +36,7 @@ sources:
   - test-quality-20261207T035442-jay-flowers
   - test-quality-20261207T053107-jay-flowers
   - test-quality-20261207T053109-jay-flowers
+  - test-quality-20261208T223030-jay-flowers
 ---
 
 # test-quality
@@ -49,6 +50,8 @@ Ask what change would break the contract: deleting a branch, reversing two check
 - **Create a case where precedence matters.** If search sorts by relevance and then timestamp, include unequal relevance scores and arrange timestamps so that timestamp-only ordering would pick the wrong winner. [test-quality-20261205T090623-jay-flowers] If an error classifier mixes typed sentinels and text matching, use a realistic error that matches both: an Ollama-down error carrying the classifier sentinel and `connection refused` must yield exit 6, not transport exit 5, through both the run-level and per-conversation branches. [test-quality-20261205T125157-jay-flowers]
 - **Use distinguishable payloads.** Round-trip non-empty, distinguishable data through each JSON-backed column; interchangeable empty arrays or nulls cannot expose column-order swaps or JSON-tag drift. [test-quality-20261205T081226-jay-flowers]
 - **Make the forbidden source disagree.** To prove a consumer uses an already-loaded result rather than re-reading its source, mutate or delete the source after loading and assert that the decision still follows the loaded value. [test-quality-20261205T050048-jay-flowers]
+
+When changing a behavioral constant such as a timeout or default model name, assert the new value as a literal in the defaults test: comparing the effective value only to the production constant can verify that the default is applied, but it cannot catch drift in the constant itself. [test-quality-20261208T223030-jay-flowers] In get-out PR #177, the classify timeout changed from 30 s to 10 min and the default model from `granite-guardian` to `granite3-guardian`, but the defaults test had no classify-timeout assertion despite the test claim in `tasks.md`. [test-quality-20261208T223030-jay-flowers] Grep the package for every spelling of the old value, including hyphenated and adjectival forms: the PR updated references to “30 seconds” and “30 s” but missed `RedactBatch`’s error-taxonomy comment about “the 30-second wall clock.” [test-quality-20261208T223030-jay-flowers] A literal expectation such as `want: 10 * time.Minute` makes the mismatch with a comment still describing 30 seconds easy to spot. [test-quality-20261208T223030-jay-flowers]
 
 ## Audit the whole contract, not just the branch under review
 
