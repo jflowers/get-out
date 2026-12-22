@@ -54,3 +54,13 @@ Only a failure of that last attempt is reported.
   to classify than the file takes to write.
 - A page that fails is emitted again on the next run, at
   most 200 messages plus their threads. Ingest dedups.
+
+## Known limit
+
+An author first seen in a run that is killed, or aborted
+on authentication, is not tracked in state. If their
+conversation stayed saved, the next run does not see them
+again, so their profile is not fetched until they post
+again. Restarting the walk used to hide this. `collect`
+wires no `UserEmitter`, so no profile is emitted today;
+whoever adds one must also track first-seen authors.

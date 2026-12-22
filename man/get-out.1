@@ -33,14 +33,17 @@ and credentials can be extracted. Exits 0 when all steps pass; exits 1 on failur
 .B collect
 Run one incremental collection pass over every conversation conversations.json
 marks export enabled: streams history, thread replies, and user profiles through
-the existing Chrome session, appends raw records under
-<configDir>/raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl, prints a
+the existing Chrome session, redacts them, posts them to the ingest receiver
+configured in settings.json (\fIcollector.ingestEndpoint\fR), prints a
 per-conversation summary, and advances the collector-state.json checkpoint
 atomically only when something was collected. The checkpoint is saved as each
 conversation completes, and after each history page of a conversation's first
-walk, so a run that fails or is killed resumes from there. Exit code 0 on success or partial
-success; non-zero only when the scope is missing, the state file is corrupt, or
-every conversation failed.
+walk, so a run that fails or is killed resumes from there.
+.IP
+Exit codes: 0 success, or nothing new; 1 unexpected failure; 2 bad flags or an
+unknown \fB\-\-conversation\fR ID; 3 missing scope, corrupt state, or missing
+collector configuration; 4 Slack authentication failed or expired; 5 tunnel or
+ingest receiver unreachable; 6 classifier unavailable; 7 partial success.
 .TP
 .B status
 Show the collector checkpoint summary from collector-state.json: the tracked
@@ -79,6 +82,10 @@ Application settings. Fields: \fIslackWorkspaceUrl\fR,
 .TP
 .I ~/.get-out/conversations.json
 List of Slack conversations to export with per-conversation settings.
+.TP
+.I ~/.get-out/collector-state.json
+Collector checkpoint written by collect: per-conversation progress, open
+threads, and user profile versions.
 .TP
 .I ~/.get-out/people.json
 Mapping of Slack user IDs to display names and emails.

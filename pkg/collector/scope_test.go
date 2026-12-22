@@ -794,7 +794,7 @@ func TestRun_ScopeEnforcement_UnlistedIDNotEmittedEvenIfObserved(t *testing.T) {
 	// unlisted ID directly. collectConversation takes state as a
 	// parameter, so the run's loaded checkpoint does not interfere.
 	encountered := make(map[string]struct{})
-	result := c.collectConversation(context.Background(), unlisted, &CollectorState{}, time.Now().UTC(), "scope-enforcement-test", encountered, nil)
+	result := c.collectConversation(context.Background(), unlisted, &CollectorState{}, time.Now().UTC(), "scope-enforcement-test", encountered, noSaveBackfill)
 
 	if result.Err != nil {
 		t.Errorf("collectConversation(unlisted) Err = %v, want nil — an unlisted conversation is de-dropped, not failed", result.Err)

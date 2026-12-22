@@ -33,8 +33,10 @@ type windowedClient struct {
 	// parents names the ts values that parent a thread.
 	parents map[string]bool
 
-	// failAfter, when positive, fails every history call after that many.
+	// failAfter, when positive, fails every history call after that many,
+	// with failErr or else a dropped connection.
 	failAfter int
+	failErr   error
 	calls     []slackapi.HistoryOptions
 }
 
@@ -47,6 +49,9 @@ func newWindowedClient(pageSize int, tss ...string) *windowedClient {
 func (w *windowedClient) GetConversationHistory(_ context.Context, _ string, opts *slackapi.HistoryOptions) (*slackapi.HistoryResponse, error) {
 	w.calls = append(w.calls, *opts)
 	if w.failAfter > 0 && len(w.calls) > w.failAfter {
+		if w.failErr != nil {
+			return nil, w.failErr
+		}
 		return nil, errors.New("write tcp 127.0.0.1:9222: broken pipe")
 	}
 	upper := opts.Latest
@@ -162,6 +167,24 @@ func TestCollect_Resume_RepeatedFailuresConverge(t *testing.T) {
 	slices.Reverse(want)
 	if !slices.Equal(emitted, want) {
 		t.Errorf("emitted across runs = %v, want every message exactly once: %v", emitted, want)
+	}
+}
+
+// TestCollect_Resume_SavesThreadsWithThePage checks that a completed page's
+// threads are saved with it. Without them, a walk that fails later would
+// fetch and classify every reply again.
+func TestCollect_Resume_SavesThreadsWithThePage(t *testing.T) {
+	store := &MemoryStateStore{}
+	client := newWindowedClient(1, resumeTSs(1, 2)...)
+	client.failAfter = 1
+	client.parents[resumeTS(2)] = true
+	client.Replies[resumeID] = map[string][]*slackapi.RepliesResponse{
+		resumeTS(2): {repliesPage([]slackapi.Message{pageMessage(resumeTS(3), "reply")}, false, "")},
+	}
+	resumeRun(t, client, store, false)
+	assertBackfill(t, store, resumeTS(2), resumeTS(2))
+	if got, want := checkpointOf(t, store).Threads[resumeTS(2)], resumeTS(3); got != want {
+		t.Errorf("thread checkpoint = %q, want %q", got, want)
 	}
 }
 
@@ -499,3 +522,89 @@ func TestConversationState_Validate_Backfill(t *testing.T) {
 		})
 	}
 }
+
+// TestCollect_Save_AuthAbortReportsBothFailures checks that a run whose
+// authentication and checkpoint save both fail reports both (FR-005).
+func TestCollect_Save_AuthAbortReportsBothFailures(t *testing.T) {
+	opts := validOptions(t)
+	client := newWindowedClient(1, resumeTSs(1, 2)...)
+	client.failAfter = 1
+	client.failErr = &slackapi.AuthError{Code: "invalid_auth"}
+	opts.Client = client
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	c.store = &flakyStore{failures: 100}
+	_, err = c.Run(context.Background())
+	if !IsAuthError(err) {
+		t.Errorf("Run() error = %v, want an authentication failure", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "no space left on device") {
+		t.Errorf("Run() error = %v, want it to name the failed save", err)
+	}
+}
+
+// TestCollect_Save_AuthAbortDuringUserRefresh checks FR-005 for an abort
+// after the conversations finished: they stay saved, no user advancement is,
+// and the next run emits the tracked user's profile again. The author who
+// was first seen in the aborted run is the design's known limit.
+func TestCollect_Save_AuthAbortDuringUserRefresh(t *testing.T) {
+	store := &MemoryStateStore{}
+	run := func(client *windowedClient) ([]string, error) {
+		t.Helper()
+		opts := validOptions(t)
+		users := &FakeUserEmitter{}
+		opts.Client, opts.UserEmitter = client, users
+		c, err := New(opts)
+		if err != nil {
+			t.Fatalf("New() error = %v, want nil", err)
+		}
+		c.store = store
+		_, err = c.Run(context.Background())
+		return emittedUserIDs(users), err
+	}
+
+	// userA sorts before the standard author, so it is emitted and staged
+	// before the abort.
+	userA := *cannedUser()
+	userA.ID = "U000AAA00"
+	newClient := func() *windowedClient {
+		client := newWindowedClient(2, resumeTS(1))
+		client.Users[userA.ID] = &userA
+		return client
+	}
+	if err := store.Save(&CollectorState{Users: UserState{userA.ID: 1}}); err != nil {
+		t.Fatalf("seeding state: %v", err)
+	}
+
+	client := newClient()
+	client.UserErrors[cannedUser().ID] = []error{&slackapi.AuthError{Code: "invalid_auth"}}
+	emitted, err := run(client)
+	if !IsAuthError(err) {
+		t.Fatalf("Run() error = %v, want an authentication failure", err)
+	}
+	if want := []string{userA.ID}; !slices.Equal(emitted, want) {
+		t.Fatalf("aborted run emitted users %v, want %v", emitted, want)
+	}
+	assertComplete(t, store, resumeTS(1))
+	state, err := store.Load()
+	if err != nil {
+		t.Fatalf("loading state: %v", err)
+	}
+	if got := state.Users[userA.ID]; got != 1 {
+		t.Errorf("stored user update = %d, want the seeded 1", got)
+	}
+
+	emitted, err = run(newClient())
+	if err != nil {
+		t.Fatalf("next Run() error = %v, want nil", err)
+	}
+	if want := []string{userA.ID}; !slices.Equal(emitted, want) {
+		t.Errorf("next run emitted users %v, want %v", emitted, want)
+	}
+}
+
+// noSaveBackfill is the saveBackfillFunc of tests that call
+// collectConversation directly and have no state to save.
+func noSaveBackfill(string, *BackfillState, map[string]string) {}

@@ -92,7 +92,8 @@ It MUST NOT revert conversation advancements acknowledged
 earlier in that run, and MUST NOT advance the failing
 conversation past its last acknowledged page. An abort
 during the user profile refresh saves no user
-advancements; the next run emits those profiles again.
+advancements; the next run emits the profiles of users
+already tracked in state again.
 
 #### Scenario: session expires on the second conversation
 - **GIVEN** a first conversation that completed
@@ -104,6 +105,13 @@ advancements; the next run emits those profiles again.
 - **WHEN** a conversation fails authentication
 - **THEN** the exit code is 4 and the error names both
   failures
+
+#### Scenario: session expires during the user refresh
+- **GIVEN** a run whose conversations all completed
+- **WHEN** a profile fetch fails authentication
+- **THEN** the conversations stay saved, no user
+  advancement is, and the next run emits the profiles of
+  users already tracked in state again
 
 ### Requirement: Out-Of-Order Pages
 

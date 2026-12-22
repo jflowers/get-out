@@ -490,6 +490,8 @@ func renderStatusRow(w io.Writer, row StatusRow) {
 	} else {
 		if row.Backfill != nil {
 			line += fmt.Sprintf(" first walk in progress: collected %s back to %s", row.Backfill.NewestTS, row.Backfill.OldestTS)
+		} else if row.LastSeenTS == "" {
+			line += " first walk in progress: no saved range, the next run starts over"
 		} else {
 			line += fmt.Sprintf(" last_seen %s", row.LastSeenTS)
 		}
