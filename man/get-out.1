@@ -36,13 +36,16 @@ marks export enabled: streams history, thread replies, and user profiles through
 the existing Chrome session, appends raw records under
 <configDir>/raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl, prints a
 per-conversation summary, and advances the collector-state.json checkpoint
-atomically only when something was collected. Exit code 0 on success or partial
+atomically only when something was collected. The checkpoint is saved as each
+conversation completes, and after each history page of a conversation's first
+walk, so a run that fails or is killed resumes from there. Exit code 0 on success or partial
 success; non-zero only when the scope is missing, the state file is corrupt, or
 every conversation failed.
 .TP
 .B status
 Show the collector checkpoint summary from collector-state.json: the tracked
-conversation count and each conversation's last_seen_ts, sorted by ID.
+conversation count and each conversation's last_seen_ts, or the range collected
+so far while its first walk is in progress, sorted by ID.
 Read-only with zero filesystem writes; always exits 0 — a missing state file
 is the healthy pre-collect state and a corrupt one is a warning
 (\fBget-out collect\fR fails fast on it).

@@ -1,6 +1,23 @@
 <!--
-  Capability `collect-resumable-walks`: FR-001 through
-  FR-006 in this change; FR-007 and above reserved.
+  Requirement-numbering allocation
+  (convention pack MP-014):
+  Allocated to this change
+  (capability `collect-resumable-walks`):
+  FR-001 through FR-006.
+  Reserved for future changes of this
+  capability: FR-007 and above.
+  Sibling capabilities: the collector's
+  requirements live in
+  specs/006-collector-incremental-streaming/
+  spec.md; the collect command's live in
+  specs/007-get-out-collect-collect-redact-and-push/
+  spec.md.
+  Requirement-id map: FR-001 Page Checkpoint
+  On First Walks; FR-002 Resume From The Saved
+  Range; FR-003 Completion; FR-004 Save Each
+  Completed Conversation; FR-005 Authentication
+  Abort Keeps Progress; FR-006 Out-Of-Order
+  Pages.
 -->
 
 ## ADDED Requirements
@@ -69,7 +86,8 @@ empty run MUST still leave the file byte-equal.
 
 **ID: collect-resumable-walks-FR-005**
 
-An authentication failure MUST stop the run and exit 4.
+An authentication failure MUST stop the run and exit 4,
+even when saving the checkpoint also failed.
 It MUST NOT revert advancements acknowledged earlier in
 that run, and MUST NOT advance the failing conversation
 past its last acknowledged page.
@@ -78,6 +96,12 @@ past its last acknowledged page.
 - **GIVEN** a first conversation that completed
 - **WHEN** the second fails authentication
 - **THEN** the run aborts and only the first advanced
+
+#### Scenario: the checkpoint cannot be saved either
+- **GIVEN** a run whose checkpoint saves all fail
+- **WHEN** a conversation fails authentication
+- **THEN** the exit code is 4 and the error names both
+  failures
 
 ### Requirement: Out-Of-Order Pages
 
@@ -93,3 +117,12 @@ during that walk.
 - **WHEN** page two is newer and fails
 - **THEN** no range is saved and the next run walks from
   the start
+
+## MODIFIED Requirements
+
+None. The amended requirements live in the Speckit specs
+named above and are amended there.
+
+## REMOVED Requirements
+
+None.

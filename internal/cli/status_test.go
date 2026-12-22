@@ -239,13 +239,13 @@ func TestStatusCollector_FirstWalkInProgress(t *testing.T) {
 	withConfigDir(t, dir)
 	writeSettingsJSON(t, dir, collectorSettings)
 	writeScopeFile(t, dir, twoConvScope)
-	path := writeStateFile(t, dir, `{"C012ABC34":{"last_seen_ts":"","backfill":{"newest_ts":"1712150400.000300","oldest_ts":"1712150400.000200"}}}`)
+	path := writeStateFile(t, dir, `{"C012ABC34":{"last_seen_ts":"","backfill":{"newest_ts":"1712150400.000300","oldest_ts":"1712150400.000200"},"threads":{"1712150400.000200":"1712150400.000400"}}}`)
 
 	var buf bytes.Buffer
 	statusCore(&buf)
 
 	want := "collector state (" + path + "): 1 conversation(s), 1 in scope\n" +
-		"  C012ABC34 [eng] first walk in progress: collected 1712150400.000300 back to 1712150400.000200\n"
+		"  C012ABC34 [eng] first walk in progress: collected 1712150400.000300 back to 1712150400.000200 (1 thread checkpoints)\n"
 	if buf.String() != want {
 		t.Errorf("statusCore() output = %q, want %q", buf.String(), want)
 	}

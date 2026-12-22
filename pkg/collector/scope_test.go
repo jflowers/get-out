@@ -921,6 +921,14 @@ func TestRun_ScopeEnforcement_DuplicateIDsCollapseToOneCollectionPass(t *testing
 		t.Errorf("records emitted for C045DEF67E = %d, want %d", got, want)
 	}
 
+	// The duplicated conversation saves after its first page, again when
+	// its second page turns out to be newer (the fixture serves pages
+	// oldest-first, so the saved range is dropped), and as it completes.
+	// The other conversation saves once. A second pass would add more.
+	if got, want := store.Writes, 4; got != want {
+		t.Errorf("store.Writes = %d, want %d", got, want)
+	}
+
 	// The duplicated conversation was checkpointed once: its stored
 	// last_seen_ts is the greatest ts of its single pass.
 	loaded, err := store.Load()

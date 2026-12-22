@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -808,6 +809,27 @@ func TestCollectExitCode_StateSaveFailureExitsThreeStagedCheckpointsNotPromoted(
 	// failed save — the next run re-emits from the unchanged boundary.
 	if lines := readDayLines(t, archiveRoot, "T0123ABCD", "C123ABC45"); len(lines) != 1 {
 		t.Errorf("C123ABC45 day file holds %d lines, want 1 (the acked record is durable despite the failed save)", len(lines))
+	}
+}
+
+// TestCollectExitError_AuthOutranksFailedSave pins collect-resumable-walks
+// FR-005: when the run aborts on authentication and the checkpoint cannot be
+// saved either, the exit code still says to sign in again, and the error
+// names both failures.
+func TestCollectExitError_AuthOutranksFailedSave(t *testing.T) {
+	saveErr := &collector.StateError{Op: "saving", Path: "collector-state.json", Err: errors.New("no space left on device")}
+	runErr := errors.Join(
+		fmt.Errorf("collector: aborting the run on authentication failure: %w", &slackapi.AuthError{Code: "invalid_auth"}),
+		fmt.Errorf("collector: persisting checkpoint state: %w", saveErr),
+	)
+	err := collectExitError(&collector.RunSummary{}, runErr)
+	if code := ExitCode(err); code != ExitAuth {
+		t.Errorf("exit code = %d, want ExitAuth (%d) (err: %v)", code, ExitAuth, err)
+	}
+	for _, want := range []string{"invalid_auth", "no space left on device"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want it to mention %q", err, want)
+		}
 	}
 }
 
