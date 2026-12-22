@@ -90,20 +90,18 @@ func startSelectiveIngest(t *testing.T, archiveRoot, failConversationID string) 
 // TestCollectExitCode_MidRunAuthAbortExitsFourKeepsAckedPredecessorDurable
 // covers FR-016's mid-run abort end to end (T013): when a conversation's
 // history fetch auth-fails mid-stream, the run aborts globally with exit 4
-// — the conversations after the failing one are never fetched, and every
-// advancement the aborting run staged (including the predecessor that
-// acked again) is discarded, so the checkpoint file stays byte-equal to
-// the last durable run. The acked records themselves stay in the archive:
-// FR-016's durability clause covers the receiver's accepted batches, not
-// the checkpoint. The run therefore needs two passes: run one makes the
-// predecessor's checkpoint durable; run two acks a new predecessor record
-// and then auth-fails mid-stream on the second conversation.
+// — the conversations after the failing one are never fetched — and keeps
+// what the archive acknowledged (collect-resumable-walks FR-005): the
+// predecessor that acked again advances, and the auth-failing first walk
+// keeps the page it completed. Run one gives the predecessor a checkpoint;
+// run two acks a new predecessor record and then auth-fails mid-stream on
+// the second conversation.
 func TestCollectExitCode_MidRunAuthAbortExitsFourKeepsAckedPredecessorDurable(t *testing.T) {
 	resetCollectFlags(t)
 
 	const (
 		tsA1 = "1712150400.000100" // run one's durable C111AAAAA checkpoint
-		tsA2 = "1712150500.000200" // run two's acked-but-discarded advancement
+		tsA2 = "1712150500.000200" // run two's acked advancement
 		tsB1 = "1712150400.000300" // C222BBBBB's acked record before the auth failure
 	)
 
@@ -118,9 +116,7 @@ func TestCollectExitCode_MidRunAuthAbortExitsFourKeepsAckedPredecessorDurable(t 
 	writePushSettings(t, dir, addr)
 
 	// Run one — the durable predecessor: C111AAAAA collects its one
-	// message and acks; C222BBBBB and C333CCCCC report no new data. The
-	// run exits clean and the checkpoint it writes is the baseline the
-	// aborting run must not move.
+	// message and acks; C222BBBBB and C333CCCCC report no new data.
 	fake := collector.NewFakeSlackClient()
 	fake.History["C111AAAAA"] = []*slackapi.HistoryResponse{
 		{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello c1", TS: tsA1}}},
@@ -133,12 +129,12 @@ func TestCollectExitCode_MidRunAuthAbortExitsFourKeepsAckedPredecessorDurable(t 
 	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
 		t.Fatalf("run one failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
 	}
-	statePath := filepath.Join(dir, collector.StateFileName)
-	stateAfterRunOne := readFileBytes(t, statePath)
+	if cp := loadCollectorState(t, dir).Conversations["C111AAAAA"]; cp == nil || cp.LastSeenTS != tsA1 {
+		t.Fatalf("C111AAAAA checkpoint after run one = %+v, want %s", cp, tsA1)
+	}
 
 	// Run two — the abort: a fresh fake restarts every page queue and
-	// error index. C111AAAAA acks one new record (staged, later
-	// discarded); C222BBBBB acks its page-one record and then auth-fails
+	// error index. C111AAAAA acks one new record; C222BBBBB acks its page-one record and then auth-fails
 	// the next fetch; C333CCCCC is deliberately unseeded because the
 	// abort must stop the run before it. C222BBBBB's page one carries
 	// has_more plus a cursor because the history walk fetches again only
@@ -178,24 +174,22 @@ func TestCollectExitCode_MidRunAuthAbortExitsFourKeepsAckedPredecessorDurable(t 
 		t.Errorf("stderr does not name the auth-failing conversation:\n%s", errW.String())
 	}
 
-	// The state file is byte-equal to run one's: the abort discarded
-	// C111AAAAA's staged advancement and saved nothing.
-	if after := readFileBytes(t, statePath); string(after) != string(stateAfterRunOne) {
-		t.Errorf("the aborted run changed the state file:\nrun one: %s\nrun two: %s", stateAfterRunOne, after)
-	}
+	// The abort kept exactly what was acknowledged: the predecessor's
+	// checkpoint, and the failing first walk's completed page.
 	state := loadCollectorState(t, dir)
-	if cp := state.Conversations["C111AAAAA"]; cp == nil || cp.LastSeenTS != tsA1 {
-		t.Errorf("C111AAAAA checkpoint = %+v, want the durable %s (the staged advancement was discarded)", cp, tsA1)
+	if cp := state.Conversations["C111AAAAA"]; cp == nil || cp.LastSeenTS != tsA2 {
+		t.Errorf("C111AAAAA checkpoint = %+v, want the acked %s", cp, tsA2)
 	}
-	for _, id := range []string{"C222BBBBB", "C333CCCCC"} {
-		if cp := state.Conversations[id]; cp != nil {
-			t.Errorf("%s checkpoint = %+v, want no entry (the abort saved nothing for it)", id, cp)
-		}
+	wantBackfill := collector.BackfillState{NewestTS: tsB1, OldestTS: tsB1}
+	if cp := state.Conversations["C222BBBBB"]; cp == nil || cp.LastSeenTS != "" || cp.Backfill == nil || *cp.Backfill != wantBackfill {
+		t.Errorf("C222BBBBB checkpoint = %+v, want no last_seen_ts and backfill %+v", cp, wantBackfill)
+	}
+	if cp := state.Conversations["C333CCCCC"]; cp != nil {
+		t.Errorf("C333CCCCC checkpoint = %+v, want no entry (the run never reached it)", cp)
 	}
 
 	// The archive keeps every acked record — run one's and run two's
-	// alike (FR-016: acked batches stay durable) — while the checkpoint
-	// did not follow them.
+	// alike (FR-016: acked batches stay durable).
 	if lines := readDayLines(t, archiveRoot, "T0123ABCD", "C111AAAAA"); len(lines) != 2 {
 		t.Errorf("C111AAAAA day file holds %d lines, want 2 (run one's record plus run two's acked record)", len(lines))
 	}
@@ -273,11 +267,14 @@ func TestCollectExitCode_AuthBeatsTransportWhenClassesCoexist(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(archiveRoot, "raw", "T0123ABCD", "C111AAAAA")); !os.IsNotExist(statErr) {
 		t.Error("C111AAAAA has a raw directory in the archive, want the transport-failed batch never accepted")
 	}
-	// The abort saved nothing: no checkpoint exists for any conversation.
+	// Only the conversation whose records were acknowledged advanced.
 	state := loadCollectorState(t, dir)
-	for _, id := range []string{"C111AAAAA", "C222BBBBB", "C333CCCCC"} {
+	if cp := state.Conversations["C222BBBBB"]; cp == nil || cp.LastSeenTS != "1712150400.000200" {
+		t.Errorf("C222BBBBB checkpoint = %+v, want the acked 1712150400.000200", cp)
+	}
+	for _, id := range []string{"C111AAAAA", "C333CCCCC"} {
 		if cp := state.Conversations[id]; cp != nil {
-			t.Errorf("%s checkpoint = %+v, want no entry (the auth abort discards every staged advancement)", id, cp)
+			t.Errorf("%s checkpoint = %+v, want no entry (nothing was acknowledged for it)", id, cp)
 		}
 	}
 }

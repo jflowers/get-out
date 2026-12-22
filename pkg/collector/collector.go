@@ -106,10 +106,18 @@
 // Conversations fail independently: a fetch or emit error is recorded
 // in that conversation's result and does not abort the rest of the
 // scope. A conversation's checkpoint advances only after its history
-// pages and inline thread fetches have been fully emitted — partial
-// work is staged and discarded on failure (FR-013). Authentication
-// failures are the exception: they abort the whole run immediately
-// and leave every checkpoint at its pre-run value — and credentials
+// pages and inline thread fetches have been fully emitted (FR-013), and
+// is saved before the next conversation starts, so a killed run keeps
+// what it finished.
+//
+// A first walk can take hours, so it also saves a BackfillState after
+// each fully emitted page. The next run collects anything newer than
+// that range and then continues below it, instead of starting over.
+// Incremental and --full walks are all-or-nothing: a failure discards
+// their staged work and the next run repeats them.
+//
+// Authentication failures abort the whole run immediately. What the run
+// had already saved stays saved — and credentials
 // are extracted before the collector is constructed (FR-001) — by
 // WireSlackClient, whose failure returns before New is ever called —
 // so an extraction failure never starts a run at all. Exhausted
@@ -144,7 +152,9 @@
 // or unreadable state fails fast naming the path and is never
 // deleted or silently repaired. Saves are atomic — 0600 temp file
 // plus rename — and skipped entirely when nothing advanced, which is
-// what keeps empty runs byte-equal (FR-014, FR-019).
+// what keeps empty runs byte-equal (FR-014, FR-019). A conversation whose
+// first walk is unfinished has an empty last_seen_ts and a "backfill"
+// object holding the range already emitted.
 //
 // # File layout
 //
@@ -380,9 +390,9 @@ type StateStore interface {
 	Load() (*CollectorState, error)
 
 	// Save persists state atomically with 0600 permissions —
-	// exclusive-create temp file plus rename. It is called only when at
-	// least one conversation advanced, so empty runs never touch the file
-	// and it stays byte-equal (FR-014, FR-019, SC-002).
+	// exclusive-create temp file plus rename. It is called only after
+	// something advanced, so empty runs never touch the file and it stays
+	// byte-equal (FR-014, FR-019, SC-002).
 	Save(state *CollectorState) error
 }
 
@@ -650,14 +660,10 @@ const threadPageLimit = 200
 // has begun, an auth failure on any conversation — a 401 or any other
 // condition classifying as IsAuthError through the *ConversationError
 // wrap, first or subsequent, before or after successful conversations —
-// aborts it immediately: no further conversation is fetched, every
-// advancement the run had reported is discarded (NewLastSeenTS and
-// StateAdvanced revert to not-advanced), and no state is written, so
-// every checkpoint remains at its pre-run value and the next run
-// re-fetches from the same boundaries, re-emitting at-least-once
-// (duplicate suppression is the ingest receiver's concern, #24).
-// Records already emitted stay valid — they were fetched while
-// authenticated. The abort surfaces through Run's error return — the
+// aborts it immediately: no further conversation is fetched. Advancements
+// the run had already saved stay, because their records were fetched
+// while authenticated and acknowledged (collect-resumable-walks FR-005).
+// The abort surfaces through Run's error return — the
 // auth failure wrapped with run-level context, still classifiable with
 // IsAuthError and carrying no credential material — alongside the
 // partial summary; pre-run failures (state store resolution, checkpoint
@@ -675,7 +681,7 @@ const threadPageLimit = 200
 // profile refresh MUST NOT abort message collection, which has already
 // completed). An authentication failure during the refresh is the one
 // exception and follows the global auth fail-fast above — the run aborts
-// before the save with every advancement discarded — and a cancelled
+// and the staged user advancements are dropped — and a cancelled
 // context ends the refresh at the next user boundary without per-user
 // errors. A successfully emitted snapshot stages its user's advanced
 // updated timestamp, and Run promotes that staging into the run's
@@ -695,19 +701,17 @@ const threadPageLimit = 200
 // research.md Decision 8): it promotes a completed conversation's
 // candidate and thread staging into the run's in-memory state
 // (promote-after-success — a conversation that failed mid-walk reports no
-// candidate and has its thread staging discarded), it promotes the user
-// staging the profile refresh staged once the scope has drained, and it
-// persists that state once, atomically, after every conversation only
-// when something advanced — a checkpoint, a thread's latest_reply, or a
-// user's updated timestamp. An empty
-// run never touches the file, which is what keeps it byte-equal (SC-002),
-// and an aborted run returns before the save, so no checkpoint moves.
-// StateAdvanced aggregates those candidates, so a summary always tells an
-// empty run from one that moved a checkpoint — except an aborted one,
-// which reports no advancement at all. A failed save returns the summary
-// alongside the error: the emitted records stay valid, the checkpoints
-// simply did not persist, and the next run re-emits at-least-once from
-// the prior boundaries.
+// candidate and has its thread staging discarded) and saves it before the
+// next conversation starts. A first walk also saves its BackfillState
+// after each page (collect-resumable-walks FR-001). The user staging is
+// promoted and saved once the refresh completes. Nothing is saved unless
+// something advanced, so an empty run never touches the file, which is
+// what keeps it byte-equal (SC-002).
+//
+// A failed save does not stop the run: the next save writes the same
+// in-memory state, and Run makes a last attempt before it returns. Only if
+// that fails too does Run return the error, alongside the summary; the
+// next run then re-emits at-least-once from the last saved boundaries.
 //
 // A cancelled context winds the run down the same failure-isolation way:
 // each conversation the walk has not finished stops at its next page
@@ -762,9 +766,18 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 	// second Run starts from a clean set exactly like it reloads state.
 	encountered := make(map[string]struct{})
 
+	saver := &stateSaver{store: store, state: state}
+	// saveBackfill makes one acknowledged page of a first walk durable
+	// (collect-resumable-walks FR-001).
+	saveBackfill := func(id string, backfill *BackfillState, threads map[string]string) {
+		state.promoteBackfill(id, backfill, threads)
+		summary.StateAdvanced = true
+		saver.save()
+	}
+
 	var failed []error
 	for _, id := range c.scope.IDs {
-		result := c.collectConversation(ctx, id, state, observedAt, host, encountered)
+		result := c.collectConversation(ctx, id, state, observedAt, host, encountered, saveBackfill)
 		// A failed walk's staged thread advancements die with it
 		// (FR-013): the summary reports only what promotion can persist,
 		// the same contract NewLastSeenTS follows — the walk never
@@ -783,8 +796,9 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 		// the walk reports its candidate only when it moved past the
 		// stored checkpoint, and stages a thread only when a fetch
 		// emitted past that thread's floor — so the staged mutations are
-		// promoted into the run's in-memory state, the only state a run
-		// ever persists, in the single save below. A conversation that
+		// promoted into the run's in-memory state and saved before the next
+		// conversation starts: a killed process never reaches the end of
+		// Run (collect-resumable-walks FR-004). A conversation that
 		// failed mid-walk promotes nothing: no candidate, and its thread
 		// staging was cleared above (FR-013 edge case). A walk whose only
 		// advancement was thread state — a late reply that arrived before
@@ -795,39 +809,36 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 		if result.Err == nil && (result.NewLastSeenTS != "" || len(result.NewThreadLatest) > 0) {
 			state.promoteConversation(id, result.NewLastSeenTS, collectedAt, result.NewThreadLatest)
 			summary.StateAdvanced = true
+			saver.save()
 		}
 		// Global auth fail-fast (spec auth edge case): an auth failure is
 		// not a per-conversation condition — the credentials every
 		// remaining fetch depends on are dead, so isolating the failure
 		// would only harvest more of it. Run aborts before fetching
-		// anything further, discards every advancement the run had staged
-		// (the save-if-advanced rule must never fire for an aborted run),
-		// and surfaces the failure through its error return. The wrap's
+		// anything further and surfaces the failure through its error
+		// return. The wrap's
 		// text is static, so credential hygiene stays the underlying
 		// error's alone, and IsAuthError sees through the whole chain.
 		if IsAuthError(result.Err) {
-			return abortRun(summary, failed, result.Err)
+			return abortRun(summary, failed, result.Err, saver)
 		}
 	}
 
-	// User profile refresh (FR-015): after the scope drains and before
-	// the save, so the user side of the checkpoint joins the same single
-	// write as the conversation promotions. Per-user failures join
-	// failed without failing the run; an auth failure aborts through
-	// the same global fail-fast the conversation loop applies, before
-	// any state is written — the staged user advancements die with the
-	// run, never promoted, never saved.
+	// User profile refresh (FR-015), after the scope drains. Per-user
+	// failures join failed without failing the run; an auth failure
+	// aborts through the same global fail-fast the conversation loop
+	// applies, and the staged user advancements are never promoted.
 	userStaged, userSkipped, userAbort := c.refreshUsers(ctx, state, encountered, summary)
 	if userAbort != nil {
 		failed = append(failed, userAbort)
-		return abortRun(summary, failed, userAbort)
+		return abortRun(summary, failed, userAbort, saver)
 	}
 	failed = append(failed, userSkipped...)
 
 	// Promote-after-success, the user side (FR-015, T033): every staged
 	// entry is one snapshot the refresh successfully emitted, so
-	// promoting them here — beside the conversation promotions, ahead of
-	// the single save — is what makes a profile change durable, and
+	// promoting and saving them here is what makes a profile change
+	// durable, and
 	// staging only after a successful emission is what keeps it honest:
 	// a user whose fetch or emission failed is absent from the staging
 	// and re-attempts next run from the unchanged checkpoint. A run
@@ -839,63 +850,56 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 	if len(userStaged) > 0 {
 		state.promoteUsers(userStaged)
 		summary.StateAdvanced = true
+		saver.save()
 	}
 
-	// Save-if-advanced (FR-013, FR-019, SC-002): the run persists its
-	// in-memory state once, atomically, after every conversation — never
-	// per conversation — and only when at least one checkpoint advanced. An
-	// empty run does not touch the file at all, which is what keeps it
-	// byte-equal, and an aborted run returned above, before this point, so
-	// its promotions (if any) die with the run's state object and every
-	// checkpoint stays at its pre-run value. A failed save surfaces
-	// through the error return with the summary intact: the records were
-	// already emitted and stay valid, the checkpoints simply did not
-	// persist, and the next run re-emits at-least-once from the prior
-	// boundaries (the documented duplicate-suppression boundary, #24).
-	var runErr error
-	if summary.StateAdvanced {
-		if err := store.Save(state); err != nil {
-			runErr = fmt.Errorf("collector: persisting checkpoint state: %w", err)
-		}
-	}
 	summary.FinishedAt = time.Now()
 	summary.Err = errors.Join(failed...)
-	return summary, runErr
+	return summary, saver.flush()
 }
 
-// discardAdvancement reverts every advancement signal summary carries:
-// each conversation's NewLastSeenTS candidate, its staged thread
-// advancements (NewThreadLatest), and the StateAdvanced
-// aggregate. Run's auth fail-fast calls it before returning an aborted run,
-// because an aborted run writes no state — every checkpoint remains at
-// its pre-run value — and a summary still reporting candidates would tell
-// Run's save-if-advanced rule (and the CLI's reporting)
-// that checkpoints moved when none did. Emission counts stay: records
-// already emitted were fetched while authenticated and remain valid (spec
-// auth edge case; the next run re-emits them at-least-once).
-func discardAdvancement(summary *RunSummary) {
-	for i := range summary.Conversations {
-		summary.Conversations[i].NewLastSeenTS = ""
-		summary.Conversations[i].NewThreadLatest = nil
+// stateSaver writes a run's in-memory state each time it advances. A failed
+// save is remembered rather than returned, because every save writes the
+// whole state and so a later one repairs it; flush reports a failure that
+// nothing repaired.
+type stateSaver struct {
+	store StateStore
+	state *CollectorState
+	err   error
+}
+
+// save persists the current state and records the outcome.
+func (s *stateSaver) save() {
+	s.err = s.store.Save(s.state)
+}
+
+// flush retries a save that is still failed and returns its error, or nil
+// when everything that advanced is durable. It does not write otherwise,
+// so an empty run never touches the file (FR-019, SC-002).
+func (s *stateSaver) flush() error {
+	if s.err == nil {
+		return nil
 	}
-	summary.StateAdvanced = false
+	if s.save(); s.err != nil {
+		return fmt.Errorf("collector: persisting checkpoint state: %w", s.err)
+	}
+	return nil
 }
 
-// abortRun finalizes an aborted run: it discards every advancement the
-// summary carries, stamps FinishedAt, aggregates the failures recorded so
-// far — the aborting cause among them, because the caller appends it to
-// failed first — and builds Run's error return wrapping that cause with
-// static text. Run's two auth fail-fast sites share the shape: a
+// abortRun finalizes an aborted run: it stamps FinishedAt, aggregates the
+// failures recorded so far — the aborting cause among them, because the
+// caller appends it to failed first — and builds Run's error return wrapping
+// that cause with static text, joined with any save failure that is still
+// outstanding. Run's two auth fail-fast sites share the shape: a
 // conversation fetch (mid-loop) and a user-refresh fetch (after the scope
-// drains) both abort before any state is written, so every checkpoint
-// remains at its pre-run value (spec auth edge case). The wrap's text is
-// static, so credential hygiene stays the underlying error's alone, and
-// IsAuthError sees through the whole chain.
-func abortRun(summary *RunSummary, failed []error, cause error) (*RunSummary, error) {
-	discardAdvancement(summary)
+// drains). Advancements already saved stay: the archive acknowledged their
+// records (collect-resumable-walks FR-005). The wrap's text is static, so
+// credential hygiene stays the underlying error's alone, and IsAuthError
+// sees through the whole chain.
+func abortRun(summary *RunSummary, failed []error, cause error, saver *stateSaver) (*RunSummary, error) {
 	summary.FinishedAt = time.Now()
 	summary.Err = errors.Join(failed...)
-	return summary, fmt.Errorf("collector: aborting the run on authentication failure: %w", cause)
+	return summary, errors.Join(fmt.Errorf("collector: aborting the run on authentication failure: %w", cause), saver.flush())
 }
 
 // refreshUsers walks the user profile refresh set once the scope has
@@ -914,9 +918,8 @@ func abortRun(summary *RunSummary, failed []error, cause error) (*RunSummary, er
 // appended to skipped, and the refresh continues — message collection
 // has already completed and MUST NOT be aborted by profile refresh. The
 // one exception is an authentication failure inside a users.info fetch:
-// it returns as abort so Run applies the global auth fail-fast before
-// the save, discarding every advancement — the same treatment a
-// conversation fetch's auth failure gets.
+// it returns as abort so Run applies the global auth fail-fast and drops
+// the staged user advancements.
 //
 // A cancelled context ends the refresh at the next user boundary: the
 // loop breaks without recording a per-user error, because the walks
@@ -1019,9 +1022,7 @@ func (c *Collector) refreshUsers(ctx context.Context, state *CollectorState, enc
 		summary.UsersEmitted++
 		// Emit-before-advance (FR-015, T033): the checkpoint moves only
 		// after the snapshot was accepted, and it moves into staging —
-		// state stays read-only until Run promotes — so the single
-		// save-if-advanced write persists it with the conversation
-		// promotions. A user whose emission failed above never reaches
+		// state stays read-only until Run promotes. A user whose emission failed above never reaches
 		// this assignment; the next run re-attempts the snapshot.
 		staged[id] = user.Updated
 	}
@@ -1103,6 +1104,11 @@ func (c *Collector) conversationInScope(conversationID string) bool {
 // moves forward, and it is reported as the result's NewLastSeenTS only
 // when the walk completes with the candidate past the stored checkpoint.
 //
+// A first walk — no stored checkpoint — calls saveBackfill after each fully
+// emitted page, and a later run resumes from that position through
+// resumeBackfill (collect-resumable-walks FR-001, FR-002). A --full walk
+// neither uses nor changes a saved position until it completes.
+//
 // Any failure — a fetch error, a record-construction error, or an emit
 // error — fails only this conversation: it is recorded on the result as
 // a *ConversationError with the conversations.history operation and the
@@ -1113,16 +1119,16 @@ func (c *Collector) conversationInScope(conversationID string) bool {
 // per-conversation shape: the walk checks the context at every page
 // boundary and stops without promoting, while conversations that
 // completed before the interruption still persist through Run's save
-// (research.md Decision 8). state is read-only here: the walk derives
-// its boundary and its advancement baseline from it but does not
-// advance it.
+// (research.md Decision 8). The walk derives its boundary and its
+// advancement baseline from state and advances it only through
+// saveBackfill.
 //
 // encountered accumulates the user IDs of the messages this walk
 // observes — every author on every served history page and thread
 // reply, recorded at observation time regardless of the message's
 // emission outcome — for Run's user profile refresh (FR-015). See
 // recordEncounteredUser for what the set admits.
-func (c *Collector) collectConversation(ctx context.Context, id string, state *CollectorState, observedAt time.Time, host string, encountered map[string]struct{}) ConversationResult {
+func (c *Collector) collectConversation(ctx context.Context, id string, state *CollectorState, observedAt time.Time, host string, encountered map[string]struct{}, saveBackfill saveBackfillFunc) ConversationResult {
 	result := ConversationResult{ConversationID: id}
 
 	// Scope-as-boundary defense in depth (FR-003, US-5 acceptance
@@ -1141,75 +1147,207 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 	// FR-005: oldest is the stored last-seen ts on incremental runs and
 	// empty on a first run — a conversation absent from the checkpoint
 	// map has never had a successful emission.
-	storedLastSeen := ""
+	var stored ConversationState
 	if checkpoint := state.Conversations[id]; checkpoint != nil {
-		storedLastSeen = checkpoint.LastSeenTS
+		stored = *checkpoint
 	}
-	lastSeen := storedLastSeen
-	if c.full {
-		lastSeen = ""
+	walk := &conversationWalk{
+		id:          id,
+		state:       state,
+		observedAt:  observedAt,
+		host:        host,
+		encountered: encountered,
+		result:      &result,
 	}
 
-	// greatestSeen is the walk's checkpoint candidate: the greatest ts
-	// emitted so far, seeded from the stored last-seen ts so it can only
-	// move forward (data-model validation rules: last_seen_ts never moves
-	// backward) and so a walk that finds nothing new leaves it exactly
-	// where the previous run did — no advancement to report.
-	greatestSeen := storedLastSeen
+	window := historyWindow{oldest: stored.LastSeenTS}
+	switch {
+	case c.full:
+		window.oldest = ""
+	case stored.Backfill != nil:
+		result.NewLastSeenTS, result.Err = c.resumeBackfill(ctx, walk, *stored.Backfill, saveBackfill)
+		return result
+	case stored.LastSeenTS == "":
+		window.onPage = func(extent historyExtent) {
+			saveBackfill(id, &BackfillState{NewestTS: extent.newest, OldestTS: extent.oldest}, result.NewThreadLatest)
+		}
+		window.onDisorder = func() { saveBackfill(id, nil, nil) }
+	}
+	extent, err := c.walkHistory(ctx, walk, window)
+	if err != nil {
+		result.Err = err
+		return result
+	}
 
+	// Checkpoint advancement: the candidate is seeded from the stored
+	// last-seen ts so it can only move forward (data-model validation
+	// rules) and is reported only when the walk completed and moved past
+	// its floor — an empty or fully-skipped walk leaves NewLastSeenTS
+	// empty, which is the no-advancement contract ConversationResult
+	// documents (FR-013).
+	if candidate := laterSlackTS(stored.LastSeenTS, extent.greatestEmitted); candidate > window.oldest {
+		result.NewLastSeenTS = candidate
+	}
+	return result
+}
+
+// saveBackfillFunc makes a first walk's position durable for conversation
+// id, together with the threads its completed pages emitted. A nil backfill
+// removes the saved position.
+type saveBackfillFunc func(id string, backfill *BackfillState, threads map[string]string)
+
+// resumeBackfill continues a first walk that an earlier run left unfinished
+// and returns the completed checkpoint. It collects messages newer than the
+// saved range first, so a long backfill does not delay new messages, and
+// then the remainder below the range (collect-resumable-walks FR-002).
+//
+// The checkpoint counts only messages history served, unlike a walk that
+// completes in one run: a backfill can span days, so a thread reply can be
+// newer than a channel message that is not collected yet, and a checkpoint
+// at the reply would skip that message (FR-003).
+func (c *Collector) resumeBackfill(ctx context.Context, walk *conversationWalk, saved BackfillState, saveBackfill saveBackfillFunc) (string, error) {
+	extent, err := c.walkHistory(ctx, walk, historyWindow{oldest: saved.NewestTS})
+	if err != nil {
+		return "", err
+	}
+	if extent.newest > saved.NewestTS {
+		saved.NewestTS = extent.newest
+		saveBackfill(walk.id, &BackfillState{NewestTS: saved.NewestTS, OldestTS: saved.OldestTS}, walk.result.NewThreadLatest)
+	}
+	_, err = c.walkHistory(ctx, walk, historyWindow{
+		latest: saved.OldestTS,
+		onPage: func(extent historyExtent) {
+			saveBackfill(walk.id, &BackfillState{NewestTS: saved.NewestTS, OldestTS: extent.oldest}, walk.result.NewThreadLatest)
+		},
+		onDisorder: func() { saveBackfill(walk.id, nil, nil) },
+	})
+	if err != nil {
+		return "", err
+	}
+	return saved.NewestTS, nil
+}
+
+// conversationWalk carries what every history walk of one conversation
+// shares within a run.
+type conversationWalk struct {
+	id          string
+	state       *CollectorState
+	observedAt  time.Time
+	host        string
+	encountered map[string]struct{}
+	result      *ConversationResult
+}
+
+// historyWindow bounds one history walk and receives its progress.
+type historyWindow struct {
+	// oldest is the exclusive lower bound: messages at or before it are
+	// already collected. Empty means the walk reaches the first message.
+	oldest string
+
+	// latest is the exclusive upper bound. Empty means now.
+	latest string
+
+	// onPage, when set, is called after each page that has messages and is
+	// not the last, once its records and threads are fully emitted.
+	onPage func(historyExtent)
+
+	// onDisorder is called when a page holds a message newer than an
+	// earlier page's oldest, before that page is emitted. The extent no
+	// longer describes a gap-free range, so onPage is not called again.
+	// It MUST be set when onPage is.
+	onDisorder func()
+}
+
+// historyExtent is how far a history walk has got.
+type historyExtent struct {
+	// newest and oldest bound the messages history served. oldest starts
+	// at the window's latest.
+	newest, oldest string
+
+	// greatestEmitted is the greatest ts emitted, thread replies included.
+	greatestEmitted string
+}
+
+// extend widens the extent to cover messages.
+func (e *historyExtent) extend(messages []slackapi.Message) {
+	for _, msg := range messages {
+		e.newest = laterSlackTS(e.newest, msg.TS)
+		if e.oldest == "" || msg.TS < e.oldest {
+			e.oldest = msg.TS
+		}
+	}
+}
+
+// overlaps reports whether any message is newer than the extent's oldest,
+// which a newest-first walk never serves after its first page.
+func (e *historyExtent) overlaps(messages []slackapi.Message) bool {
+	return e.oldest != "" && slices.ContainsFunc(messages, func(msg slackapi.Message) bool {
+		return msg.TS > e.oldest
+	})
+}
+
+// walkHistory pages through one window of a conversation's history, emitting
+// every message and inline thread, and returns how far it got. See
+// collectConversation for the walk's contract. Failures are returned as
+// *ConversationError.
+func (c *Collector) walkHistory(ctx context.Context, walk *conversationWalk, window historyWindow) (historyExtent, error) {
+	extent := historyExtent{oldest: window.latest}
 	cursor := ""
 	for {
-		// Interrupt safety (spec interrupt edge case, T023): SIGINT/SIGTERM
-		// cancels ctx. The walk honors the cancellation at every page
-		// boundary — before the first fetch, so conversations the run never
-		// reached stop without any Slack call, and before each next page,
-		// so an in-flight conversation stops without its partial work
-		// promoting: the early return reports no candidate, the staging is
-		// discarded, and the next run resumes from the prior last_seen_ts
-		// (FR-013). The check makes interruption a collector property with
-		// one deterministic home rather than a client translation: the real
+		// Interrupt safety (spec interrupt edge case, T023): a cancelled
+		// ctx stops the walk at every page boundary — before the first
+		// fetch, so conversations the run never reached stop without any
+		// Slack call, and before each next page, so an in-flight
+		// conversation stops without reporting a checkpoint candidate and
+		// the next run resumes from what is already saved (FR-013). The
+		// check makes interruption a collector property with one
+		// deterministic home rather than a client translation: the real
 		// client also surfaces a cancelled context through the fetch error
 		// below, but the boundary check is what the ctx-agnostic fakes —
 		// and therefore the contract tests — can observe.
 		if err := ctx.Err(); err != nil {
-			result.Err = &ConversationError{
-				ConversationID: id,
+			return extent, &ConversationError{
+				ConversationID: walk.id,
 				Op:             OpConversationHistory,
 				Err:            fmt.Errorf("run interrupted: %w", err),
 			}
-			return result
 		}
-		resp, err := c.client.GetConversationHistory(ctx, id, &slackapi.HistoryOptions{
+		resp, err := c.client.GetConversationHistory(ctx, walk.id, &slackapi.HistoryOptions{
 			Limit:  historyPageLimit,
 			Cursor: cursor,
-			Oldest: lastSeen,
+			Oldest: window.oldest,
+			Latest: window.latest,
 		})
 		if err != nil {
 			// FR-016: an exhausted 429 fails this conversation under
 			// FR-013 isolation; the Op names the endpoint and
 			// wrapExhaustedRateLimit adds the retry count, so the
 			// surfaced failure identifies both.
-			result.Err = &ConversationError{
-				ConversationID: id,
+			return extent, &ConversationError{
+				ConversationID: walk.id,
 				Op:             OpConversationHistory,
 				Err:            wrapExhaustedRateLimit(err),
 			}
-			return result
 		}
-		result.PagesStreamed++
+		walk.result.PagesStreamed++
+
+		if window.onPage != nil && extent.overlaps(resp.Messages) {
+			window.onDisorder()
+			window.onPage = nil
+		}
 
 		for _, msg := range resp.Messages {
 			// FR-015: the author joins the run's encountered set before
 			// any skip or emit decision — observation, not emission, is
 			// what refreshes a profile, so a skipped boundary message's
 			// author still counts.
-			recordEncounteredUser(encountered, msg.User)
+			recordEncounteredUser(walk.encountered, msg.User)
 			// Boundary rule (FR-005): skip messages at or before the
 			// stored last-seen ts. Slack ts strings are fixed-width
 			// seconds.microseconds, so lexicographic order is
 			// chronological order — the same comparison FR-007 specifies
 			// for latest_reply. The guard does not apply on a first run
-			// (lastSeen empty): nothing has been seen, so nothing is old.
+			// (oldest empty): nothing has been seen, so nothing is old.
 			//
 			// FR-017 edit exception: a re-observed message carrying Slack
 			// edit metadata is a message edited since it was last
@@ -1223,7 +1361,7 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 			// re-observed message without edit metadata is unchanged
 			// history and stays skipped, which is what keeps an empty
 			// re-run at zero emissions (FR-019).
-			reobserved := lastSeen != "" && msg.TS <= lastSeen
+			reobserved := window.oldest != "" && msg.TS <= window.oldest
 			if reobserved && msg.Edited == nil {
 				// Late-reply re-check (FR-007): the skipped parent's own
 				// record is already archived, but the thread it parents
@@ -1237,33 +1375,30 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 				// scenario 3) and a late reply to a 30-day-old parent is
 				// not missed (SC-003).
 				if hasThreadReplies(msg) {
-					threadGreatest, err := c.collectParentThread(ctx, id, msg, state, observedAt, host, &result, true, encountered)
+					threadGreatest, err := c.collectParentThread(ctx, walk.id, msg, walk.state, walk.observedAt, walk.host, walk.result, true, walk.encountered)
 					if err != nil {
-						result.Err = err
-						return result
+						return extent, err
 					}
-					greatestSeen = laterSlackTS(greatestSeen, threadGreatest)
+					extent.greatestEmitted = laterSlackTS(extent.greatestEmitted, threadGreatest)
 				}
 				continue
 			}
-			record, err := c.buildMessageRecord(id, msg, observedAt, host)
+			record, err := c.buildMessageRecord(walk.id, msg, walk.observedAt, walk.host)
 			if err != nil {
-				result.Err = &ConversationError{
-					ConversationID: id,
+				return extent, &ConversationError{
+					ConversationID: walk.id,
 					Op:             OpConversationHistory,
 					Err:            fmt.Errorf("building the record for message %s: %w", msg.TS, err),
 				}
-				return result
 			}
 			if err := c.emitter.Emit(ctx, record); err != nil {
-				result.Err = &ConversationError{
-					ConversationID: id,
+				return extent, &ConversationError{
+					ConversationID: walk.id,
 					Op:             OpConversationHistory,
 					Err:            fmt.Errorf("emitting message %s: %w", msg.TS, err),
 				}
-				return result
 			}
-			result.MessagesEmitted++
+			walk.result.MessagesEmitted++
 			// Edit revisions and deletion tombstones are MessageRecord
 			// emissions too — MessagesEmitted counts every record — and
 			// each also carries its own run-summary counter (FR-017,
@@ -1272,17 +1407,17 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 			// a collected record.
 			switch {
 			case isDeletion(msg):
-				result.DeletesEmitted++
+				walk.result.DeletesEmitted++
 			case reobserved:
-				result.EditsEmitted++
+				walk.result.EditsEmitted++
 			}
 			// Out-of-order edge case: the candidate advances from the
 			// greatest ts seen — recorded only after a successful
 			// emission, matching NewLastSeenTS's greatest-emitted
 			// contract — never from the last ts observed. A revision
-			// emission cannot move it: the revision's ts is at or before
-			// the checkpoint the candidate was seeded from.
-			greatestSeen = laterSlackTS(greatestSeen, msg.TS)
+			// emission cannot move the checkpoint: its ts is at or before
+			// the stored one.
+			extent.greatestEmitted = laterSlackTS(extent.greatestEmitted, msg.TS)
 			// Thread fetch (FR-006/FR-007) once the parent's own record
 			// is emitted. A first-observed parent fetches its thread
 			// inline — every reply of a first-observed thread is new,
@@ -1296,17 +1431,18 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 			// any edited parent (research.md Decision 4: edits stay on
 			// the edit path, not the thread path).
 			if hasThreadReplies(msg) {
-				threadGreatest, err := c.collectParentThread(ctx, id, msg, state, observedAt, host, &result, reobserved, encountered)
+				threadGreatest, err := c.collectParentThread(ctx, walk.id, msg, walk.state, walk.observedAt, walk.host, walk.result, reobserved, walk.encountered)
 				if err != nil {
-					result.Err = err
-					return result
+					return extent, err
 				}
 				// The candidate advances from the greatest ts seen across
 				// pages and threads (spec edge case), so the thread's
 				// greatest reply folds in through the same rule.
-				greatestSeen = laterSlackTS(greatestSeen, threadGreatest)
+				extent.greatestEmitted = laterSlackTS(extent.greatestEmitted, threadGreatest)
 			}
 		}
+
+		extent.extend(resp.Messages)
 
 		// Cursor advancement (FR-004): continue while Slack reports more
 		// and supplies a cursor. A page may be empty yet carry a next
@@ -1319,20 +1455,13 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 		if !resp.HasMore || next == "" {
 			break
 		}
+		if window.onPage != nil && len(resp.Messages) > 0 {
+			window.onPage(extent)
+		}
 		cursor = next
 	}
 
-	// Checkpoint advancement: the candidate is reported only when the
-	// walk completed and moved past the stored checkpoint — an empty or
-	// fully-skipped walk leaves NewLastSeenTS empty, which is the
-	// no-advancement contract ConversationResult documents. Every failure
-	// path above returns early and never reaches this assignment, so a
-	// conversation that failed mid-walk reports no advancement (FR-013:
-	// its staged work is the idempotence layer's to discard).
-	if greatestSeen > lastSeen {
-		result.NewLastSeenTS = greatestSeen
-	}
-	return result
+	return extent, nil
 }
 
 // fetchAndEmitThread walks one thread's replies (FR-006, FR-007): it

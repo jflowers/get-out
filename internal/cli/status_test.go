@@ -232,6 +232,25 @@ func TestStatusCollector_SortedRows(t *testing.T) {
 	}
 }
 
+// TestStatusCollector_FirstWalkInProgress checks that an unfinished first walk
+// reports the range collected so far instead of an empty last_seen.
+func TestStatusCollector_FirstWalkInProgress(t *testing.T) {
+	dir := t.TempDir()
+	withConfigDir(t, dir)
+	writeSettingsJSON(t, dir, collectorSettings)
+	writeScopeFile(t, dir, twoConvScope)
+	path := writeStateFile(t, dir, `{"C012ABC34":{"last_seen_ts":"","backfill":{"newest_ts":"1712150400.000300","oldest_ts":"1712150400.000200"}}}`)
+
+	var buf bytes.Buffer
+	statusCore(&buf)
+
+	want := "collector state (" + path + "): 1 conversation(s), 1 in scope\n" +
+		"  C012ABC34 [eng] first walk in progress: collected 1712150400.000300 back to 1712150400.000200\n"
+	if buf.String() != want {
+		t.Errorf("statusCore() output = %q, want %q", buf.String(), want)
+	}
+}
+
 // TestStatusCollector_TraversalConfigDir verifies the non-blocking traversal
 // path (T040, spec Edge Case 10): a --config value NewFileStateStore rejects
 // is surfaced as the collector-state diagnostic matching collect's refusal

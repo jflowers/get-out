@@ -794,7 +794,7 @@ func TestRun_ScopeEnforcement_UnlistedIDNotEmittedEvenIfObserved(t *testing.T) {
 	// unlisted ID directly. collectConversation takes state as a
 	// parameter, so the run's loaded checkpoint does not interfere.
 	encountered := make(map[string]struct{})
-	result := c.collectConversation(context.Background(), unlisted, &CollectorState{}, time.Now().UTC(), "scope-enforcement-test", encountered)
+	result := c.collectConversation(context.Background(), unlisted, &CollectorState{}, time.Now().UTC(), "scope-enforcement-test", encountered, nil)
 
 	if result.Err != nil {
 		t.Errorf("collectConversation(unlisted) Err = %v, want nil — an unlisted conversation is de-dropped, not failed", result.Err)
@@ -922,8 +922,7 @@ func TestRun_ScopeEnforcement_DuplicateIDsCollapseToOneCollectionPass(t *testing
 	}
 
 	// The duplicated conversation was checkpointed once: its stored
-	// last_seen_ts is the greatest ts of its single pass, and the run
-	// saved exactly once.
+	// last_seen_ts is the greatest ts of its single pass.
 	loaded, err := store.Load()
 	if err != nil {
 		t.Fatalf("store.Load() after the run error = %v, want nil", err)
@@ -933,9 +932,6 @@ func TestRun_ScopeEnforcement_DuplicateIDsCollapseToOneCollectionPass(t *testing
 	}
 	if cs := loaded.Conversations["C045DEF67E"]; cs == nil || cs.LastSeenTS != "1712345680.000300" {
 		t.Errorf("stored checkpoint for C045DEF67E = %+v, want LastSeenTS %q", cs, "1712345680.000300")
-	}
-	if got, want := store.Writes, 1; got != want {
-		t.Errorf("store.Writes = %d, want %d (the run's single save-if-advanced write)", got, want)
 	}
 }
 

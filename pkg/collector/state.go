@@ -86,11 +86,50 @@ type ConversationState struct {
 	// re-check but are never persisted verbatim (data-model.md,
 	// Validation Rules).
 	Threads map[string]string `json:"threads,omitempty"`
+
+	// Backfill is the resumable position of a first walk that has not
+	// completed (collect-resumable-walks FR-001). It exists only while
+	// LastSeenTS is empty and is removed when the walk completes.
+	Backfill *BackfillState `json:"backfill,omitempty"`
+}
+
+// BackfillState is the ts range a first walk has already emitted and had
+// acknowledged: every message from OldestTS through NewestTS, both
+// inclusive. History is served newest-first, so the walk still owes the
+// messages older than OldestTS, plus any that arrived after NewestTS. The
+// range is stored instead of a Slack cursor because cursors are not
+// documented to stay valid across runs.
+type BackfillState struct {
+	// NewestTS is the greatest history ts emitted. Thread replies do not
+	// count: a reply can be newer than a channel message that has not been
+	// collected yet, and resuming past that message would lose it.
+	NewestTS string `json:"newest_ts"`
+
+	// OldestTS is the smallest history ts emitted. The next page to fetch
+	// is the one before it.
+	OldestTS string `json:"oldest_ts"`
+}
+
+// Validate checks that both bounds are well-formed Slack ts values and that
+// OldestTS is not after NewestTS. It returns an error naming the offending
+// field and value otherwise.
+func (b BackfillState) Validate() error {
+	if !isValidSlackTS(b.NewestTS) {
+		return fmt.Errorf(`backfill newest_ts %q must match ^[0-9]+\.[0-9]+$`, b.NewestTS)
+	}
+	if !isValidSlackTS(b.OldestTS) {
+		return fmt.Errorf(`backfill oldest_ts %q must match ^[0-9]+\.[0-9]+$`, b.OldestTS)
+	}
+	if b.OldestTS > b.NewestTS {
+		return fmt.Errorf("backfill oldest_ts %q is after newest_ts %q", b.OldestTS, b.NewestTS)
+	}
+	return nil
 }
 
 // Validate checks the ConversationState invariants from data-model.md:
 // LastSeenTS is empty or a well-formed Slack ts, and every Threads entry
-// carries a well-formed thread_ts key and latest_reply value. It returns nil
+// carries a well-formed thread_ts key and latest_reply value. A Backfill must
+// validate and must not coexist with LastSeenTS. It returns nil
 // for a valid state — including the zero value, which represents a first-run
 // conversation — and an error naming the offending field and value
 // otherwise. LastSeenAt is diagnostics-only and deliberately not
@@ -109,6 +148,12 @@ func (s *ConversationState) Validate() error {
 		if err := entry.Validate(); err != nil {
 			return err
 		}
+	}
+	if s.Backfill != nil {
+		if s.LastSeenTS != "" {
+			return fmt.Errorf("backfill is set but last_seen_ts is already %q: a completed walk has no backfill", s.LastSeenTS)
+		}
+		return s.Backfill.Validate()
 	}
 	return nil
 }
@@ -271,9 +316,9 @@ func (s *CollectorState) Validate() error {
 // late reply that arrived before the stored checkpoint.
 //
 // A conversation absent from the map is created the same way: its first
-// successful emission. The method mutates only the in-memory state —
-// persistence is the caller's single save-if-advanced write, never a
-// per-conversation one.
+// successful emission. An advanced checkpoint removes the entry's Backfill:
+// the first walk it described is complete. The method mutates only the
+// in-memory state; Run saves it.
 func (s *CollectorState) promoteConversation(id, lastSeenTS, lastSeenAt string, threads map[string]string) {
 	if s.Conversations == nil {
 		s.Conversations = make(map[string]*ConversationState)
@@ -291,6 +336,7 @@ func (s *CollectorState) promoteConversation(id, lastSeenTS, lastSeenAt string, 
 	if lastSeenTS > entry.LastSeenTS {
 		entry.LastSeenTS = lastSeenTS
 		entry.LastSeenAt = lastSeenAt
+		entry.Backfill = nil
 	}
 	for _, threadTS := range sortedKeys(threads) {
 		latest := threads[threadTS]
@@ -302,6 +348,14 @@ func (s *CollectorState) promoteConversation(id, lastSeenTS, lastSeenAt string, 
 		}
 		entry.Threads[threadTS] = latest
 	}
+}
+
+// promoteBackfill records how far conversation id's unfinished first walk has
+// got, together with the threads its completed pages emitted. A nil backfill
+// removes the position, so the next run walks from the start.
+func (s *CollectorState) promoteBackfill(id string, backfill *BackfillState, threads map[string]string) {
+	s.promoteConversation(id, "", "", threads)
+	s.Conversations[id].Backfill = backfill
 }
 
 // promoteUsers merges staged user advancements into s — the user-side half
@@ -317,9 +371,8 @@ func (s *CollectorState) promoteConversation(id, lastSeenTS, lastSeenAt string, 
 // value the run loaded, so the guard is defense in depth against a caller
 // promoting twice or out of order, not a second gate the walk depends on.
 //
-// The method mutates only the in-memory state — persistence is the
-// caller's single save-if-advanced write, never a per-user one, exactly
-// like promoteConversation.
+// The method mutates only the in-memory state; Run saves it, exactly like
+// promoteConversation.
 func (s *CollectorState) promoteUsers(staged UserState) {
 	if len(staged) == 0 {
 		return
@@ -683,8 +736,8 @@ func containsTraversalSegments(p string) bool {
 //
 // The snapshot semantics are what make the double a faithful file model.
 // Both directions copy the full state graph — the Conversations map, each
-// ConversationState it holds and that entry's Threads map, and the Users
-// map — so a state returned by Load can be mutated freely without leaking
+// ConversationState it holds with its Threads map and Backfill, and the
+// Users map — so a state returned by Load can be mutated freely without leaking
 // into the store, and a state passed to Save cannot be rewritten by later
 // caller mutations. A test that Loads before and after a run therefore
 // observes exactly what the file would have held, and an unchanged Writes
@@ -760,7 +813,8 @@ func (m *MemoryStateStore) Save(state *CollectorState) error {
 }
 
 // cloneConversations returns a deep copy of src: a new map holding a copy
-// of every ConversationState and, inside each, a copy of its Threads map.
+// of every ConversationState and, inside each, a copy of its Threads map and
+// its Backfill.
 // A nil src yields a non-nil empty map — the canonical loaded shape, which
 // both FileStateStore's missing-file branch and UnmarshalJSON's empty
 // object produce — so clones of stored states keep that shape. Callers
@@ -774,6 +828,10 @@ func cloneConversations(src map[string]*ConversationState) map[string]*Conversat
 			for ts, latest := range cs.Threads {
 				copied.Threads[ts] = latest
 			}
+		}
+		if cs.Backfill != nil {
+			backfill := *cs.Backfill
+			copied.Backfill = &backfill
 		}
 		dst[id] = &copied
 	}

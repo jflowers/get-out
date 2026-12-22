@@ -1,0 +1,428 @@
+package collector
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/jflowers/get-out/pkg/config"
+	"github.com/jflowers/get-out/pkg/models"
+	"github.com/jflowers/get-out/pkg/rawrecord"
+	"github.com/jflowers/get-out/pkg/slackapi"
+)
+
+const resumeID = "C012ABC34D"
+
+// windowedClient serves one conversation the way Slack does: newest first,
+// bounded by the exclusive oldest and latest options, pageSize messages at a
+// time. FakeSlackClient replays canned pages whatever the caller asks for,
+// so it cannot show that a resumed run requests the right remainder. Threads
+// and users come from the embedded fake.
+type windowedClient struct {
+	*FakeSlackClient
+
+	// tss holds the conversation's message ts values in ascending order.
+	tss      []string
+	pageSize int
+
+	// parents names the ts values that parent a thread.
+	parents map[string]bool
+
+	// failAfter, when positive, fails every history call after that many.
+	failAfter int
+	calls     []slackapi.HistoryOptions
+}
+
+func newWindowedClient(pageSize int, tss ...string) *windowedClient {
+	fake := NewFakeSlackClient()
+	fake.Users[cannedUser().ID] = cannedUser()
+	return &windowedClient{FakeSlackClient: fake, tss: tss, pageSize: pageSize, parents: map[string]bool{}}
+}
+
+func (w *windowedClient) GetConversationHistory(_ context.Context, _ string, opts *slackapi.HistoryOptions) (*slackapi.HistoryResponse, error) {
+	w.calls = append(w.calls, *opts)
+	if w.failAfter > 0 && len(w.calls) > w.failAfter {
+		return nil, errors.New("write tcp 127.0.0.1:9222: broken pipe")
+	}
+	upper := opts.Latest
+	if opts.Cursor != "" {
+		upper = opts.Cursor
+	}
+	var window []slackapi.Message
+	for _, ts := range slices.Backward(w.tss) {
+		if ts > opts.Oldest && (upper == "" || ts < upper) {
+			msg := pageMessage(ts, "message "+ts)
+			if w.parents[ts] {
+				msg.ReplyCount = 1
+			}
+			window = append(window, msg)
+		}
+	}
+	if len(window) <= w.pageSize {
+		return historyPage(window, false, ""), nil
+	}
+	page := window[:w.pageSize]
+	return historyPage(page, true, page[len(page)-1].TS), nil
+}
+
+// resumeTS returns the nth message ts of the resume fixtures.
+func resumeTS(n int) string { return fmt.Sprintf("1712150400.%06d", n) }
+
+func resumeTSs(ns ...int) []string {
+	tss := make([]string, len(ns))
+	for i, n := range ns {
+		tss[i] = resumeTS(n)
+	}
+	return tss
+}
+
+// failingEmitter accepts records through the embedded fake and rejects the
+// one whose ts is failTS.
+type failingEmitter struct {
+	FakeRecordEmitter
+	failTS string
+}
+
+func (f *failingEmitter) Emit(ctx context.Context, r *rawrecord.MessageRecord) error {
+	if r.TS == f.failTS {
+		return errors.New("transport: connection refused")
+	}
+	return f.FakeRecordEmitter.Emit(ctx, r)
+}
+
+// resumeRun runs one pass over client and store and returns the summary and
+// the ts values emitted.
+func resumeRun(t *testing.T, client SlackClient, store StateStore, full bool) (*RunSummary, []string) {
+	t.Helper()
+	opts := validOptions(t)
+	emitter := &FakeRecordEmitter{}
+	opts.Client, opts.Emitter, opts.Full = client, emitter, full
+	summary := runCollectorWithStore(t, opts, store)
+	return summary, emittedTSs(emitter)
+}
+
+// checkpointOf returns the stored checkpoint of the resume conversation.
+func checkpointOf(t *testing.T, store StateStore) ConversationState {
+	t.Helper()
+	state, err := store.Load()
+	if err != nil {
+		t.Fatalf("loading state: %v", err)
+	}
+	checkpoint := state.Conversations[resumeID]
+	if checkpoint == nil {
+		t.Fatalf("no checkpoint stored for %s", resumeID)
+	}
+	return *checkpoint
+}
+
+func assertBackfill(t *testing.T, store StateStore, newest, oldest string) {
+	t.Helper()
+	checkpoint := checkpointOf(t, store)
+	want := BackfillState{NewestTS: newest, OldestTS: oldest}
+	if checkpoint.LastSeenTS != "" || checkpoint.Backfill == nil || *checkpoint.Backfill != want {
+		t.Fatalf("checkpoint = %+v (backfill %+v), want no last_seen_ts and backfill %+v", checkpoint, checkpoint.Backfill, want)
+	}
+}
+
+func assertComplete(t *testing.T, store StateStore, lastSeen string) {
+	t.Helper()
+	checkpoint := checkpointOf(t, store)
+	if checkpoint.LastSeenTS != lastSeen || checkpoint.Backfill != nil {
+		t.Fatalf("checkpoint = %+v, want last_seen_ts %s and no backfill", checkpoint, lastSeen)
+	}
+}
+
+// TestCollect_Resume_RepeatedFailuresConverge is issue #251's regression
+// test: every run fails after two page fetches, which used to restart the
+// walk each time and never finish.
+func TestCollect_Resume_RepeatedFailuresConverge(t *testing.T) {
+	tss := resumeTSs(1, 2, 3, 4, 5, 6, 7, 8, 9)
+	store := &MemoryStateStore{}
+	var emitted []string
+	for run := 1; ; run++ {
+		if run > 10 {
+			t.Fatalf("the walk did not converge in 10 runs; emitted %v", emitted)
+		}
+		client := newWindowedClient(2, tss...)
+		client.failAfter = 2
+		summary, got := resumeRun(t, client, store, false)
+		emitted = append(emitted, got...)
+		if summary.Conversations[0].Err == nil {
+			break
+		}
+	}
+	assertComplete(t, store, resumeTS(9))
+
+	want := slices.Clone(tss)
+	slices.Reverse(want)
+	if !slices.Equal(emitted, want) {
+		t.Errorf("emitted across runs = %v, want every message exactly once: %v", emitted, want)
+	}
+}
+
+// TestCollect_Resume_NewMessagesFirstThenRemainder pins FR-001 and FR-002:
+// the saved range, the two windows a resumed run asks for, and the result.
+func TestCollect_Resume_NewMessagesFirstThenRemainder(t *testing.T) {
+	store := &MemoryStateStore{}
+	client := newWindowedClient(2, resumeTSs(1, 2, 3, 4, 5)...)
+	client.failAfter = 1
+	summary, emitted := resumeRun(t, client, store, false)
+	if summary.Conversations[0].Err == nil || summary.Conversations[0].NewLastSeenTS != "" {
+		t.Fatalf("result = %+v, want a failure without a checkpoint candidate", summary.Conversations[0])
+	}
+	if !summary.StateAdvanced {
+		t.Error("StateAdvanced = false, want true (page one was saved)")
+	}
+	if want := resumeTSs(5, 4); !slices.Equal(emitted, want) {
+		t.Errorf("first run emitted %v, want %v", emitted, want)
+	}
+	assertBackfill(t, store, resumeTS(5), resumeTS(4))
+
+	client = newWindowedClient(2, resumeTSs(1, 2, 3, 4, 5, 6, 7)...)
+	summary, emitted = resumeRun(t, client, store, false)
+	if err := summary.Conversations[0].Err; err != nil {
+		t.Fatalf("resumed conversation err = %v, want nil", err)
+	}
+	if want := resumeTSs(7, 6, 3, 2, 1); !slices.Equal(emitted, want) {
+		t.Errorf("resumed run emitted %v, want %v (new messages, then the remainder)", emitted, want)
+	}
+	if got, want := client.calls[0].Oldest, resumeTS(5); got != want {
+		t.Errorf("first resumed call oldest = %q, want %q", got, want)
+	}
+	if got, want := client.calls[1].Latest, resumeTS(4); got != want {
+		t.Errorf("second resumed call latest = %q, want %q", got, want)
+	}
+	if got, want := summary.Conversations[0].NewLastSeenTS, resumeTS(7); got != want {
+		t.Errorf("NewLastSeenTS = %q, want %q", got, want)
+	}
+	assertComplete(t, store, resumeTS(7))
+}
+
+// TestCollect_Resume_FailureAfterNewMessagesKeepsThem fails a resumed run
+// between its two windows: the newer messages stay collected.
+func TestCollect_Resume_FailureAfterNewMessagesKeepsThem(t *testing.T) {
+	store := &MemoryStateStore{}
+	client := newWindowedClient(2, resumeTSs(1, 2, 3, 4)...)
+	client.failAfter = 1
+	resumeRun(t, client, store, false)
+
+	client = newWindowedClient(2, resumeTSs(1, 2, 3, 4, 5)...)
+	client.failAfter = 1
+	resumeRun(t, client, store, false)
+	assertBackfill(t, store, resumeTS(5), resumeTS(3))
+}
+
+// TestCollect_Resume_PartialPageIsNotSaved pins FR-001's MUST NOT: a page
+// that fails partway is emitted again in full.
+func TestCollect_Resume_PartialPageIsNotSaved(t *testing.T) {
+	store := &MemoryStateStore{}
+	opts := validOptions(t)
+	opts.Client = newWindowedClient(2, resumeTSs(1, 2, 3, 4, 5, 6)...)
+	opts.Emitter = &failingEmitter{failTS: resumeTS(3)}
+	runCollectorWithStore(t, opts, store)
+	assertBackfill(t, store, resumeTS(6), resumeTS(5))
+
+	_, emitted := resumeRun(t, newWindowedClient(2, resumeTSs(1, 2, 3, 4, 5, 6)...), store, false)
+	if want := resumeTSs(4, 3, 2, 1); !slices.Equal(emitted, want) {
+		t.Errorf("resumed run emitted %v, want %v", emitted, want)
+	}
+}
+
+// TestCollect_Resume_LateReplyDoesNotAdvancePastHistory pins FR-003: a reply
+// newer than every history message must not become the checkpoint, or the
+// next run would skip messages posted before it.
+func TestCollect_Resume_LateReplyDoesNotAdvancePastHistory(t *testing.T) {
+	store := &MemoryStateStore{}
+	client := newWindowedClient(1, resumeTSs(1, 2)...)
+	client.failAfter = 1
+	resumeRun(t, client, store, false)
+
+	client = newWindowedClient(1, resumeTSs(1, 2)...)
+	client.parents[resumeTS(1)] = true
+	client.Replies[resumeID] = map[string][]*slackapi.RepliesResponse{
+		resumeTS(1): {repliesPage([]slackapi.Message{pageMessage(resumeTS(9), "late reply")}, false, "")},
+	}
+	_, emitted := resumeRun(t, client, store, false)
+	if want := resumeTSs(1, 9); !slices.Equal(emitted, want) {
+		t.Fatalf("resumed run emitted %v, want %v", emitted, want)
+	}
+	assertComplete(t, store, resumeTS(2))
+	if got, want := checkpointOf(t, store).Threads[resumeTS(1)], resumeTS(9); got != want {
+		t.Errorf("thread checkpoint = %q, want %q", got, want)
+	}
+}
+
+// TestCollect_Resume_OutOfOrderPageDropsPosition pins FR-006.
+func TestCollect_Resume_OutOfOrderPageDropsPosition(t *testing.T) {
+	store := &MemoryStateStore{}
+	opts := validOptions(t)
+	client := opts.Client.(*FakeSlackClient)
+	client.History[resumeID] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage(resumeTS(1), "one")}, true, "page-2"),
+		historyPage([]slackapi.Message{pageMessage(resumeTS(2), "newer")}, true, "page-3"),
+	}
+	client.HistoryErrors[resumeID] = []error{nil, nil, errors.New("broken pipe")}
+	runCollectorWithStore(t, opts, store)
+	if checkpoint := checkpointOf(t, store); checkpoint.LastSeenTS != "" || checkpoint.Backfill != nil {
+		t.Errorf("checkpoint = %+v, want neither last_seen_ts nor backfill", checkpoint)
+	}
+}
+
+// TestCollect_Resume_FullLeavesPositionUntilComplete checks that --full
+// restarts from the top, does not disturb a saved position when it fails,
+// and clears it when it completes.
+func TestCollect_Resume_FullLeavesPositionUntilComplete(t *testing.T) {
+	store := &MemoryStateStore{}
+	client := newWindowedClient(1, resumeTSs(1, 2, 3, 4)...)
+	client.failAfter = 2
+	resumeRun(t, client, store, false)
+	assertBackfill(t, store, resumeTS(4), resumeTS(3))
+
+	client = newWindowedClient(1, resumeTSs(1, 2, 3, 4)...)
+	client.failAfter = 1
+	resumeRun(t, client, store, true)
+	assertBackfill(t, store, resumeTS(4), resumeTS(3))
+
+	_, emitted := resumeRun(t, newWindowedClient(1, resumeTSs(1, 2, 3, 4)...), store, true)
+	if want := resumeTSs(4, 3, 2, 1); !slices.Equal(emitted, want) {
+		t.Errorf("--full emitted %v, want %v", emitted, want)
+	}
+	assertComplete(t, store, resumeTS(4))
+}
+
+// observingEmitter calls observe before accepting each record.
+type observingEmitter struct {
+	FakeRecordEmitter
+	observe func(*rawrecord.MessageRecord)
+}
+
+func (o *observingEmitter) Emit(ctx context.Context, r *rawrecord.MessageRecord) error {
+	o.observe(r)
+	return o.FakeRecordEmitter.Emit(ctx, r)
+}
+
+// TestCollect_Save_CompletedConversationIsOnDiskBeforeTheNext pins FR-004 at
+// the moment a kill would matter: while the second conversation is still
+// being emitted.
+func TestCollect_Save_CompletedConversationIsOnDiskBeforeTheNext(t *testing.T) {
+	scope, err := NewCollectionScope([]config.ConversationConfig{
+		convEntry(resumeID, "engineering", models.ConversationTypeChannel, true),
+		convEntry("C056QRS78E", "design", models.ConversationTypeChannel, true),
+	})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+	}
+	opts := validOptions(t)
+	opts.Scope = *scope
+	opts.ConfigDir = t.TempDir()
+	client := opts.Client.(*FakeSlackClient)
+	client.History[resumeID] = []*slackapi.HistoryResponse{historyPage([]slackapi.Message{pageMessage(resumeTS(1), "one")}, false, "")}
+	client.History["C056QRS78E"] = []*slackapi.HistoryResponse{historyPage([]slackapi.Message{pageMessage(resumeTS(2), "two")}, false, "")}
+
+	var onDisk string
+	opts.Emitter = &observingEmitter{observe: func(r *rawrecord.MessageRecord) {
+		if r.ConversationID == "C056QRS78E" {
+			data, err := os.ReadFile(filepath.Join(opts.ConfigDir, StateFileName))
+			if err != nil {
+				t.Errorf("reading state during the second conversation: %v", err)
+			}
+			onDisk = string(data)
+		}
+	}}
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New() error = %v, want nil", err)
+	}
+	if _, err := c.Run(context.Background()); err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+	if want := `"last_seen_ts":"` + resumeTS(1) + `"`; !strings.Contains(onDisk, want) {
+		t.Errorf("state during the second conversation = %s, want it to hold %s", onDisk, want)
+	}
+}
+
+// flakyStore fails its first failures Save calls.
+type flakyStore struct {
+	MemoryStateStore
+	failures int
+}
+
+func (f *flakyStore) Save(state *CollectorState) error {
+	if f.failures > 0 {
+		f.failures--
+		return errors.New("no space left on device")
+	}
+	return f.MemoryStateStore.Save(state)
+}
+
+// TestCollect_Save_FailureIsRetriedThenReported checks that a transient save
+// failure is repaired and a lasting one reaches Run's error return.
+func TestCollect_Save_FailureIsRetriedThenReported(t *testing.T) {
+	tests := []struct {
+		name     string
+		failures int
+		wantErr  string
+	}{
+		{name: "transient", failures: 1},
+		{name: "lasting", failures: 100, wantErr: "collector: persisting checkpoint state: no space left on device"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := validOptions(t)
+			opts.Client = newWindowedClient(2, resumeTS(1))
+			c, err := New(opts)
+			if err != nil {
+				t.Fatalf("New() error = %v, want nil", err)
+			}
+			store := &flakyStore{failures: tt.failures}
+			c.store = store
+			_, err = c.Run(context.Background())
+			if tt.wantErr != "" {
+				if err == nil || err.Error() != tt.wantErr {
+					t.Fatalf("Run() error = %v, want %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Run() error = %v, want nil (a later save repaired it)", err)
+			}
+			assertComplete(t, store, resumeTS(1))
+		})
+	}
+}
+
+// TestConversationState_Validate_Backfill covers the state file's new field.
+func TestConversationState_Validate_Backfill(t *testing.T) {
+	valid := BackfillState{NewestTS: resumeTS(2), OldestTS: resumeTS(1)}
+	tests := []struct {
+		name     string
+		lastSeen string
+		backfill BackfillState
+		wantErr  string
+	}{
+		{name: "valid", backfill: valid},
+		{name: "malformed newest", backfill: BackfillState{NewestTS: "x", OldestTS: resumeTS(1)}, wantErr: "newest_ts"},
+		{name: "malformed oldest", backfill: BackfillState{NewestTS: resumeTS(1)}, wantErr: "oldest_ts"},
+		{name: "inverted", backfill: BackfillState{NewestTS: resumeTS(1), OldestTS: resumeTS(2)}, wantErr: "is after"},
+		{name: "completed walk", lastSeen: resumeTS(3), backfill: valid, wantErr: "last_seen_ts is already"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := (&ConversationState{LastSeenTS: tt.lastSeen, Backfill: &tt.backfill}).Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Errorf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("Validate() = %v, want an error containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}

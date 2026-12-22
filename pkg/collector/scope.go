@@ -257,11 +257,9 @@ type ConversationResult struct {
 
 	// NewLastSeenTS is the conversation's checkpoint after this run: the
 	// greatest ts successfully emitted, matching ^[0-9]+\.[0-9]+$. It is
-	// empty when the checkpoint did not advance — either no new data was
-	// found, the conversation failed before its staged state was
-	// promoted (FR-013), or the run aborted on an authentication
-	// failure, which discards every conversation's candidate so no
-	// checkpoint moves (spec auth edge case).
+	// empty when the checkpoint did not advance: either no new data was
+	// found or the conversation failed before its walk completed (FR-013).
+	// A failed first walk may still have saved a BackfillState.
 	NewLastSeenTS string
 
 	// NewThreadLatest stages the per-thread advancements this
@@ -269,10 +267,8 @@ type ConversationResult struct {
 	// to the greatest reply ts the walk emitted for that thread (FR-007)
 	// — the value the promoted state's Threads map will hold. It is nil
 	// when no thread advanced: either no fetch emitted a reply beyond
-	// the thread's stored latest_reply, the conversation failed before
-	// its staged state was promoted (FR-013), or the run aborted on an
-	// authentication failure, which discards every conversation's
-	// staging. Staged values are well-formed Slack ts strings — the
+	// the thread's stored latest_reply or the conversation failed before
+	// its walk completed (FR-013). Staged values are well-formed Slack ts strings — the
 	// record gates enforced the pattern on every emitted reply — so a
 	// malformed latest_reply observed on the wire is never staged
 	// verbatim and the promoted state always validates (data-model
@@ -321,12 +317,9 @@ type RunSummary struct {
 	UsersEmitted int
 
 	// StateAdvanced reports whether any conversation checkpoint, thread
-	// latest_reply, or user timestamp advanced. When false no state was
-	// or will be written and the state file's bytes are unchanged: either
-	// the run was empty in the SC-002 sense — zero records emitted, no
-	// pushes or appends — or it aborted on an authentication failure,
-	// whose records may have been emitted while every checkpoint stays
-	// at its pre-run value (spec auth edge case).
+	// latest_reply, first-walk backfill position, or user timestamp
+	// advanced, including in a run that later failed or aborted. When
+	// false the state file's bytes are unchanged.
 	StateAdvanced bool
 
 	// Err is the run's overall error: nil on full success, non-nil when
