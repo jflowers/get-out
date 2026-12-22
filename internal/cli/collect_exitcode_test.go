@@ -833,6 +833,99 @@ func TestCollectExitError_AuthOutranksFailedSave(t *testing.T) {
 	}
 }
 
+// TestCollectExitCode_AuthAbortWithFailedSaveExitsFourAndNamesBothFailures
+// drives collect-resumable-walks FR-005's composed-failure scenario through
+// the production path (T013): a run whose checkpoint saves all fail — the
+// config directory refuses the save's temp-file create — and whose next
+// conversation then fails authentication aborts with exit 4, and the error
+// names both failures: the auth cause through its code and the persist wrap
+// the abort-path flush retry produced. TestCollectExitError_AuthOutranksFailedSave
+// pins the classifier on a hand-built joined error; this fixture makes the
+// composition itself the regression witness — returning the auth wrap alone,
+// or dropping saver.flush() from abortRun's join, fails here while the
+// hand-built test stays green and silently swallows the save failure. The
+// acked record stays durable in the archive — a failed save is not a false
+// success — and no checkpoint ever persists: every save failed.
+func TestCollectExitCode_AuthAbortWithFailedSaveExitsFourAndNamesBothFailures(t *testing.T) {
+	resetCollectFlags(t)
+
+	// chmod-based permission injection only restricts a non-root test
+	// process: under root file creation succeeds regardless of 0o500, so
+	// the saves would not fail and the test would not exercise its path.
+	// Skip with the reason named — the same guard
+	// TestCollectExitCode_StateSaveFailureExitsThreeStagedCheckpointsNotPromoted
+	// uses — rather than fail environmentally.
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0o500 does not restrict file creation for root; the failing-save path needs a non-root runner")
+	}
+
+	dir := t.TempDir()
+	archiveRoot := t.TempDir()
+	addr := startLocalIngest(t, archiveRoot)
+	writeConversationsFile(t, dir,
+		config.ConversationConfig{ID: "C111AAAAA", Name: "c1", Type: models.ConversationTypeChannel, Export: true},
+		config.ConversationConfig{ID: "C222BBBBB", Name: "c2", Type: models.ConversationTypeChannel, Export: true},
+	)
+	writePushSettings(t, dir, addr)
+
+	fake := collector.NewFakeSlackClient()
+	// C111AAAAA sorts first: its record classifies clean, its batch acks,
+	// and the promote-after-success save fails — the checkpoint cannot be
+	// persisted for the rest of the run.
+	fake.History["C111AAAAA"] = []*slackapi.HistoryResponse{
+		{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello c1", TS: "1712150400.000100"}}},
+		{OK: true},
+	}
+	// C222BBBBB auth-fails its first fetch — the global abort.
+	fake.HistoryErrors["C222BBBBB"] = []error{&slackapi.AuthError{Code: slackapi.ErrCodeInvalidAuth}}
+	fake.Users["U111AAA11"] = &slackapi.User{ID: "U111AAA11", Updated: 100}
+
+	// Refuse every save: the config directory stays readable (scope,
+	// settings, and state all load) but stops allowing file creation,
+	// which is exactly the temp-file create Save performs. The cleanup
+	// restores the mode before t.TempDir's RemoveAll needs it (cleanups
+	// run LIFO, and TempDir registered its own first).
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("making the config directory read-only: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Errorf("restoring the config directory mode: %v", err)
+		}
+	})
+
+	var out, errW bytes.Buffer
+	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor())
+	if err == nil {
+		t.Fatal("collectRun exited clean with a failed save and an auth failure, want the abort")
+	}
+	if code := ExitCode(err); code != ExitAuth {
+		t.Fatalf("exit code = %d, want ExitAuth (%d): the auth abort keeps its code even when the checkpoint save also fails (err: %v)", code, ExitAuth, err)
+	}
+	// The error names both failures: the auth cause through its code...
+	for _, want := range []string{"invalid_auth", "persisting checkpoint state"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %v, want it to name %q", err, want)
+		}
+	}
+	// ...and both classes survive the whole wrap chain.
+	if !collector.IsAuthError(err) {
+		t.Errorf("error = %v, want it to classify as an auth failure through the wrap chain", err)
+	}
+	if !collector.IsStateError(err) {
+		t.Errorf("error = %v, want it to classify as a state failure through the wrap chain", err)
+	}
+
+	// The archive acknowledged C111AAAAA's record before the abort; the
+	// next run re-emits from the unchanged (here: absent) boundary.
+	if lines := readDayLines(t, archiveRoot, "T0123ABCD", "C111AAAAA"); len(lines) != 1 {
+		t.Errorf("C111AAAAA day file holds %d lines, want 1 (the acked record is durable despite the failed save)", len(lines))
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, collector.StateFileName)); statErr == nil {
+		t.Error("the state file exists, want no checkpoint persisted for a run whose saves all failed")
+	}
+}
+
 // TestExitCode_NilAndUnwrappedErrors pins ExitCode's two edge branches the
 // wrapped-error matrix never executes: a nil error is ExitSuccess (0), and
 // a non-ExitError error falls through to ExitUnexpected (1). main.go only
