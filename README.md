@@ -127,11 +127,20 @@ SSH tunnel.
 - **SSH key access to the archive host** — `collect` opens its tunnel by
   spawning `ssh -N -L` non-interactively, so the key must work without a
   password prompt.
-- **Ollama serving the Granite Guardian model** (`ollama pull
-  granite3-guardian:8b`) — required on the collector: `collect` refuses to
-  run (exit 3) unless `settings.json` has `"ollama": {"enabled": true}`.
-  `init --role collector` writes that section for you; see
-  `config/settings.json.example`.
+- **A Granite Guardian classifier** — required on the collector: `collect`
+  refuses to run (exit 3) unless `settings.json` has
+  `"ollama": {"enabled": true}`. `init --role collector` writes that section
+  for you; see `config/settings.json.example`. Either:
+  - **Local Ollama** (the default): `ollama pull granite3-guardian:8b`.
+    Expect the model to hold several GB of memory while `collect` runs.
+  - **An OpenAI-compatible API serving Granite Guardian 3.3**, such as
+    Models.corp: set `"backend": "openai"`, `"endpoint"` to the API base URL
+    (ending in `/v1`), and export the API key in the variable named by
+    `"apiKeyEnv"` (default `MAAS_API_KEY`). The collector then needs no
+    Ollama, but every message is sent to that endpoint to be classified, so
+    use only an endpoint approved for the content you collect. If it is
+    unreachable (for example, off VPN), `collect` exits 6 and pushes
+    nothing.
 
 **Initialize the role:**
 
@@ -412,7 +421,19 @@ Application-wide settings:
 **Fields:**
 - `slackWorkspaceUrl`: Slack URL to open when Chrome launches (default: `https://app.slack.com`). Must be `https` and a `*.slack.com` domain. On Enterprise Grid / SSO workspaces, set this to your direct workspace/channel URL (e.g., `https://redhat.enterprise.slack.com/archives/C06PUAB74JW`) so Chrome restarts land in your workspace rather than bouncing through `app.slack.com`. For multi-day backfills, consider disabling Chrome Memory Saver (`--disable-features=HighEfficiencyModeAvailable` or Chrome's Performance settings) in `~/.get-out/chrome-data/` so Chrome does not discard the background Slack tab.
 - `logLevel`: Logging verbosity (`DEBUG`, `INFO`, `WARN`, `ERROR`)
-- `ollama` (required on the collector): Granite Guardian classification config — `enabled`, `endpoint`, `model`. `collect` refuses to run unless `enabled` is true. See `config/settings.json.example`.
+- `ollama` (required on the collector): Granite Guardian classification config — `enabled`, `endpoint`, `model`, `backend` (`ollama`, the default, or `openai`), `apiKeyEnv` (openai only; default `MAAS_API_KEY`). `collect` refuses to run unless `enabled` is true. With `"backend": "openai"`, `endpoint` is required and must be `https` (the API base URL, ending in `/v1`), `model` defaults to `granite-guardian-3-3-8b`, and the key is read from the environment, never from `settings.json`. Example:
+
+  ```json
+  "ollama": {
+      "enabled": true,
+      "backend": "openai",
+      "endpoint": "https://models.example.com/v1",
+      "model": "granite-guardian-3-3-8b",
+      "apiKeyEnv": "MAAS_API_KEY"
+  }
+  ```
+
+  See `config/settings.json.example`.
 - `collector` (optional, M1): Collector role settings — `ingestEndpoint` (HTTPS URL), `sshTarget` (`[user@]host[:port]`), `stateDir` (resume directory). When absent the collector role is inert and `get-out collect` refuses to run (exit 3). See `config/settings.json.example`.
 - `server` (optional, lap1): Server role settings — `dataDir` (contains `raw/` and `slack.db`; `ingest`, `build`, and `serve` all resolve it, each overridable by flag — see the resolution chains under each command), `ingestBind` (loopback-only `127.0.0.1:8765`, the ingest bind), `mcpAccessConfig` (MCP access config path). When absent the server role is inert. See `config/settings.json.example`.
 - `build` (optional): Database rebuild settings — `debounceInterval` (default `"30s"`, minimum `1s`) and `lockTimeout` (default `"5s"`, must be positive). See `config/settings.json.example`.

@@ -1680,6 +1680,8 @@ func (d *doctor) runCollectorSuite(settings *config.Settings) {
 	if settings.Ollama == nil || !settings.Ollama.Enabled {
 		d.fail("Ollama: classifier disabled (ollama.enabled is not true) — get-out collect will refuse to run")
 		d.hint("Run: get-out init --role collector (enables ollama), then ollama pull " + config.DefaultOllamaModel)
+	} else if settings.Ollama.EffectiveBackend() == config.ClassifierBackendOpenAI {
+		d.checkChatClassifier(settings.Ollama)
 	} else {
 		endpoint := settings.Ollama.Endpoint
 		if endpoint == "" {
@@ -2227,6 +2229,41 @@ func (d *doctor) checkOllama(endpoint, model string) {
 		return
 	}
 	d.pass(fmt.Sprintf("Sensitivity model: OK (%s)", model))
+}
+
+// checkChatClassifier checks the openai classifier backend (#268): the API
+// key variable is set, and the endpoint answers and lists the model. It
+// sends no Slack text and never prints the key.
+func (d *doctor) checkChatClassifier(oc *config.OllamaConfig) {
+	endpoint, model := effectiveOllamaConfig(oc)
+	key, err := classifierAPIKey(oc)
+	if err != nil {
+		d.fail("Classifier: " + err.Error())
+		d.hint("Add the key to the environment collect runs in (agent-env), then rerun get-out doctor")
+		return
+	}
+	d.pass("Classifier: API key set")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	available, err := newChatClient(endpoint, model, key).ModelAvailable(ctx)
+	if err != nil {
+		d.fail(fmt.Sprintf("Classifier: %s not usable — %s", endpoint, err.Error()))
+		d.hint("Check the network (the endpoint may need the corporate VPN) and the API key")
+		return
+	}
+	d.pass(fmt.Sprintf("Classifier: OK (%s)", endpoint))
+	if !available {
+		d.fail(fmt.Sprintf("Sensitivity model: %q not served at %s", model, endpoint))
+		return
+	}
+	d.pass(fmt.Sprintf("Sensitivity model: OK (%s)", model))
+}
+
+// newChatClient builds the openai backend's client for doctor; a var so
+// tests can point it at a fake server.
+var newChatClient = func(endpoint, model, key string) *ollama.ChatClient {
+	return ollama.NewChatClient(endpoint, model, key)
 }
 
 // sshEchoTarget renders an SSH target for doctor's diagnostics per
