@@ -516,7 +516,7 @@ func TestCollect_ScopeBoundary_UnlistedConversationWalkIsDeDropped(t *testing.T)
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 	encountered := make(map[string]struct{})
-	result := c.collectConversation(context.Background(), unlisted, &CollectorState{}, time.Now().UTC(), "scope-boundary-test", encountered, nil)
+	result := c.collectConversation(context.Background(), unlisted, &CollectorState{}, time.Now().UTC(), "scope-boundary-test", encountered, noSaveBackfill)
 
 	if result.Err != nil {
 		t.Errorf("collectConversation(unlisted) Err = %v, want nil — an unlisted conversation is de-dropped, not failed", result.Err)

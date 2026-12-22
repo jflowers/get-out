@@ -251,6 +251,24 @@ func TestStatusCollector_FirstWalkInProgress(t *testing.T) {
 	}
 }
 
+// TestStatusCollector_FirstWalkWithoutRange checks the row of a first walk
+// whose saved range was dropped: it has neither a last_seen nor a range.
+func TestStatusCollector_FirstWalkWithoutRange(t *testing.T) {
+	dir := t.TempDir()
+	withConfigDir(t, dir)
+	writeSettingsJSON(t, dir, collectorSettings)
+	writeScopeFile(t, dir, twoConvScope)
+	writeStateFile(t, dir, `{"C012ABC34":{"last_seen_ts":""}}`)
+
+	var buf bytes.Buffer
+	statusCore(&buf)
+
+	want := "  C012ABC34 [eng] first walk in progress: no saved range, the next run starts over\n"
+	if !strings.Contains(buf.String(), want) {
+		t.Errorf("statusCore() output = %q, want it to contain %q", buf.String(), want)
+	}
+}
+
 // TestStatusCollector_TraversalConfigDir verifies the non-blocking traversal
 // path (T040, spec Edge Case 10): a --config value NewFileStateStore rejects
 // is surfaced as the collector-state diagnostic matching collect's refusal

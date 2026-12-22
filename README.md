@@ -988,7 +988,7 @@ Exit codes (FR-015, stable for launchd alerting):
 
 The checkpoint lives at `<configDir>/collector-state.json` (default `~/.get-out/`, honoring `--config`). It is written `0600` and advanced by atomic rename, so a crash mid-write never truncates it. It holds one entry per tracked conversation — the greatest `last_seen_ts` successfully emitted plus open-thread cursors — and a users map that drives profile-refresh change detection. Each conversation is saved as soon as it completes, so a killed run keeps what it finished.
 
-A conversation's first walk can take hours. Until it completes, its entry has an empty `last_seen_ts` and a `backfill` object with the range collected so far (`newest_ts`, `oldest_ts`), saved after each history page the ingest acknowledged. The next run collects messages newer than that range, then continues below it. `--full` ignores the saved range and saves nothing until it completes.
+A conversation's first walk can take hours. Until it completes, its entry has an empty `last_seen_ts` and a `backfill` object with the range collected so far (`newest_ts`, `oldest_ts`), saved after each history page the ingest acknowledged. The next run collects messages newer than that range, then continues below it. If Slack returns pages out of order, the saved range is dropped and the next run walks that conversation from the start. `--full` ignores the saved range and saves nothing until it completes.
 
 `get-out status` reports its summary read-only; `get-out doctor` warns when it is corrupt; `get-out collect` fails fast on a corrupt state file rather than deleting or overwriting it.
 
@@ -1033,8 +1033,9 @@ get-out status --source server          # dual-role host: only the slack.db bloc
 The collector block reads `collector-state.json` (the same checkpoint `collect` writes, resolved from the `--config` root); the server block reads `slack.db` under the server `dataDir` (default `~/.get-out/data`), opened strictly read-only:
 
 ```text
-collector state (~/.get-out/collector-state.json): 2 conversation(s), 2 in scope
+collector state (~/.get-out/collector-state.json): 3 conversation(s), 3 in scope
   C012ABC34 [team-engineering] last_seen 1712150400.000100
+  C045DEF67 [design] first walk in progress: collected 1712150400.000300 back to 1712140000.000100
   G098WXYZ1 [DM Jane Doe] last_seen 1712150400.000400 (3 thread checkpoints)
 ── server database ──
 server database (~/.get-out/data/slack.db — 1048576 bytes, fresh 0.4h ago): 2 conversation(s)
@@ -1042,7 +1043,7 @@ server database (~/.get-out/data/slack.db — 1048576 bytes, fresh 0.4h ago): 2 
   G098WXYZ1 [DM Jane Doe] last 1712150400.000400 — 87 messages
 ```
 
-Rows are sorted by conversation ID, display names come from `conversations.json` (falling back to the database's `conversations.name` on the server path), and conversations outside the current scope are marked `(not in current scope)`. The collector path reports `last_seen` and thread-checkpoint counts (it stores no cumulative message count), or `first walk in progress` with the range collected so far; the server path reports the exact per-conversation message count and greatest `ts`. Degraded states are diagnostics, never errors: a missing checkpoint or database is the healthy first-run state (reported with the scope listing), and a corrupt file names its path, the underlying error, and a recovery hint — the hard gates live in `collect` and `ingest`.
+Rows are sorted by conversation ID, display names come from `conversations.json` (falling back to the database's `conversations.name` on the server path), and conversations outside the current scope are marked `(not in current scope)`. The collector path reports `last_seen` and thread-checkpoint counts (it stores no cumulative message count), or `first walk in progress` with the range collected so far, if one is saved; the server path reports the exact per-conversation message count and greatest `ts`. Degraded states are diagnostics, never errors: a missing checkpoint or database is the healthy first-run state (reported with the scope listing), and a corrupt file names its path, the underlying error, and a recovery hint — the hard gates live in `collect` and `ingest`.
 
 ### Global Flags
 
