@@ -32,8 +32,8 @@ and credentials can be extracted. Exits 0 when all steps pass; exits 1 on failur
 .TP
 .B collect
 Run one incremental collection pass over every conversation conversations.json
-marks export enabled: streams history, thread replies, and user profiles through
-the existing Chrome session, redacts them, posts them to the ingest receiver
+marks export enabled: streams history and thread replies through the existing
+Chrome session, redacts them, posts them to the ingest receiver
 configured in settings.json (\fIcollector.ingestEndpoint\fR), prints a
 per-conversation summary, and advances the collector-state.json checkpoint
 atomically only when something was collected. The checkpoint is saved as each
@@ -48,7 +48,8 @@ ingest receiver unreachable; 6 classifier unavailable; 7 partial success.
 .B status
 Show the collector checkpoint summary from collector-state.json: the tracked
 conversation count and each conversation's last_seen_ts, or the range collected
-so far while its first walk is in progress, sorted by ID.
+so far while its first walk is in progress (or a note that no range is saved),
+sorted by ID.
 Read-only with zero filesystem writes; always exits 0 — a missing state file
 is the healthy pre-collect state and a corrupt one is a warning
 (\fBget-out collect\fR fails fast on it).

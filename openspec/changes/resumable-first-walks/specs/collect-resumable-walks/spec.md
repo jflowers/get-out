@@ -113,8 +113,8 @@ already tracked in state again.
 - **GIVEN** a run whose conversations all completed
 - **WHEN** a profile fetch fails authentication
 - **THEN** the conversations stay saved, no user
-  advancement is, and the next run emits the profiles of
-  users already tracked in state again
+  advancement is saved, and the next run emits the
+  profiles of users already tracked in state again
 
 ### Requirement: Out-Of-Order Pages
 
@@ -123,7 +123,8 @@ already tracked in state again.
 If a page holds a message newer than the saved
 `oldest_ts`, the collector MUST remove the saved range
 before emitting that page and MUST NOT save another one
-during that walk. While a resumed run collects messages
+during that walk. (Rest amended by
+`openspec/changes/checkpoint-excludes-replies`.) While a resumed run collects messages
 above the range, it MUST instead keep the range and extend
 it only to the newest message of the pages before the
 out-of-order one.

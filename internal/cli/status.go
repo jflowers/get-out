@@ -470,9 +470,9 @@ func readOnlyDBURI(path string) string {
 // display name in brackets when resolved, the "(not in current scope)"
 // marker when orphaned, then the source-specific freshness fields —
 // `last_seen {ts}` plus `({n} thread checkpoints)` when the checkpoint has
-// threads on the collector path (or the range collected so far while the
-// first walk is unfinished), `last {ts} — {count} messages` on the
-// server path (count omitted when not derivable rather than invented).
+// threads on the collector path (or, while the first walk is unfinished,
+// the range collected so far or a note that none is saved),
+// `last {ts} — {count} messages` on the server path (count omitted when not derivable rather than invented).
 func renderStatusRow(w io.Writer, row StatusRow) {
 	line := "  " + row.ConversationID
 	if row.DisplayName != "" {

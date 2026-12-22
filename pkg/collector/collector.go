@@ -1213,7 +1213,9 @@ func (c *Collector) resumeBackfill(ctx context.Context, walk *conversationWalk, 
 	// The range may grow only to the newest message of the pages that came
 	// in order. A message on a later, newer page was posted mid-walk, and
 	// others posted before it may not have been served; the next run asks
-	// for them all again (FR-006).
+	// for them all again (FR-006). inOrder stays empty only when no page
+	// was out of order: this window has no latest, so the first page has
+	// nothing to be compared with.
 	inOrder := ""
 	extent, err := c.walkHistory(ctx, walk, historyWindow{
 		oldest:     saved.NewestTS,
@@ -1270,7 +1272,8 @@ type historyWindow struct {
 	// message newer than an earlier page's oldest, before that page is
 	// emitted. It receives the extent of the pages before it. The walk's
 	// extent no longer describes a gap-free range after that, so onPage is
-	// not called again.
+	// not called again. A window whose onPage saves a position needs an
+	// onDisorder that removes it, or a stale position outlives the walk.
 	onDisorder func(before historyExtent)
 }
 
