@@ -37,3 +37,10 @@ at the operator's choice.
 - A thread-only advancement no longer moves
   `last_seen_ts`, so the next run asks for a slightly
   larger window. It holds only messages not collected yet.
+- specs/006 derives the checkpoint from the greatest ts of
+  all pages, even when a later page is newer. If Slack
+  served a message posted mid-walk on a later page and
+  left out another, that one would be skipped. Slack pages
+  history newest-first and is not known to do this, so the
+  rule stays. Only a saved range is guarded
+  (collect-resumable-walks FR-006).

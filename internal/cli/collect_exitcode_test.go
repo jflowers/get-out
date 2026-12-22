@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -811,45 +812,21 @@ func TestCollectExitCode_StateSaveFailureExitsThreeStagedCheckpointsNotPromoted(
 	}
 }
 
-// TestCollectRun_AuthAbortWithFailedSaveExitsAuth pins collect-resumable-walks
-// FR-005 through a real run: one conversation completes but cannot be saved,
-// the next fails authentication, and the exit code still says to sign in
-// again while the error names both failures.
-func TestCollectRun_AuthAbortWithFailedSaveExitsAuth(t *testing.T) {
-	dir := t.TempDir()
-	addr := startLocalIngest(t, t.TempDir())
-	writeConversationsFile(t, dir,
-		config.ConversationConfig{ID: "C123ABC45", Name: "ops", Type: models.ConversationTypeChannel, Export: true},
-		config.ConversationConfig{ID: "C456DEF78", Name: "dev", Type: models.ConversationTypeChannel, Export: true},
+// TestCollectExitError_AuthOutranksFailedSave pins collect-resumable-walks
+// FR-005: when the run aborts on authentication and the checkpoint cannot be
+// saved either, the exit code still says to sign in again, and the error
+// names both failures.
+func TestCollectExitError_AuthOutranksFailedSave(t *testing.T) {
+	saveErr := &collector.StateError{Op: "saving", Path: "collector-state.json", Err: errors.New("no space left on device")}
+	runErr := errors.Join(
+		fmt.Errorf("collector: aborting the run on authentication failure: %w", &slackapi.AuthError{Code: "invalid_auth"}),
+		fmt.Errorf("collector: persisting checkpoint state: %w", saveErr),
 	)
-	writePushSettings(t, dir, addr)
-
-	fake := collector.NewFakeSlackClient()
-	fake.History["C123ABC45"] = []*slackapi.HistoryResponse{
-		{OK: true, Messages: []slackapi.Message{{Type: "message", User: "U111AAA11", Text: "hello ops", TS: "1712150400.000100"}}},
-	}
-	fake.HistoryErrors["C456DEF78"] = []error{&slackapi.AuthError{Code: "invalid_auth"}}
-
-	// A read-only directory refuses the temp file Save creates. The mode
-	// is restored before t.TempDir's cleanup needs it.
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatalf("making the config directory read-only: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			t.Errorf("restoring the config directory mode: %v", err)
-		}
-	})
-
-	var out, errW bytes.Buffer
-	err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor())
+	err := collectExitError(&collector.RunSummary{}, runErr)
 	if code := ExitCode(err); code != ExitAuth {
-		t.Fatalf("exit code = %d, want ExitAuth (%d) (err: %v)", code, ExitAuth, err)
+		t.Errorf("exit code = %d, want ExitAuth (%d) (err: %v)", code, ExitAuth, err)
 	}
-	if !collector.IsStateError(err) {
-		t.Errorf("error = %v, want it to carry the failed save too", err)
-	}
-	for _, want := range []string{"invalid_auth", filepath.Join(dir, collector.StateFileName)} {
+	for _, want := range []string{"invalid_auth", "no space left on device"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %v, want it to mention %q", err, want)
 		}

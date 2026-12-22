@@ -1177,7 +1177,7 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 		window.onPage = func(extent historyExtent) {
 			saveBackfill(id, &BackfillState{NewestTS: extent.newest, OldestTS: extent.oldest}, result.NewThreadLatest)
 		}
-		window.onDisorder = func() { saveBackfill(id, nil, nil) }
+		window.onDisorder = func(historyExtent) { saveBackfill(id, nil, nil) }
 	}
 	extent, err := c.walkHistory(ctx, walk, window)
 	if err != nil {
@@ -1210,12 +1210,23 @@ type saveBackfillFunc func(id string, backfill *BackfillState, threads map[strin
 // The checkpoint counts only messages history served, like that of a walk
 // that completes in one run (FR-003, FR-007).
 func (c *Collector) resumeBackfill(ctx context.Context, walk *conversationWalk, saved BackfillState, saveBackfill saveBackfillFunc) (string, error) {
-	extent, err := c.walkHistory(ctx, walk, historyWindow{oldest: saved.NewestTS})
+	// The range may grow only to the newest message of the pages that came
+	// in order. A message on a later, newer page was posted mid-walk, and
+	// others posted before it may not have been served; the next run asks
+	// for them all again (FR-006).
+	inOrder := ""
+	extent, err := c.walkHistory(ctx, walk, historyWindow{
+		oldest:     saved.NewestTS,
+		onDisorder: func(before historyExtent) { inOrder = before.newest },
+	})
 	if err != nil {
 		return "", err
 	}
-	if extent.newest > saved.NewestTS {
-		saved.NewestTS = extent.newest
+	if inOrder == "" {
+		inOrder = extent.newest
+	}
+	if inOrder > saved.NewestTS {
+		saved.NewestTS = inOrder
 		saveBackfill(walk.id, &BackfillState{NewestTS: saved.NewestTS, OldestTS: saved.OldestTS}, walk.result.NewThreadLatest)
 	}
 	_, err = c.walkHistory(ctx, walk, historyWindow{
@@ -1223,7 +1234,7 @@ func (c *Collector) resumeBackfill(ctx context.Context, walk *conversationWalk, 
 		onPage: func(extent historyExtent) {
 			saveBackfill(walk.id, &BackfillState{NewestTS: saved.NewestTS, OldestTS: extent.oldest}, walk.result.NewThreadLatest)
 		},
-		onDisorder: func() { saveBackfill(walk.id, nil, nil) },
+		onDisorder: func(historyExtent) { saveBackfill(walk.id, nil, nil) },
 	})
 	if err != nil {
 		return "", err
@@ -1255,11 +1266,12 @@ type historyWindow struct {
 	// not the last, once its records and threads are fully emitted.
 	onPage func(historyExtent)
 
-	// onDisorder is called when a page holds a message newer than an
-	// earlier page's oldest, before that page is emitted. The extent no
-	// longer describes a gap-free range, so onPage is not called again.
-	// It MUST be set when onPage is.
-	onDisorder func()
+	// onDisorder, when set, is called once, for the first page that holds a
+	// message newer than an earlier page's oldest, before that page is
+	// emitted. It receives the extent of the pages before it. The walk's
+	// extent no longer describes a gap-free range after that, so onPage is
+	// not called again.
+	onDisorder func(before historyExtent)
 }
 
 // historyExtent is how far a history walk has got.
@@ -1332,9 +1344,11 @@ func (c *Collector) walkHistory(ctx context.Context, walk *conversationWalk, win
 		}
 		walk.result.PagesStreamed++
 
-		if window.onPage != nil && extent.overlaps(resp.Messages) {
-			window.onDisorder()
-			window.onPage = nil
+		if extent.overlaps(resp.Messages) {
+			if window.onDisorder != nil {
+				window.onDisorder(extent)
+			}
+			window.onPage, window.onDisorder = nil, nil
 		}
 
 		for _, msg := range resp.Messages {
