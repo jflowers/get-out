@@ -370,7 +370,8 @@ func TestCollect_Checkpoint_MessagePostedMidWalkIsCollectedNext(t *testing.T) {
 	}
 }
 
-// TestCollect_Resume_OutOfOrderPageDropsPosition pins FR-006.
+// TestCollect_Resume_OutOfOrderPageDropsPosition pins FR-006. The newer page
+// fails while it is emitted, so the position must be gone before that.
 func TestCollect_Resume_OutOfOrderPageDropsPosition(t *testing.T) {
 	store := &MemoryStateStore{}
 	opts := validOptions(t)
@@ -379,7 +380,7 @@ func TestCollect_Resume_OutOfOrderPageDropsPosition(t *testing.T) {
 		historyPage([]slackapi.Message{pageMessage(resumeTS(1), "one")}, true, "page-2"),
 		historyPage([]slackapi.Message{pageMessage(resumeTS(2), "newer")}, true, "page-3"),
 	}
-	client.HistoryErrors[resumeID] = []error{nil, nil, errors.New("broken pipe")}
+	opts.Emitter = &failingEmitter{failTS: resumeTS(2)}
 	runCollectorWithStore(t, opts, store)
 	if checkpoint := checkpointOf(t, store); checkpoint.LastSeenTS != "" || checkpoint.Backfill != nil {
 		t.Errorf("checkpoint = %+v, want neither last_seen_ts nor backfill", checkpoint)
@@ -392,10 +393,10 @@ func TestCollect_Resume_OutOfOrderPageDropsPosition(t *testing.T) {
 func TestCollect_Resume_OutOfOrderRemainderDropsPosition(t *testing.T) {
 	tests := []struct {
 		name  string
-		pages [][]string
+		pages []string
 	}{
-		{name: "first page is above the range", pages: [][]string{resumeTSs(9)}},
-		{name: "later page is above an earlier one", pages: [][]string{resumeTSs(5), resumeTSs(6)}},
+		{name: "first page is above the range", pages: resumeTSs(9)},
+		{name: "later page is above an earlier one", pages: resumeTSs(5, 6)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -408,18 +409,46 @@ func TestCollect_Resume_OutOfOrderRemainderDropsPosition(t *testing.T) {
 			client := NewFakeSlackClient()
 			client.Users[cannedUser().ID] = cannedUser()
 			history := []*slackapi.HistoryResponse{historyPage(nil, false, "")}
-			errs := []error{nil}
-			for _, tss := range tt.pages {
-				history = append(history, historyPage([]slackapi.Message{pageMessage(tss[0], "message")}, true, "next"))
-				errs = append(errs, nil)
+			for _, ts := range tt.pages {
+				history = append(history, historyPage([]slackapi.Message{pageMessage(ts, "message")}, true, "next"))
 			}
 			client.History[resumeID] = history
-			client.HistoryErrors[resumeID] = append(errs, errors.New("broken pipe"))
-			resumeRun(t, client, store, false)
+			opts := validOptions(t)
+			opts.Client = client
+			// The last page fails while it is emitted, so the
+			// position must be gone before that.
+			opts.Emitter = &failingEmitter{failTS: tt.pages[len(tt.pages)-1]}
+			runCollectorWithStore(t, opts, store)
 			if checkpoint := checkpointOf(t, store); checkpoint.LastSeenTS != "" || checkpoint.Backfill != nil {
 				t.Errorf("checkpoint = %+v (backfill %+v), want neither last_seen_ts nor backfill", checkpoint, checkpoint.Backfill)
 			}
 		})
+	}
+}
+
+// TestCollect_Resume_OutOfOrderNewMessagesDoNotWidenRange serves message 9,
+// posted mid-walk, on a page after messages 7 and 6, and never serves 8. The
+// range must stop at 7, so that the next run asks for 8 (FR-006).
+func TestCollect_Resume_OutOfOrderNewMessagesDoNotWidenRange(t *testing.T) {
+	store := &MemoryStateStore{}
+	first := newWindowedClient(1, resumeTSs(4, 5)...)
+	first.failAfter = 1
+	resumeRun(t, first, store, false)
+	assertBackfill(t, store, resumeTS(5), resumeTS(5))
+
+	client := NewFakeSlackClient()
+	client.Users[cannedUser().ID] = cannedUser()
+	client.History[resumeID] = []*slackapi.HistoryResponse{
+		historyPage([]slackapi.Message{pageMessage(resumeTS(7), "seven"), pageMessage(resumeTS(6), "six")}, true, "next"),
+		historyPage([]slackapi.Message{pageMessage(resumeTS(9), "nine")}, false, ""),
+		historyPage([]slackapi.Message{pageMessage(resumeTS(4), "four")}, false, ""),
+	}
+	resumeRun(t, client, store, false)
+	assertComplete(t, store, resumeTS(7))
+
+	_, emitted := resumeRun(t, newWindowedClient(5, resumeTSs(4, 5, 6, 7, 8, 9)...), store, false)
+	if want := resumeTSs(9, 8); !slices.Equal(emitted, want) {
+		t.Errorf("next run emitted %v, want %v", emitted, want)
 	}
 }
 

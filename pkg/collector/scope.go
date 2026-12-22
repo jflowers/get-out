@@ -265,7 +265,8 @@ type ConversationResult struct {
 	// NewThreadLatest stages the per-thread advancements this
 	// conversation's walk reported: each entry maps a parent thread_ts
 	// to the greatest reply ts the walk emitted for that thread (FR-007)
-	// — the value the promoted state's Threads map will hold. It is nil
+	// — the value the promoted state's Threads map will hold. A failed
+	// first walk may still have saved the threads of its completed pages. It is nil
 	// when no thread advanced: either no fetch emitted a reply beyond
 	// the thread's stored latest_reply or the conversation failed before
 	// its walk completed (FR-013). Staged values are well-formed Slack ts strings — the

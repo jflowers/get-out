@@ -31,7 +31,10 @@ the collector MUST durably save the emitted range
 (`backfill.newest_ts`, `backfill.oldest_ts`) after each
 non-final history page whose records and inline threads
 were all acknowledged. It MUST NOT save a page that
-failed partway.
+failed partway. The messages a resumed run collects above
+the range (FR-002) are the exception: they MUST be added
+to it only when all of them were acknowledged, because a
+partial save would claim the gap between them.
 
 #### Scenario: transport failure partway through
 - **GIVEN** a first walk whose third page fails
@@ -120,13 +123,22 @@ already tracked in state again.
 If a page holds a message newer than the saved
 `oldest_ts`, the collector MUST remove the saved range
 before emitting that page and MUST NOT save another one
-during that walk.
+during that walk. While a resumed run collects messages
+above the range, it MUST instead keep the range and extend
+it only to the newest message of the pages before the
+out-of-order one.
 
 #### Scenario: a later page is newer
 - **GIVEN** a saved range after page one
 - **WHEN** page two is newer and fails
 - **THEN** no range is saved and the next run walks from
   the start
+
+#### Scenario: a newer page above the saved range
+- **GIVEN** a resumed run collecting newer messages
+- **WHEN** a later page holds a message posted mid-walk
+- **THEN** `newest_ts` stops at the earlier pages' newest
+  message, and the next run asks for everything above it
 
 ## MODIFIED Requirements
 

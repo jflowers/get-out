@@ -24,7 +24,8 @@ Stored in `collector-state.json` under `conversations[conversation_id]`:
 ```
 
 `last_seen_ts` is greatest history `ts` emitted+acked, thread replies
-excluded (`openspec/changes/checkpoint-excludes-replies` FR-007); `threads[thread_ts]` is
+excluded (`openspec/changes/checkpoint-excludes-replies`
+FR-007); `threads[thread_ts]` is
 greatest `latest_reply` observed for that thread. Advance only after batch
 ack (FR-009). Added per-user `users` map at top level per #23
 clarifications.
