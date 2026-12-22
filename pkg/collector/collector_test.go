@@ -561,13 +561,13 @@ func TestCollect_ScopeBoundary_UnlistedThreadConversationIsDeDropped(t *testing.
 	}
 	result := ConversationResult{ConversationID: unlisted}
 	encountered := make(map[string]struct{})
-	greatest, err := c.fetchAndEmitThread(context.Background(), unlisted, parentTS, time.Now().UTC(), "scope-boundary-test", &result, "", encountered)
+	err = c.fetchAndEmitThread(context.Background(), unlisted, parentTS, time.Now().UTC(), "scope-boundary-test", &result, "", encountered)
 
 	if err != nil {
 		t.Errorf("fetchAndEmitThread(unlisted) error = %v, want nil — an unlisted conversation is de-dropped, not failed", err)
 	}
-	if greatest != "" {
-		t.Errorf("fetchAndEmitThread(unlisted) greatest = %q, want \"\" — no reply ts is reported for a de-dropped thread", greatest)
+	if result.NewThreadLatest != nil {
+		t.Errorf("result.NewThreadLatest = %v, want nil — a de-dropped thread stages nothing", result.NewThreadLatest)
 	}
 	if result.ThreadsFetched != 0 {
 		t.Errorf("result.ThreadsFetched = %d, want 0 — the de-drop happens before the fetch is counted", result.ThreadsFetched)

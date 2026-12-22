@@ -986,7 +986,7 @@ Exit codes (FR-015, stable for launchd alerting):
 
 #### Collector state file
 
-The checkpoint lives at `<configDir>/collector-state.json` (default `~/.get-out/`, honoring `--config`). It is written `0600` and advanced by atomic rename, so a crash mid-write never truncates it. It holds one entry per tracked conversation — the greatest `last_seen_ts` successfully emitted plus open-thread cursors — and a users map that drives profile-refresh change detection. Each conversation is saved as soon as it completes, so a killed run keeps what it finished.
+The checkpoint lives at `<configDir>/collector-state.json` (default `~/.get-out/`, honoring `--config`). It is written `0600` and advanced by atomic rename, so a crash mid-write never truncates it. It holds one entry per tracked conversation — `last_seen_ts`, the newest channel message collected, plus open-thread cursors — and a users map that drives profile-refresh change detection. Each conversation is saved as soon as it completes, so a killed run keeps what it finished.
 
 A conversation's first walk can take hours. Until it completes, its entry has an empty `last_seen_ts` and a `backfill` object with the range collected so far (`newest_ts`, `oldest_ts`), saved after each history page the ingest acknowledged. The next run collects messages newer than that range, then continues below it. If Slack returns pages out of order, the saved range is dropped and the next run walks that conversation from the start. `--full` ignores the saved range and saves nothing until it completes.
 
