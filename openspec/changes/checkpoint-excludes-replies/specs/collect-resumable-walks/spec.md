@@ -43,8 +43,9 @@ the conversation's `threads` map.
 
 ## MODIFIED Requirements
 
-None. The amended requirements live in the Speckit spec
-named above and are amended there.
+None here. The Speckit requirements are amended in the
+spec named above. FR-001, FR-005 and FR-006 are clarified
+in `openspec/changes/resumable-first-walks`.
 
 ## REMOVED Requirements
 

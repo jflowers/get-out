@@ -356,8 +356,9 @@ and `RepliesResponse` with
   emit in observed order; advance
   `last_seen_ts` from the greatest `ts`
   seen across all history pages (thread
-  replies excluded, per `openspec/changes/
-  checkpoint-excludes-replies` FR-007).
+  replies excluded, per
+  `openspec/changes/checkpoint-excludes-replies`
+  FR-007).
 - Cursor exhaustion: `has_more` false
   or `next_cursor` empty terminates
   pagination for that conversation/

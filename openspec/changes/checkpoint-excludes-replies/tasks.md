@@ -1,10 +1,10 @@
 ## 1. Collector
 
-- [x] 1.1 `pkg/collector/resume_test.go`: failing test, a message posted between the
-  history and replies fetches is collected by the next run
-  (FR-007).
-- [x] 1.2 `pkg/collector/collector.go`: derive the checkpoint from history pages only
-  (FR-007).
+- [x] 1.1 `pkg/collector/resume_test.go`: failing
+  test, a message posted between the history and replies
+  fetches is collected by the next run (FR-007).
+- [x] 1.2 `pkg/collector/collector.go`: derive the
+  checkpoint from history pages only (FR-007).
 
 ## 2. Docs
 

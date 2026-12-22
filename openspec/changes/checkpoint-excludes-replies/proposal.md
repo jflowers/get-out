@@ -24,7 +24,10 @@ run never asks for it. The message is lost silently.
 
 ### Modified Capabilities
 
-- `collect-resumable-walks`: FR-007 is added.
+- `collect-resumable-walks`: FR-007 is added. FR-001,
+  FR-005 and FR-006 are clarified in place, in
+  `openspec/changes/resumable-first-walks`, after its
+  review.
 - `collector` (specs/006): the out-of-order edge case,
   FR-012, and the Conversation State entity.
 - `collect` (specs/007): the CollectorState data model.
@@ -58,7 +61,8 @@ only at `POST /ingest`.
 
 ### III. Observable Quality
 
-**Assessment**: N/A — no output changes.
+**Assessment**: PASS — `get-out status` says when a first
+walk has no saved range, instead of an empty value.
 
 ### IV. Testability
 
