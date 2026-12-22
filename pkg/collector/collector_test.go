@@ -3622,10 +3622,9 @@ func TestCollect_InlineThread_PaginatedReplies_FollowsNextCursorToExhaustion(t *
 // checkpoint — already past the late reply — stays put. That thread-only
 // advancement is still save-worthy: FR-019's rule keys on any advancement,
 // and promoteConversation guards the checkpoint fields behind a non-empty
-// last_seen_ts, so the save merges the Threads entry alone. (A late reply
-// newer than the checkpoint folds into greatestSeen through the same rule
-// the inline-thread tests pin; this fixture deliberately places the reply
-// below it, the shape where state advances while the checkpoint cannot.)
+// last_seen_ts, so the save merges the Threads entry alone. A late reply
+// newer than the checkpoint does not move it either:
+// TestCollect_Checkpoint_RecheckedReplyDoesNotAdvance pins that.
 func TestCollect_LateReplyReCheck_NewerLatestReplyRefetchesAndEmitsOnlyNewReplies(t *testing.T) {
 	// Fixture ts values — six-digit fractions keep lexicographic order
 	// chronological (research.md Decision 4). The advanced thread's
