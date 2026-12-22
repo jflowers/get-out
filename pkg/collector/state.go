@@ -59,13 +59,15 @@ var (
 // no checkpoint exists yet, and the next run collects from the oldest
 // history without an oldest bound (FR-005).
 type ConversationState struct {
-	// LastSeenTS is the greatest Slack ts successfully emitted for this
-	// conversation, matching ^[0-9]+\.[0-9]+$. It is empty before the
+	// LastSeenTS is the greatest Slack ts collected from this
+	// conversation's history, matching ^[0-9]+\.[0-9]+$. It is empty before the
 	// first successful emission. It advances only after the
 	// conversation's history pages and inline thread fetches have been
 	// fully emitted (FR-013), is derived from the greatest ts seen across
-	// all pages and threads regardless of page order, and never moves
-	// backward.
+	// all history pages regardless of page order, and never moves
+	// backward. Thread replies count only in Threads: one can be newer
+	// than a channel message not collected yet (collect-resumable-walks
+	// FR-007).
 	LastSeenTS string `json:"last_seen_ts"`
 
 	// LastSeenAt is the RFC 3339 UTC timestamp recorded when LastSeenTS
@@ -291,8 +293,8 @@ func (s *CollectorState) Validate() error {
 // promoteConversation promotes one conversation's staged mutations into
 // s — the promote-after-success half of the staging pattern (FR-013,
 // research.md Decision 8). lastSeenTS is the candidate a completed walk
-// reported: the greatest ts the conversation's history pages and threads
-// fully emitted. The merge enforces the data-model validation rule
+// reported: the greatest ts on the conversation's fully emitted history
+// pages. The merge enforces the data-model validation rule
 // "LastSeenTS must not move backward — staging compares and only
 // promotes the greatest seen in the run" at this boundary: the candidate
 // advances the entry only when strictly greater than the stored value,

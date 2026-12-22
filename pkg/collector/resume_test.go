@@ -304,6 +304,72 @@ func TestCollect_Resume_LateReplyDoesNotAdvancePastHistory(t *testing.T) {
 	}
 }
 
+// lateReplyClient posts channel message 5, and then reply 9 to message 1's
+// thread, between a run's history fetch and its replies fetch.
+type lateReplyClient struct{ *windowedClient }
+
+func newLateReplyClient() *lateReplyClient {
+	client := newWindowedClient(10, resumeTSs(1, 2)...)
+	client.parents[resumeTS(1)] = true
+	client.Replies[resumeID] = map[string][]*slackapi.RepliesResponse{
+		resumeTS(1): {repliesPage([]slackapi.Message{pageMessage(resumeTS(9), "late reply")}, false, "")},
+	}
+	return &lateReplyClient{client}
+}
+
+func (l *lateReplyClient) GetConversationReplies(ctx context.Context, id, ts string, opts *slackapi.RepliesOptions) (*slackapi.RepliesResponse, error) {
+	l.tss = resumeTSs(1, 2, 5)
+	return l.windowedClient.GetConversationReplies(ctx, id, ts, opts)
+}
+
+// TestCollect_Checkpoint_MessagePostedMidWalkIsCollectedNext is issue #253's
+// regression test: the late reply used to become last_seen_ts, so the next
+// run skipped the channel message posted before it (FR-007).
+func TestCollect_Checkpoint_MessagePostedMidWalkIsCollectedNext(t *testing.T) {
+	tests := []struct {
+		name  string
+		saved string
+		full  bool
+		first []string
+	}{
+		{name: "first walk", first: resumeTSs(2, 1, 9)},
+		{name: "incremental walk", saved: "1712150300.000000", first: resumeTSs(2, 1, 9)},
+		{name: "full walk", saved: resumeTS(1), full: true, first: resumeTSs(2, 1, 9)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &MemoryStateStore{}
+			if tt.saved != "" {
+				state := &CollectorState{Conversations: map[string]*ConversationState{resumeID: {LastSeenTS: tt.saved}}}
+				if err := store.Save(state); err != nil {
+					t.Fatalf("seeding state: %v", err)
+				}
+			}
+			_, emitted := resumeRun(t, newLateReplyClient(), store, tt.full)
+			if !slices.Equal(emitted, tt.first) {
+				t.Fatalf("first run emitted %v, want %v", emitted, tt.first)
+			}
+			assertComplete(t, store, resumeTS(2))
+			if got, want := checkpointOf(t, store).Threads[resumeTS(1)], resumeTS(9); got != want {
+				t.Errorf("thread checkpoint = %q, want %q", got, want)
+			}
+
+			next := func() *windowedClient {
+				client := newLateReplyClient().windowedClient
+				client.tss = resumeTSs(1, 2, 5)
+				return client
+			}
+			if _, emitted = resumeRun(t, next(), store, false); !slices.Equal(emitted, resumeTSs(5)) {
+				t.Errorf("next run emitted %v, want only the message posted mid-walk %v", emitted, resumeTSs(5))
+			}
+			writes := store.Writes
+			if _, emitted = resumeRun(t, next(), store, false); len(emitted) != 0 || store.Writes != writes {
+				t.Errorf("idle run emitted %v with %d saves, want neither", emitted, store.Writes-writes)
+			}
+		})
+	}
+}
+
 // TestCollect_Resume_OutOfOrderPageDropsPosition pins FR-006.
 func TestCollect_Resume_OutOfOrderPageDropsPosition(t *testing.T) {
 	store := &MemoryStateStore{}

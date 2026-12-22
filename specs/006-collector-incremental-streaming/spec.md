@@ -332,6 +332,10 @@ collector backs off and then resumes and completes.
   The collector MUST emit records in the order
   observed and MUST derive last-seen advancement
   from the greatest `ts` seen, not page order.
+  *(Amended by
+  `openspec/changes/checkpoint-excludes-replies`
+  FR-007: the greatest `ts` seen in history; thread
+  replies do not count.)*
 - What happens when Slack returns a message with a
   `latest_reply` that is malformed (not matching
   `^[0-9]+\.[0-9]+$`)? The collector MUST treat it
@@ -476,7 +480,10 @@ collector backs off and then resumes and completes.
   `--config` directory override), replacing the v1
   `export-index.json`. For each conversation the
   state MUST record at minimum the greatest `ts`
-  successfully emitted and, for each open thread,
+  successfully emitted from history (thread replies
+  excluded, per
+  `openspec/changes/checkpoint-excludes-replies`
+  FR-007) and, for each open thread,
   the `thread_ts` and the greatest `latest_reply`
   observed. Per-user `updated` timestamps for
   profile change detection are recorded under a
@@ -593,7 +600,8 @@ collector backs off and then resumes and completes.
 - **Conversation State**: Per-conversation
   checkpoint stored in the local state file. For
   each `conversation_id` it records the greatest
-  `ts` successfully emitted (`last_seen_ts`) and a
+  history `ts` successfully emitted
+  (`last_seen_ts`, thread replies excluded) and a
   map of open threads keyed by `thread_ts` to the
   greatest `latest_reply` observed for that thread.
   The file as a whole is small (hundreds of

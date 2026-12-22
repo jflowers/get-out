@@ -256,7 +256,7 @@ type ConversationResult struct {
 	DeletesEmitted int
 
 	// NewLastSeenTS is the conversation's checkpoint after this run: the
-	// greatest ts successfully emitted, matching ^[0-9]+\.[0-9]+$. It is
+	// greatest history ts collected, matching ^[0-9]+\.[0-9]+$. It is
 	// empty when the checkpoint did not advance: either no new data was
 	// found or the conversation failed before its walk completed (FR-013).
 	// A failed first walk may still have saved a BackfillState.
