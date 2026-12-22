@@ -5751,3 +5751,43 @@ func TestCollectorOllama_EnablesClassifier(t *testing.T) {
 		}
 	})
 }
+
+// TestCheckChatClassifier covers doctor's openai backend rows (#268): a
+// missing key fails without a request, a served model passes, and an
+// unserved model fails. The key value never appears in the output.
+func TestCheckChatClassifier(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sekrit-value" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Write([]byte(`{"data":[{"id":"granite-guardian-3-3-8b"}]}`)) //nolint:errcheck
+	}))
+	t.Cleanup(srv.Close)
+
+	env := map[string]string{}
+	origEnv, origClient := classifierGetenv, newChatClient
+	classifierGetenv = func(k string) string { return env[k] }
+	newChatClient = func(endpoint, model, key string) *ollama.ChatClient {
+		return ollama.NewChatClient(endpoint, model, key, ollama.WithChatHTTPClient(srv.Client()))
+	}
+	t.Cleanup(func() { classifierGetenv, newChatClient = origEnv, origClient })
+
+	run := func(model string) (*doctor, string) {
+		var buf bytes.Buffer
+		d := &doctor{w: &buf}
+		d.checkChatClassifier(&config.OllamaConfig{Enabled: true, Backend: "openai", Endpoint: srv.URL + "/v1", Model: model})
+		return d, buf.String()
+	}
+
+	if d, out := run(""); d.failCount != 1 || !strings.Contains(out, config.DefaultClassifierAPIKeyEnv) {
+		t.Errorf("missing key: fails=%d out=%q", d.failCount, out)
+	}
+	env[config.DefaultClassifierAPIKeyEnv] = "sekrit-value"
+	if d, out := run(""); d.failCount != 0 || d.passCount != 3 || strings.Contains(out, "sekrit") {
+		t.Errorf("served model: passes=%d fails=%d out=%q", d.passCount, d.failCount, out)
+	}
+	if d, out := run("granite-guardian-4.1-8b"); d.failCount != 1 || strings.Contains(out, "sekrit") {
+		t.Errorf("unserved model: fails=%d out=%q", d.failCount, out)
+	}
+}

@@ -400,16 +400,58 @@ func newTunnelManager(cfg *pushConfig) (*tunnel.Manager, error) {
 // (ollama.NewClient, redact.NewGuardianClassifier, redact.NewRedactor)
 // validates either value, so a non-nil Redactor alone cannot pin the
 // defaulting branches.
+//
+// For the openai backend (#268) the model defaults to
+// config.DefaultOpenAIGuardianModel and the endpoint is never defaulted:
+// config validation requires it, since it receives the Slack text.
 func effectiveOllamaConfig(oc *config.OllamaConfig) (endpoint, model string) {
 	endpoint = oc.Endpoint
+	model = oc.Model
+	if oc.EffectiveBackend() == config.ClassifierBackendOpenAI {
+		if model == "" {
+			model = config.DefaultOpenAIGuardianModel
+		}
+		return endpoint, model
+	}
 	if endpoint == "" {
 		endpoint = config.DefaultOllamaEndpoint
 	}
-	model = oc.Model
 	if model == "" {
 		model = config.DefaultOllamaModel
 	}
 	return endpoint, model
+}
+
+// classifierAPIKey reads the openai backend's API key from the environment
+// variable the ollama section names (config.DefaultClassifierAPIKeyEnv
+// when unset). The error names the variable, never its value.
+func classifierAPIKey(oc *config.OllamaConfig) (string, error) {
+	name := oc.APIKeyEnv
+	if name == "" {
+		name = config.DefaultClassifierAPIKeyEnv
+	}
+	key := strings.TrimSpace(classifierGetenv(name))
+	if key == "" {
+		return "", fmt.Errorf("the classifier API key is not set: export %s (backend \"openai\")", name)
+	}
+	return key, nil
+}
+
+// classifierGetenv is the environment lookup for classifierAPIKey, a seam
+// so tests need not set process environment.
+var classifierGetenv = os.Getenv
+
+// newGuardian builds the Guardian for the configured backend.
+func newGuardian(oc *config.OllamaConfig) (*ollama.Guardian, error) {
+	endpoint, model := effectiveOllamaConfig(oc)
+	if oc.EffectiveBackend() == config.ClassifierBackendOpenAI {
+		key, err := classifierAPIKey(oc)
+		if err != nil {
+			return nil, err
+		}
+		return ollama.NewChatGuardian(ollama.NewChatClient(endpoint, model, key)), nil
+	}
+	return ollama.NewGuardian(ollama.NewClient(endpoint, model)), nil
 }
 
 // newSettingsRedactor is the production collectRedactorFunc (T005, FR-004):
@@ -434,8 +476,12 @@ func newSettingsRedactor(settings *config.LoadResult) (*redact.Redactor, error) 
 	if oc == nil || !oc.Enabled {
 		return nil, errRedactionUnconfigured
 	}
-	endpoint, model := effectiveOllamaConfig(oc)
-	classifier, err := redact.NewGuardianClassifier(ollama.NewGuardian(ollama.NewClient(endpoint, model)))
+	_, model := effectiveOllamaConfig(oc)
+	guardian, err := newGuardian(oc)
+	if err != nil {
+		return nil, err
+	}
+	classifier, err := redact.NewGuardianClassifier(guardian)
 	if err != nil {
 		return nil, fmt.Errorf("building the classifier adapter: %w", err)
 	}

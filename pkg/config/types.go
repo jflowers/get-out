@@ -2,6 +2,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -17,6 +18,28 @@ const DefaultOllamaEndpoint = "http://localhost:11434"
 
 // DefaultOllamaModel is the default model for sensitivity classification.
 const DefaultOllamaModel = "granite3-guardian:8b"
+
+// Classifier backends for the ollama section's Backend field (#268).
+const (
+	// ClassifierBackendOllama classifies through a local Ollama server
+	// (the default).
+	ClassifierBackendOllama = "ollama"
+
+	// ClassifierBackendOpenAI classifies through an OpenAI-compatible
+	// chat completions API serving Granite Guardian 3.3, such as
+	// Models.corp. The endpoint is the API base URL, ending in /v1.
+	ClassifierBackendOpenAI = "openai"
+)
+
+// DefaultOpenAIGuardianModel is the default model for the openai backend:
+// Granite Guardian 3.3, which takes the risk definition as
+// guardian_config.custom_criteria (#268).
+const DefaultOpenAIGuardianModel = "granite-guardian-3-3-8b"
+
+// DefaultClassifierAPIKeyEnv names the environment variable the openai
+// backend reads its API key from when APIKeyEnv is unset. The key itself
+// never lives in settings.json.
+const DefaultClassifierAPIKeyEnv = "MAAS_API_KEY"
 
 // DefaultCollectorSSHTarget is the default SSH tunnel target identifying
 // the lap1 host, in the form [user@]host[:port].
@@ -112,9 +135,69 @@ type OllamaConfig struct {
 	// Default: "http://localhost:11434"
 	Endpoint string `json:"endpoint,omitempty"`
 
-	// Model is the Ollama model to use for classification.
-	// Default: "granite3-guardian:8b"
+	// Model is the model to use for classification.
+	// Default: "granite3-guardian:8b" (ollama backend) or
+	// "granite-guardian-3-3-8b" (openai backend).
 	Model string `json:"model,omitempty"`
+
+	// Backend selects the classifier transport: "ollama" (default) or
+	// "openai" (#268). The section keeps its "ollama" name for
+	// compatibility with existing settings files.
+	Backend string `json:"backend,omitempty"`
+
+	// APIKeyEnv names the environment variable holding the openai
+	// backend's bearer token. Default: "MAAS_API_KEY". Ignored by the
+	// ollama backend. The key itself is never stored in settings.json.
+	APIKeyEnv string `json:"apiKeyEnv,omitempty"`
+}
+
+// EffectiveBackend returns the configured backend, or "ollama" when unset.
+func (o *OllamaConfig) EffectiveBackend() string {
+	if o == nil || o.Backend == "" {
+		return ClassifierBackendOllama
+	}
+	return o.Backend
+}
+
+// Validate checks the backend and, for the openai backend, that an
+// endpoint is set: it has no safe default, since the endpoint receives
+// the Slack text being classified.
+func (o *OllamaConfig) Validate() error {
+	switch o.EffectiveBackend() {
+	case ClassifierBackendOllama:
+		return nil
+	case ClassifierBackendOpenAI:
+		if !o.Enabled {
+			return nil
+		}
+		if o.Endpoint == "" {
+			return errors.New("ollama: backend \"openai\" requires endpoint (the API base URL, e.g. https://models.example.com/v1)")
+		}
+		u, err := url.Parse(o.Endpoint)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil {
+			return errors.New("ollama: backend \"openai\" endpoint must be an https URL with a host and no userinfo")
+		}
+		if o.APIKeyEnv != "" && !validEnvName(o.APIKeyEnv) {
+			return fmt.Errorf("ollama: apiKeyEnv %q is not a valid environment variable name", o.APIKeyEnv)
+		}
+		return nil
+	default:
+		return fmt.Errorf("ollama: backend %q is not one of \"ollama\", \"openai\"", o.Backend)
+	}
+}
+
+// validEnvName reports whether name is a portable environment variable
+// name: a letter or underscore, then letters, digits or underscores.
+func validEnvName(name string) bool {
+	for i, r := range name {
+		switch {
+		case r == '_', r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z':
+		case r >= '0' && r <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return name != ""
 }
 
 // CollectorConfig holds configuration for the M1 workstation collector
@@ -286,6 +369,11 @@ func DefaultSettings() *Settings {
 // slackWorkspaceUrl shape check stays in LoadSettings rather than being
 // duplicated here.
 func (s *Settings) Validate() error {
+	if s.Ollama != nil {
+		if err := s.Ollama.Validate(); err != nil {
+			return err
+		}
+	}
 	if s.Collector != nil {
 		if err := s.Collector.Validate(); err != nil {
 			return err

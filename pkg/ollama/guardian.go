@@ -81,19 +81,44 @@ var categoryRisks = []struct {
 // about 25 s on an M1, inside the client's 60 s request timeout.
 const maxPieceBytes = 8 * 1024
 
-// Guardian classifies messages for sensitivity with Granite Guardian over
-// Ollama, in the model's own protocol: one message and one risk definition
-// per question, answered Yes or No (guardian-classification FR-002).
+// Guardian classifies messages for sensitivity with Granite Guardian, in
+// the model's own protocol: one message and one risk definition per
+// question, answered Yes or No (guardian-classification FR-002).
 //
-// Design: Guardian owns the questions and the verdict logic; the HTTP call
-// is delegated to the injected Client.
+// Design: Guardian owns the questions and the verdict logic; one question
+// is delegated to its backend — a local Ollama Client (NewGuardian) or an
+// OpenAI-compatible ChatClient (NewChatGuardian, #268).
 type Guardian struct {
-	client *Client
+	askOnce func(ctx context.Context, piece, definition string) (yes, ok bool, err error)
 }
 
-// NewGuardian creates a Guardian backed by the given Ollama client.
+// NewGuardian creates a Guardian backed by the given Ollama client: it
+// renders Guardian's prompt frame itself and sends it in raw mode.
 func NewGuardian(client *Client) *Guardian {
-	return &Guardian{client: client}
+	return &Guardian{askOnce: func(ctx context.Context, piece, definition string) (bool, bool, error) {
+		answer, err := client.Generate(ctx, buildGuardianPrompt(piece, definition))
+		if err != nil {
+			return false, false, err
+		}
+		yes, ok := parseAnswer(answer)
+		return yes, ok, nil
+	}}
+}
+
+// NewChatGuardian creates a Guardian backed by an OpenAI-compatible chat
+// completions API serving Granite Guardian 3.3 (#268). The server renders
+// the prompt frame from its chat template, so the piece and definition
+// are sent as fields — with frame tokens neutralized all the same, since
+// a template renders them into the same kind of frame (SC-002).
+func NewChatGuardian(client *ChatClient) *Guardian {
+	return &Guardian{askOnce: func(ctx context.Context, piece, definition string) (bool, bool, error) {
+		answer, err := client.Ask(ctx, neutralizeFrameTokens(piece), neutralizeFrameTokens(definition))
+		if err != nil {
+			return false, false, err
+		}
+		yes, ok := parseScore(answer)
+		return yes, ok, nil
+	}}
 }
 
 // Classify classifies each message and returns one SensitivityResult per
@@ -171,13 +196,12 @@ func (g *Guardian) classifyOne(ctx context.Context, msg string) (SensitivityResu
 // whether it answered Yes. An unparseable answer is asked once more and
 // then counts as Yes (FR-005); errors are returned unchanged (FR-006).
 func (g *Guardian) ask(ctx context.Context, piece, definition string) (bool, error) {
-	prompt := buildGuardianPrompt(piece, definition)
 	for attempt := 0; attempt < 2; attempt++ {
-		answer, err := g.client.Generate(ctx, prompt)
+		yes, ok, err := g.askOnce(ctx, piece, definition)
 		if err != nil {
 			return false, err
 		}
-		if yes, ok := parseAnswer(answer); ok {
+		if ok {
 			return yes, nil
 		}
 	}

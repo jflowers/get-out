@@ -2358,3 +2358,33 @@ func TestValidatePathNoTraversal(t *testing.T) {
 		})
 	}
 }
+
+// TestOllamaConfig_Validate_Backend pins the classifier backend rules
+// (#268): ollama is the default, openai needs an https endpoint with no
+// userinfo, and apiKeyEnv must be a variable name.
+func TestOllamaConfig_Validate_Backend(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     OllamaConfig
+		wantErr bool
+	}{
+		{"unset backend is ollama", OllamaConfig{Enabled: true}, false},
+		{"explicit ollama", OllamaConfig{Enabled: true, Backend: "ollama"}, false},
+		{"unknown backend", OllamaConfig{Enabled: true, Backend: "bedrock"}, true},
+		{"openai without endpoint", OllamaConfig{Enabled: true, Backend: "openai"}, true},
+		{"openai disabled without endpoint", OllamaConfig{Backend: "openai"}, false},
+		{"openai http endpoint", OllamaConfig{Enabled: true, Backend: "openai", Endpoint: "http://models.example.com/v1"}, true},
+		{"openai userinfo", OllamaConfig{Enabled: true, Backend: "openai", Endpoint: "https://u:p@models.example.com/v1"}, true},
+		{"openai ok", OllamaConfig{Enabled: true, Backend: "openai", Endpoint: "https://models.example.com/v1"}, false},
+		{"openai custom key env", OllamaConfig{Enabled: true, Backend: "openai", Endpoint: "https://models.example.com/v1", APIKeyEnv: "MY_KEY_2"}, false},
+		{"openai bad key env", OllamaConfig{Enabled: true, Backend: "openai", Endpoint: "https://models.example.com/v1", APIKeyEnv: "2BAD-NAME"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (&Settings{Ollama: &tc.cfg}).Validate()
+			if (err != nil) != tc.wantErr {
+				t.Errorf("Validate() = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}

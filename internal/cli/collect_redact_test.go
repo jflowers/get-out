@@ -753,3 +753,57 @@ func TestEffectiveOllamaConfig(t *testing.T) {
 		})
 	}
 }
+
+// TestNewSettingsRedactor_OpenAIBackend pins the openai backend wiring
+// (#268): the model defaults to Guardian 3.3, the key comes from the named
+// environment variable, and a missing key refuses construction with an
+// error that names the variable but never a value.
+func TestNewSettingsRedactor_OpenAIBackend(t *testing.T) {
+	env := map[string]string{}
+	orig := classifierGetenv
+	classifierGetenv = func(k string) string { return env[k] }
+	t.Cleanup(func() { classifierGetenv = orig })
+
+	section := func(extra map[string]any) map[string]any {
+		s := map[string]any{"enabled": true, "backend": "openai", "endpoint": "https://models.example.com/v1"}
+		for k, v := range extra {
+			s[k] = v
+		}
+		return map[string]any{"ollama": s}
+	}
+	load := func(t *testing.T, settings map[string]any) *config.LoadResult {
+		t.Helper()
+		dir := t.TempDir()
+		writeSettingsFile(t, dir, settings)
+		res, err := config.LoadSettings(filepath.Join(dir, "settings.json"))
+		if err != nil {
+			t.Fatalf("loading settings: %v", err)
+		}
+		return res
+	}
+
+	t.Run("missing key refuses", func(t *testing.T) {
+		_, err := newSettingsRedactor(load(t, section(nil)))
+		if err == nil || !strings.Contains(err.Error(), config.DefaultClassifierAPIKeyEnv) {
+			t.Fatalf("err = %v, want one naming %s", err, config.DefaultClassifierAPIKeyEnv)
+		}
+	})
+	t.Run("default key env and model", func(t *testing.T) {
+		env[config.DefaultClassifierAPIKeyEnv] = "k1"
+		res := load(t, section(nil))
+		if r, err := newSettingsRedactor(res); err != nil || r == nil {
+			t.Fatalf("newSettingsRedactor = %v, %v", r, err)
+		}
+		endpoint, model := effectiveOllamaConfig(res.Settings.Ollama)
+		if endpoint != "https://models.example.com/v1" || model != config.DefaultOpenAIGuardianModel {
+			t.Errorf("effectiveOllamaConfig = %q, %q", endpoint, model)
+		}
+	})
+	t.Run("custom key env", func(t *testing.T) {
+		delete(env, config.DefaultClassifierAPIKeyEnv)
+		env["OTHER_KEY"] = "k2"
+		if r, err := newSettingsRedactor(load(t, section(map[string]any{"apiKeyEnv": "OTHER_KEY"}))); err != nil || r == nil {
+			t.Fatalf("newSettingsRedactor = %v, %v", r, err)
+		}
+	})
+}

@@ -3,6 +3,7 @@
     "logLevel": "INFO",
     "ollama": {
         "enabled": true,
+        "backend": "ollama",
         "endpoint": "http://localhost:11434",
         "model": "granite3-guardian:8b"
     },
