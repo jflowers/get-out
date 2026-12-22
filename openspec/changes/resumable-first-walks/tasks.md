@@ -21,7 +21,8 @@
 ## 4. Status and docs
 
 - [x] 4.1 `get-out status` in-progress row.
-- [x] 4.2 README, AGENTS.md, specs/006 amendments.
+- [x] 4.2 README, AGENTS.md, man page, specs/006 and
+  specs/007 amendments.
 
 ## 5. Verify
 

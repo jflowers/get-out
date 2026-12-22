@@ -217,6 +217,30 @@ func TestCollect_Resume_FailureAfterNewMessagesKeepsThem(t *testing.T) {
 	assertBackfill(t, store, resumeTS(5), resumeTS(3))
 }
 
+// TestCollect_Resume_FailureAmongNewMessagesKeepsSavedRange fails a resumed
+// run partway through the newer messages. Saving there would claim a range
+// with a gap in it, so the saved range stays as it was.
+func TestCollect_Resume_FailureAmongNewMessagesKeepsSavedRange(t *testing.T) {
+	store := &MemoryStateStore{}
+	client := newWindowedClient(1, resumeTSs(1, 2, 3)...)
+	client.failAfter = 1
+	resumeRun(t, client, store, false)
+
+	client = newWindowedClient(1, resumeTSs(1, 2, 3, 4, 5)...)
+	client.failAfter = 1
+	_, emitted := resumeRun(t, client, store, false)
+	if want := resumeTSs(5); !slices.Equal(emitted, want) {
+		t.Fatalf("failed run emitted %v, want %v", emitted, want)
+	}
+	assertBackfill(t, store, resumeTS(3), resumeTS(3))
+
+	_, emitted = resumeRun(t, newWindowedClient(1, resumeTSs(1, 2, 3, 4, 5)...), store, false)
+	if want := resumeTSs(5, 4, 2, 1); !slices.Equal(emitted, want) {
+		t.Errorf("next run emitted %v, want %v", emitted, want)
+	}
+	assertComplete(t, store, resumeTS(5))
+}
+
 // TestCollect_Resume_PartialPageIsNotSaved pins FR-001's MUST NOT: a page
 // that fails partway is emitted again in full.
 func TestCollect_Resume_PartialPageIsNotSaved(t *testing.T) {
@@ -271,6 +295,55 @@ func TestCollect_Resume_OutOfOrderPageDropsPosition(t *testing.T) {
 	if checkpoint := checkpointOf(t, store); checkpoint.LastSeenTS != "" || checkpoint.Backfill != nil {
 		t.Errorf("checkpoint = %+v, want neither last_seen_ts nor backfill", checkpoint)
 	}
+}
+
+// TestCollect_Resume_OutOfOrderRemainderDropsPosition pins FR-006 for the
+// remainder below a saved range, where the range's own oldest_ts already
+// bounds the first page.
+func TestCollect_Resume_OutOfOrderRemainderDropsPosition(t *testing.T) {
+	tests := []struct {
+		name  string
+		pages [][]string
+	}{
+		{name: "first page is above the range", pages: [][]string{resumeTSs(9)}},
+		{name: "later page is above an earlier one", pages: [][]string{resumeTSs(5), resumeTSs(6)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &MemoryStateStore{}
+			first := newWindowedClient(1, resumeTSs(7, 8)...)
+			first.failAfter = 1
+			resumeRun(t, first, store, false)
+			assertBackfill(t, store, resumeTS(8), resumeTS(8))
+
+			client := NewFakeSlackClient()
+			client.Users[cannedUser().ID] = cannedUser()
+			history := []*slackapi.HistoryResponse{historyPage(nil, false, "")}
+			errs := []error{nil}
+			for _, tss := range tt.pages {
+				history = append(history, historyPage([]slackapi.Message{pageMessage(tss[0], "message")}, true, "next"))
+				errs = append(errs, nil)
+			}
+			client.History[resumeID] = history
+			client.HistoryErrors[resumeID] = append(errs, errors.New("broken pipe"))
+			resumeRun(t, client, store, false)
+			if checkpoint := checkpointOf(t, store); checkpoint.LastSeenTS != "" || checkpoint.Backfill != nil {
+				t.Errorf("checkpoint = %+v (backfill %+v), want neither last_seen_ts nor backfill", checkpoint, checkpoint.Backfill)
+			}
+		})
+	}
+}
+
+// TestMemoryStateStore_CopiesBackfill checks that a stored state shares no
+// backfill with the state it was saved from.
+func TestMemoryStateStore_CopiesBackfill(t *testing.T) {
+	backfill := &BackfillState{NewestTS: resumeTS(2), OldestTS: resumeTS(1)}
+	store := &MemoryStateStore{}
+	if err := store.Save(&CollectorState{Conversations: map[string]*ConversationState{resumeID: {Backfill: backfill}}}); err != nil {
+		t.Fatalf("Save() error = %v, want nil", err)
+	}
+	backfill.OldestTS = resumeTS(2)
+	assertBackfill(t, store, resumeTS(2), resumeTS(1))
 }
 
 // TestCollect_Resume_FullLeavesPositionUntilComplete checks that --full

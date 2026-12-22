@@ -55,14 +55,17 @@ func IsClassifierError(err error) bool { return errors.Is(err, errClassifierDown
 // Precedence: auth (4) > transport (5) > classifier (6) > partial (7) > all-failed/config (3).
 func collectExitError(summary *collector.RunSummary, runErr error) error {
 	if runErr != nil {
-		// Classify runErr first.
-		if collector.IsStateError(runErr) {
-			return &ExitError{Code: ExitConfigScope, Err: fmt.Errorf("collect: %w", runErr)}
-		}
+		// Classify runErr first. An aborted run joins its auth failure
+		// with a checkpoint save that also failed, so auth is tried before
+		// state: the operator has to sign in again either way
+		// (collect-resumable-walks FR-005).
 		if collector.IsAuthError(runErr) {
 			return &ExitError{Code: ExitAuth, Err: fmt.Errorf("collect: %w", runErr)}
 		}
-		// A single runErr carries one failure, so these checks classify it
+		if collector.IsStateError(runErr) {
+			return &ExitError{Code: ExitConfigScope, Err: fmt.Errorf("collect: %w", runErr)}
+		}
+		// Any other runErr carries one failure, so these checks classify it
 		// rather than rank competing classes: the classifier sentinel is
 		// precise and is tried before the transport substring heuristic,
 		// so a classifier failure whose text happens to mention a

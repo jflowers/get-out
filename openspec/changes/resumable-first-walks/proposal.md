@@ -47,6 +47,8 @@ for a killed run or an authentication abort.
 
 - `collector` (specs/006): FR-013 and the interrupt and
   authentication edge cases.
+- `collect` (specs/007): FR-009, whose per-conversation
+  advance now also holds for a killed or auth-aborted run.
 
 ### Removed Capabilities
 

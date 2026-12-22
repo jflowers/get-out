@@ -816,9 +816,9 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 		// remaining fetch depends on are dead, so isolating the failure
 		// would only harvest more of it. Run aborts before fetching
 		// anything further and surfaces the failure through its error
-		// return. The wrap's
-		// text is static, so credential hygiene stays the underlying
-		// error's alone, and IsAuthError sees through the whole chain.
+		// return. The wrap's text is static, so credential hygiene stays
+		// the underlying error's alone, and IsAuthError sees through the
+		// whole chain.
 		if IsAuthError(result.Err) {
 			return abortRun(summary, failed, result.Err, saver)
 		}
@@ -838,10 +838,9 @@ func (c *Collector) Run(ctx context.Context) (*RunSummary, error) {
 	// Promote-after-success, the user side (FR-015, T033): every staged
 	// entry is one snapshot the refresh successfully emitted, so
 	// promoting and saving them here is what makes a profile change
-	// durable, and
-	// staging only after a successful emission is what keeps it honest:
-	// a user whose fetch or emission failed is absent from the staging
-	// and re-attempts next run from the unchanged checkpoint. A run
+	// durable, and staging only after a successful emission is what keeps
+	// it honest: a user whose fetch or emission failed is absent from the
+	// staging and re-attempts next run from the unchanged checkpoint. A run
 	// whose only advancement was a profile change — no new messages, no
 	// thread replies — still saves and reports StateAdvanced, and the
 	// advanced user checkpoint is what keeps the next run from
@@ -1022,8 +1021,9 @@ func (c *Collector) refreshUsers(ctx context.Context, state *CollectorState, enc
 		summary.UsersEmitted++
 		// Emit-before-advance (FR-015, T033): the checkpoint moves only
 		// after the snapshot was accepted, and it moves into staging —
-		// state stays read-only until Run promotes. A user whose emission failed above never reaches
-		// this assignment; the next run re-attempts the snapshot.
+		// state stays read-only until Run promotes. A user whose emission
+		// failed above never reaches this assignment; the next run
+		// re-attempts the snapshot.
 		staged[id] = user.Updated
 	}
 	return staged, skipped, nil
