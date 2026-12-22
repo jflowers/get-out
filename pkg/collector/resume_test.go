@@ -370,6 +370,54 @@ func TestCollect_Checkpoint_MessagePostedMidWalkIsCollectedNext(t *testing.T) {
 	}
 }
 
+// TestCollect_Checkpoint_RecheckedReplyDoesNotAdvance pins FR-007 for a
+// parent collected by an earlier run. Its late reply is fetched through the
+// latest_reply gate, not inline, and is newer than the checkpoint and than
+// channel message 5, posted mid-walk.
+func TestCollect_Checkpoint_RecheckedReplyDoesNotAdvance(t *testing.T) {
+	tests := []struct {
+		name   string
+		edited *slackapi.Edited
+		first  []string
+	}{
+		{name: "unchanged parent", first: resumeTSs(9)},
+		{name: "edited parent", edited: &slackapi.Edited{User: cannedUser().ID, TS: resumeTS(8)}, first: resumeTSs(1, 9)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &MemoryStateStore{}
+			state := &CollectorState{Conversations: map[string]*ConversationState{resumeID: {
+				LastSeenTS: resumeTS(2),
+				Threads:    map[string]string{resumeTS(1): resumeTS(1)},
+			}}}
+			if err := store.Save(state); err != nil {
+				t.Fatalf("seeding state: %v", err)
+			}
+
+			parent := pageMessage(resumeTS(1), "parent")
+			parent.ReplyCount, parent.LatestReply, parent.Edited = 1, resumeTS(9), tt.edited
+			client := NewFakeSlackClient()
+			client.Users[cannedUser().ID] = cannedUser()
+			client.History[resumeID] = []*slackapi.HistoryResponse{historyPage([]slackapi.Message{parent}, false, "")}
+			client.Replies[resumeID] = map[string][]*slackapi.RepliesResponse{
+				resumeTS(1): {repliesPage([]slackapi.Message{pageMessage(resumeTS(9), "late reply")}, false, "")},
+			}
+			if _, emitted := resumeRun(t, client, store, false); !slices.Equal(emitted, tt.first) {
+				t.Fatalf("first run emitted %v, want %v", emitted, tt.first)
+			}
+			assertComplete(t, store, resumeTS(2))
+			if got, want := checkpointOf(t, store).Threads[resumeTS(1)], resumeTS(9); got != want {
+				t.Errorf("thread checkpoint = %q, want %q", got, want)
+			}
+
+			next := newWindowedClient(10, resumeTSs(1, 2, 5)...)
+			if _, emitted := resumeRun(t, next, store, false); !slices.Equal(emitted, resumeTSs(5)) {
+				t.Errorf("next run emitted %v, want only the message posted mid-walk %v", emitted, resumeTSs(5))
+			}
+		})
+	}
+}
+
 // TestCollect_Resume_OutOfOrderPageDropsPosition pins FR-006. The newer page
 // fails while it is emitted, so the position must be gone before that.
 func TestCollect_Resume_OutOfOrderPageDropsPosition(t *testing.T) {
