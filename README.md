@@ -171,7 +171,9 @@ get-out collect
 
 One pass streams every conversation in scope, redacts each record, and
 pushes it to the archive. The checkpoint advances only after the archive
-acks, so an interrupted pass resumes without loss. Schedule the pass with
+acks, so an interrupted pass resumes without loss. The first pass over a
+long conversation saves its position page by page, so it finishes over
+several runs if it has to. Schedule the pass with
 launchd — see [Schedule with launchd](#schedule-with-launchd-every-15-minutes)
 — and watch freshness with [`get-out status`](#check-status-get-out-status).
 Full flag reference: [Collect Messages](#collect-messages).
@@ -984,7 +986,9 @@ Exit codes (FR-015, stable for launchd alerting):
 
 #### Collector state file
 
-The checkpoint lives at `<configDir>/collector-state.json` (default `~/.get-out/`, honoring `--config`). It is written `0600` and advanced by atomic rename, so a crash mid-write never truncates it. It holds one entry per tracked conversation — the greatest `last_seen_ts` successfully emitted plus open-thread cursors — and a users map that drives profile-refresh change detection.
+The checkpoint lives at `<configDir>/collector-state.json` (default `~/.get-out/`, honoring `--config`). It is written `0600` and advanced by atomic rename, so a crash mid-write never truncates it. It holds one entry per tracked conversation — the greatest `last_seen_ts` successfully emitted plus open-thread cursors — and a users map that drives profile-refresh change detection. Each conversation is saved as soon as it completes, so a killed run keeps what it finished.
+
+A conversation's first walk can take hours. Until it completes, its entry has an empty `last_seen_ts` and a `backfill` object with the range collected so far (`newest_ts`, `oldest_ts`), saved after each history page the ingest acknowledged. The next run collects messages newer than that range, then continues below it. `--full` ignores the saved range and does not save its own progress.
 
 `get-out status` reports its summary read-only; `get-out doctor` warns when it is corrupt; `get-out collect` fails fast on a corrupt state file rather than deleting or overwriting it.
 
@@ -1038,7 +1042,7 @@ server database (~/.get-out/data/slack.db — 1048576 bytes, fresh 0.4h ago): 2 
   G098WXYZ1 [DM Jane Doe] last 1712150400.000400 — 87 messages
 ```
 
-Rows are sorted by conversation ID, display names come from `conversations.json` (falling back to the database's `conversations.name` on the server path), and conversations outside the current scope are marked `(not in current scope)`. The collector path reports `last_seen` and thread-checkpoint counts (it stores no cumulative message count); the server path reports the exact per-conversation message count and greatest `ts`. Degraded states are diagnostics, never errors: a missing checkpoint or database is the healthy first-run state (reported with the scope listing), and a corrupt file names its path, the underlying error, and a recovery hint — the hard gates live in `collect` and `ingest`.
+Rows are sorted by conversation ID, display names come from `conversations.json` (falling back to the database's `conversations.name` on the server path), and conversations outside the current scope are marked `(not in current scope)`. The collector path reports `last_seen` and thread-checkpoint counts (it stores no cumulative message count), or `first walk in progress` with the range collected so far; the server path reports the exact per-conversation message count and greatest `ts`. Degraded states are diagnostics, never errors: a missing checkpoint or database is the healthy first-run state (reported with the scope listing), and a corrupt file names its path, the underlying error, and a recovery hint — the hard gates live in `collect` and `ingest`.
 
 ### Global Flags
 
@@ -1064,7 +1068,7 @@ Combined, `--full --conversation <id>` re-streams exactly that one conversation 
 
 ## Output Structure
 
-The only durable artifact on M1 is `<configDir>/collector-state.json` (0600, atomic rename); records are POSTed as bare JSON arrays to `https://lap1/ingest` over the SSH forward and land durably on lap1 as `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` (0600 files, 0700 dirs, O_APPEND+fsync, per-file lock). A re-run with no new data POSTs nothing and leaves state byte-equal; an interrupted POST leaves state unadvanced for the affected conversations (FR-009/FR-010), so resume replays without loss and the ingest dedups by `DedupKey` without duplicates. `collect` requires `collector.ingestEndpoint` and has no local fallback.
+The only durable artifact on M1 is `<configDir>/collector-state.json` (0600, atomic rename); records are POSTed as bare JSON arrays to `https://lap1/ingest` over the SSH forward and land durably on lap1 as `raw/{team}/{conversation}/{yyyy}/{mm}/{dd}.jsonl` (0600 files, 0700 dirs, O_APPEND+fsync, per-file lock). A re-run with no new data POSTs nothing and leaves state byte-equal; an interrupted POST leaves state at the last acknowledged page of a first walk, and unadvanced for other affected conversations (FR-009/FR-010), so resume replays without loss and the ingest dedups by `DedupKey` without duplicates. `collect` requires `collector.ingestEndpoint` and has no local fallback.
 
 Each JSONL line is one raw `MessageRecord` (message, thread reply, edit revision, or deletion tombstone) with a content hash for deduplication; the ingest receipts are `accepted/duplicate/rejected` per #24, and Docs export remains removed.
 

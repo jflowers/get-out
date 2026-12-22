@@ -1,0 +1,95 @@
+<!--
+  Capability `collect-resumable-walks`: FR-001 through
+  FR-006 in this change; FR-007 and above reserved.
+-->
+
+## ADDED Requirements
+
+### Requirement: Page Checkpoint On First Walks
+
+**ID: collect-resumable-walks-FR-001**
+
+While walking a conversation that has no `last_seen_ts`,
+the collector MUST durably save the emitted range
+(`backfill.newest_ts`, `backfill.oldest_ts`) after each
+non-final history page whose records and inline threads
+were all acknowledged. It MUST NOT save a page that
+failed partway.
+
+#### Scenario: transport failure partway through
+- **GIVEN** a first walk whose third page fails
+- **WHEN** the run ends
+- **THEN** the state holds the range of pages one and two
+  and `last_seen_ts` is empty
+
+### Requirement: Resume From The Saved Range
+
+**ID: collect-resumable-walks-FR-002**
+
+A run that finds a saved range MUST first collect
+messages newer than `newest_ts`, then continue with
+messages older than `oldest_ts`. It MUST NOT emit
+messages inside the range again.
+
+#### Scenario: resumed run
+- **GIVEN** a saved range and new messages above it
+- **WHEN** `get-out collect` runs
+- **THEN** the new messages are emitted, then the older
+  remainder, and nothing inside the range
+
+### Requirement: Completion
+
+**ID: collect-resumable-walks-FR-003**
+
+When a resumed walk completes, `last_seen_ts` MUST become
+the greatest ts served by history pages, excluding thread
+replies, and the saved range MUST be removed.
+
+#### Scenario: a late thread reply
+- **GIVEN** a resumed walk that emits a thread reply newer
+  than every history message
+- **WHEN** the walk completes
+- **THEN** `last_seen_ts` is the newest history message
+
+### Requirement: Save Each Completed Conversation
+
+**ID: collect-resumable-walks-FR-004**
+
+The collector MUST save state when a conversation
+completes and advanced, before it starts the next one. An
+empty run MUST still leave the file byte-equal.
+
+#### Scenario: the process is killed
+- **GIVEN** one completed conversation and one in progress
+- **WHEN** the process is killed
+- **THEN** the completed conversation's checkpoint is on
+  disk
+
+### Requirement: Authentication Abort Keeps Progress
+
+**ID: collect-resumable-walks-FR-005**
+
+An authentication failure MUST stop the run and exit 4.
+It MUST NOT revert advancements acknowledged earlier in
+that run, and MUST NOT advance the failing conversation
+past its last acknowledged page.
+
+#### Scenario: session expires on the second conversation
+- **GIVEN** a first conversation that completed
+- **WHEN** the second fails authentication
+- **THEN** the run aborts and only the first advanced
+
+### Requirement: Out-Of-Order Pages
+
+**ID: collect-resumable-walks-FR-006**
+
+If a page holds a message newer than the saved
+`oldest_ts`, the collector MUST remove the saved range
+before emitting that page and MUST NOT save another one
+during that walk.
+
+#### Scenario: a later page is newer
+- **GIVEN** a saved range after page one
+- **WHEN** page two is newer and fails
+- **THEN** no range is saved and the next run walks from
+  the start

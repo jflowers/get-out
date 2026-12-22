@@ -248,6 +248,7 @@ func statusFromCollector(w io.Writer, cfgDir string, scope *collector.Collection
 			DisplayName:    resolveDisplayName(scope, id, ""),
 			Source:         statusSourceCollector,
 			LastSeenTS:     cs.LastSeenTS,
+			Backfill:       cs.Backfill,
 			ThreadCount:    len(cs.Threads),
 			InScope:        scopeContains(scope, id),
 		})
@@ -469,7 +470,8 @@ func readOnlyDBURI(path string) string {
 // display name in brackets when resolved, the "(not in current scope)"
 // marker when orphaned, then the source-specific freshness fields —
 // `last_seen {ts}` plus `({n} thread checkpoints)` when the checkpoint has
-// threads on the collector path, `last {ts} — {count} messages` on the
+// threads on the collector path (or the range collected so far while the
+// first walk is unfinished), `last {ts} — {count} messages` on the
 // server path (count omitted when not derivable rather than invented).
 func renderStatusRow(w io.Writer, row StatusRow) {
 	line := "  " + row.ConversationID
@@ -486,7 +488,11 @@ func renderStatusRow(w io.Writer, row StatusRow) {
 			line += fmt.Sprintf(" last %s", row.LastSeenTS)
 		}
 	} else {
-		line += fmt.Sprintf(" last_seen %s", row.LastSeenTS)
+		if row.Backfill != nil {
+			line += fmt.Sprintf(" first walk in progress: collected %s back to %s", row.Backfill.NewestTS, row.Backfill.OldestTS)
+		} else {
+			line += fmt.Sprintf(" last_seen %s", row.LastSeenTS)
+		}
 		if row.ThreadCount > 0 {
 			line += fmt.Sprintf(" (%d thread checkpoints)", row.ThreadCount)
 		}
@@ -524,6 +530,10 @@ type StatusRow struct {
 	// fixed-width seconds.microseconds, so its lexicographic max equals its
 	// chronological max.
 	LastSeenTS string
+
+	// Backfill is the range a first walk has collected so far, nil once the
+	// walk completed and always nil on the server path.
+	Backfill *collector.BackfillState
 
 	// MessageCount is the exact per-conversation message total when the
 	// source can derive one deterministically, nil when it cannot: the

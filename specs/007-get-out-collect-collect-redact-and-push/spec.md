@@ -328,7 +328,10 @@ exit status, not log content.
   (SIGTERM, power loss)? State MUST only durably advance
   after a batch's ingest ack; a partial conversation's
   checkpoint MUST remain at its pre-run value so the next
-  run resumes from there.
+  run resumes from there. *(Amended by
+  `openspec/changes/resumable-first-walks`: a first walk
+  also saves the range of its acked pages and resumes
+  after them.)*
 - What happens when the redaction stage errors for one
   batch (Ollama down, timeout, parse failure)? The
   collector MUST fail closed for that batch: no records
@@ -521,7 +524,9 @@ exit status, not log content.
   conversations are processed, the in-flight
   conversation's staged state is discarded, and no state
   file is written for an unacked batch. Already-acked
-  batches from earlier in the same run stay durable.
+  batches from earlier in the same run stay durable, and
+  so do the checkpoints saved for them
+  (`openspec/changes/resumable-first-walks` FR-005).
 
 - **FR-017**: The command MUST load `collector.stateDir`,
   `collector.ingestEndpoint`, and `collector.sshTarget`

@@ -322,6 +322,11 @@ collector backs off and then resumes and completes.
   checkpoints, so re-emission is at-least-once —
   duplicate suppression is the ingest receiver's
   responsibility (issue #24, out of scope here).
+  *(Amended by
+  `openspec/changes/resumable-first-walks`
+  FR-005: the run still aborts, but state is saved as
+  each conversation completes and the abort does not
+  revert it.)*
 - What happens when `conversations.history`
   returns messages out of `ts` order within a page?
   The collector MUST emit records in the order
@@ -365,7 +370,10 @@ collector backs off and then resumes and completes.
   durably written after a conversation's pages and
   inline threads are fully emitted; a partial
   conversation MUST resume from its prior
-  checkpoint on the next run.
+  checkpoint on the next run. *(Amended by
+  `openspec/changes/resumable-first-walks`:
+  a first walk resumes after its last fully emitted
+  page.)*
 - What happens when `conversations.json` contains
   duplicate conversation IDs? The collector MUST
   deduplicate the scope to one entry per ID and
@@ -496,7 +504,11 @@ collector backs off and then resumes and completes.
   conversation's history pages and inline thread
   fetches have been fully emitted. A partial failure
   within a conversation MUST NOT advance its
-  checkpoint.
+  checkpoint. *(Amended by
+  `openspec/changes/resumable-first-walks`:
+  a first walk also saves the range of its fully
+  emitted pages under `backfill`; `last_seen_ts`
+  still waits for the whole walk.)*
 
 - **FR-014**: The collector MUST persist the state
   file with owner-only permissions (0600) on

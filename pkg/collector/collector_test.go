@@ -11,8 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
@@ -518,7 +516,7 @@ func TestCollect_ScopeBoundary_UnlistedConversationWalkIsDeDropped(t *testing.T)
 		t.Fatalf("New() error = %v, want nil", err)
 	}
 	encountered := make(map[string]struct{})
-	result := c.collectConversation(context.Background(), unlisted, &CollectorState{}, time.Now().UTC(), "scope-boundary-test", encountered)
+	result := c.collectConversation(context.Background(), unlisted, &CollectorState{}, time.Now().UTC(), "scope-boundary-test", encountered, nil)
 
 	if result.Err != nil {
 		t.Errorf("collectConversation(unlisted) Err = %v, want nil — an unlisted conversation is de-dropped, not failed", result.Err)
@@ -1455,8 +1453,8 @@ func TestCollect_IdempotentReRun_SecondRunEmitsNothingAndStateStaysByteEqual(t *
 	if !first.StateAdvanced {
 		t.Fatal("first run StateAdvanced = false, want true (both conversations advanced)")
 	}
-	if got, want := store.Writes, 1; got != want {
-		t.Fatalf("MemoryStateStore.Writes after the first run = %d, want %d (the fresh store's only write is the first run's save)", got, want)
+	if got, want := store.Writes, 2; got != want {
+		t.Fatalf("MemoryStateStore.Writes after the first run = %d, want %d (one save per completed conversation)", got, want)
 	}
 
 	// What the state file would hold entering run two: the loaded state's
@@ -1768,13 +1766,11 @@ func TestCollect_StagingIsolation_MidConversationFailureDiscardsStagingAndPromot
 		t.Error("StateAdvanced = false, want true (the successful conversations advanced)")
 	}
 
-	// The save-if-advanced rule wrote exactly once — the seed plus the
-	// run's single save — and that save promoted both successful
-	// conversations' checkpoints while the failed one's entry stayed
-	// frozen: same last_seen_ts, same diagnostic last_seen_at, same
-	// threads.
-	if got, want := store.Writes, 2; got != want {
-		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed plus the run's one save)", got, want)
+	// Each successful conversation saved its own checkpoint, and the
+	// failed one's entry stayed frozen: same last_seen_ts, same
+	// diagnostic last_seen_at, same threads.
+	if got, want := store.Writes, 3; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed plus one save per completed conversation)", got, want)
 	}
 	loaded, err := store.Load()
 	if err != nil {
@@ -2627,8 +2623,8 @@ func TestCollect_UserCheckpoint_EmittedSnapshotAdvancesAndGatesNextRun(t *testin
 	if !first.StateAdvanced {
 		t.Fatal("first run StateAdvanced = false, want true (message and user checkpoints advanced)")
 	}
-	if got, want := store.Writes, 1; got != want {
-		t.Fatalf("MemoryStateStore.Writes after the first run = %d, want %d (the promotion's single save)", got, want)
+	if got, want := store.Writes, 2; got != want {
+		t.Fatalf("MemoryStateStore.Writes after the first run = %d, want %d (the conversation's save and the user promotion's)", got, want)
 	}
 	tracked, err := store.Load()
 	if err != nil {
@@ -2670,7 +2666,7 @@ func TestCollect_UserCheckpoint_EmittedSnapshotAdvancesAndGatesNextRun(t *testin
 	if !second.StateAdvanced {
 		t.Fatal("second run StateAdvanced = false, want true (a user-only advancement still advances state)")
 	}
-	if got, want := store.Writes, 2; got != want {
+	if got, want := store.Writes, 3; got != want {
 		t.Fatalf("MemoryStateStore.Writes after the second run = %d, want %d (the user-only advancement saved)", got, want)
 	}
 	tracked, err = store.Load()
@@ -2713,7 +2709,7 @@ func TestCollect_UserCheckpoint_EmittedSnapshotAdvancesAndGatesNextRun(t *testin
 	if third.StateAdvanced {
 		t.Error("third run StateAdvanced = true, want false (no checkpoint moved)")
 	}
-	if got, want := store.Writes, 2; got != want {
+	if got, want := store.Writes, 3; got != want {
 		t.Errorf("MemoryStateStore.Writes = %d, want %d (the empty run must not call Save)", got, want)
 	}
 	after, err := store.Load()
@@ -2973,8 +2969,8 @@ func TestCollect_UserRefresh_FetchesEncounteredAndStateTrackedUsers(t *testing.T
 	if !summary.StateAdvanced {
 		t.Error("StateAdvanced = false, want true (messages and three user snapshots advanced)")
 	}
-	if got, want := store.Writes, 2; got != want {
-		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed plus the run's single save)", got, want)
+	if got, want := store.Writes, 3; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed, the conversation's save, and the user promotion's)", got, want)
 	}
 
 	// The state after: the three emitted users' fetched Updated values,
@@ -3338,8 +3334,8 @@ func TestCollect_UserRefresh_FetchFailure_SkipsUserWithoutAbortingCollection(t *
 	if !summary.StateAdvanced {
 		t.Error("StateAdvanced = false, want true (messages and two clean user promotions advanced)")
 	}
-	if got, want := store.Writes, 2; got != want {
-		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed plus the run's save: the isolated failure did not block the clean promotions)", got, want)
+	if got, want := store.Writes, 3; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the seed, the conversation's save, and the user promotion's: the isolated failure did not block the clean promotions)", got, want)
 	}
 	tracked, err := store.Load()
 	if err != nil {
@@ -4758,8 +4754,11 @@ func TestCollect_Lifecycle_PaginationThreadsLateReplyEditAndIdempotentReRun(t *t
 	if !first.StateAdvanced {
 		t.Error("run one StateAdvanced = false, want true (the walk advanced the checkpoint)")
 	}
-	if got, want := store.Writes, 1; got != want {
-		t.Fatalf("run one store.Writes = %d, want %d (the fresh store's only write is run one's save)", got, want)
+	// The fixture serves its pages oldest-first, so the position saved
+	// after page one is dropped at page two (collect-resumable-walks
+	// FR-006), and the completed walk saves the checkpoint.
+	if got, want := store.Writes, 3; got != want {
+		t.Fatalf("run one store.Writes = %d, want %d (position saved, position dropped, checkpoint)", got, want)
 	}
 
 	// The promoted state run two derives from: the greatest ts as the
@@ -4909,8 +4908,8 @@ func TestCollect_Lifecycle_PaginationThreadsLateReplyEditAndIdempotentReRun(t *t
 	if !second.StateAdvanced {
 		t.Error("run two StateAdvanced = false, want true (thread-only advancement is still save-worthy)")
 	}
-	if got, want := store.Writes, 2; got != want {
-		t.Errorf("store.Writes after run two = %d, want %d (run one's save and run two's)", got, want)
+	if got, want := store.Writes, 4; got != want {
+		t.Errorf("store.Writes after run two = %d, want %d (run one's saves and run two's)", got, want)
 	}
 
 	// What the file would hold entering run three: the checkpoint and its
@@ -4980,7 +4979,7 @@ func TestCollect_Lifecycle_PaginationThreadsLateReplyEditAndIdempotentReRun(t *t
 	if third.StateAdvanced {
 		t.Error("run three StateAdvanced = true, want false (no advancement means no save; FR-019)")
 	}
-	if got, want := store.Writes, 2; got != want {
+	if got, want := store.Writes, 4; got != want {
 		t.Errorf("store.Writes after run three = %d, want %d (run three must not call Save)", got, want)
 	}
 	if got, want := len(client.RepliesCalls), repliesCallsBeforeThird; got != want {
@@ -5281,14 +5280,14 @@ func TestCollect_HistoryFailure_IsolatedPerConversation(t *testing.T) {
 	}
 }
 
-func TestCollect_AuthFailure_AbortsRunWithStateUntouched(t *testing.T) {
+func TestCollect_AuthFailure_AbortsRunKeepingAcknowledgedProgress(t *testing.T) {
 	// Spec auth edge case, the T050 contract test: an authentication
 	// failure — 401 or any other IsAuthError condition — on any
 	// conversation, even after earlier conversations succeeded, is a
 	// global failure. The run MUST abort immediately (no further
-	// conversations processed, every advancement candidate discarded, no
-	// state file written so every checkpoint remains at its pre-run
-	// value), and the surfaced typed error MUST carry no credential
+	// conversations processed) while the conversations it had already
+	// completed keep their saved checkpoints
+	// (collect-resumable-walks FR-005), and the surfaced typed error MUST carry no credential
 	// material (spec NFR "Credential Hygiene").
 	//
 	// The table varies the auth-error shape because IsAuthError accepts
@@ -5340,8 +5339,8 @@ func TestCollect_AuthFailure_AbortsRunWithStateUntouched(t *testing.T) {
 			client := NewFakeSlackClient()
 			emitter := &FakeRecordEmitter{}
 
-			// The first conversation succeeds and would advance past its
-			// stored checkpoint — the candidate the abort must discard.
+			// The first conversation succeeds and advances past its
+			// stored checkpoint — the advancement the abort must keep.
 			// The second is seeded with a page its persistent auth error
 			// takes precedence over, proving nothing is emitted or staged
 			// for the failing conversation either.
@@ -5359,8 +5358,7 @@ func TestCollect_AuthFailure_AbortsRunWithStateUntouched(t *testing.T) {
 			client.HistoryErrors["C056QRS78E"] = []error{tt.inject}
 
 			// Seed real checkpoint state through the production store so
-			// "the state file is untouched" is asserted against bytes on
-			// disk, and run through Options.ConfigDir so Run resolves the
+			// durability is asserted against the file on disk, and run through Options.ConfigDir so Run resolves the
 			// same store it would in production.
 			dir := t.TempDir()
 			seedStore, err := NewFileStateStore(dir)
@@ -5375,11 +5373,6 @@ func TestCollect_AuthFailure_AbortsRunWithStateUntouched(t *testing.T) {
 			}
 			if err := seedStore.Save(seed); err != nil {
 				t.Fatalf("seeding collector state: %v", err)
-			}
-			statePath := filepath.Join(dir, StateFileName)
-			before, err := os.ReadFile(statePath)
-			if err != nil {
-				t.Fatalf("reading the seeded state file: %v", err)
 			}
 
 			opts := Options{
@@ -5438,8 +5431,8 @@ func TestCollect_AuthFailure_AbortsRunWithStateUntouched(t *testing.T) {
 
 			// The summary reports the conversations attempted — the
 			// first succeeded and emitted, the second failed with the
-			// auth error — and claims no advancement anywhere: the
-			// candidates were discarded with the run.
+			// auth error — and reports the first one's advancement,
+			// which is already saved.
 			if got, want := len(summary.Conversations), 2; got != want {
 				t.Fatalf("summary.Conversations = %d entries, want %d", got, want)
 			}
@@ -5453,8 +5446,8 @@ func TestCollect_AuthFailure_AbortsRunWithStateUntouched(t *testing.T) {
 			if got, want := first.MessagesEmitted, 2; got != want {
 				t.Errorf("first conversation MessagesEmitted = %d, want %d (its records stay valid)", got, want)
 			}
-			if got := first.NewLastSeenTS; got != "" {
-				t.Errorf("first conversation NewLastSeenTS = %q, want empty (the abort discards every candidate)", got)
+			if got, want := first.NewLastSeenTS, "1712150400.000200"; got != want {
+				t.Errorf("first conversation NewLastSeenTS = %q, want %q (it completed before the abort)", got, want)
 			}
 			if second.Err == nil {
 				t.Fatal("second conversation err = nil, want the auth failure")
@@ -5471,8 +5464,8 @@ func TestCollect_AuthFailure_AbortsRunWithStateUntouched(t *testing.T) {
 			if got := second.NewLastSeenTS; got != "" {
 				t.Errorf("second conversation NewLastSeenTS = %q, want empty", got)
 			}
-			if summary.StateAdvanced {
-				t.Error("summary.StateAdvanced = true, want false (no checkpoint advanced; the save rule must not fire)")
+			if !summary.StateAdvanced {
+				t.Error("summary.StateAdvanced = false, want true (the first conversation advanced)")
 			}
 			if summary.Err == nil {
 				t.Error("summary.Err = nil, want the joined failures including the auth error")
@@ -5491,27 +5484,19 @@ func TestCollect_AuthFailure_AbortsRunWithStateUntouched(t *testing.T) {
 				}
 			}
 
-			// The state file is untouched: byte-equal before and after
-			// the aborted run, and the loaded checkpoints are exactly
-			// the pre-run values.
-			after, err := os.ReadFile(statePath)
-			if err != nil {
-				t.Fatalf("re-reading the state file: %v", err)
-			}
-			if !bytes.Equal(before, after) {
-				t.Errorf("state file changed across the aborted run: before %q, after %q", before, after)
-			}
+			// On disk, the completed conversation advanced and the
+			// auth-failing one kept its pre-run checkpoint.
 			loaded, err := seedStore.Load()
 			if err != nil {
 				t.Fatalf("loading state after the aborted run: %v", err)
 			}
 			for id, wantTS := range map[string]string{
-				"C012ABC34D": "1712150400.000050",
+				"C012ABC34D": "1712150400.000200",
 				"C056QRS78E": "1712150400.000060",
 			} {
 				checkpoint := loaded.Conversations[id]
 				if checkpoint == nil || checkpoint.LastSeenTS != wantTS {
-					t.Errorf("checkpoint %s = %+v, want LastSeenTS %q (every checkpoint remains at its pre-run value)", id, checkpoint, wantTS)
+					t.Errorf("checkpoint %s = %+v, want LastSeenTS %q (only the completed conversation advances)", id, checkpoint, wantTS)
 				}
 			}
 		})
@@ -5603,19 +5588,19 @@ func TestCollect_AuthFailure_StopsBeforeFurtherConversations(t *testing.T) {
 		t.Errorf("history calls for C078XYZ90A = %d, want %d (the run stops at the auth failure)", got, want)
 	}
 
-	// The pre-abort conversation's records were emitted and stay valid,
-	// but nothing advanced and no state was written for the aborted run.
+	// The pre-abort conversation's records were emitted and its checkpoint
+	// was saved before the abort.
 	if got, want := len(emitter.Records), 1; got != want {
 		t.Fatalf("emitted %d records, want %d (only the pre-abort conversation)", got, want)
 	}
-	if got := summary.Conversations[0].NewLastSeenTS; got != "" {
-		t.Errorf("first conversation NewLastSeenTS = %q, want empty (candidates are discarded with the run)", got)
+	if got, want := summary.Conversations[0].NewLastSeenTS, "1712150400.000100"; got != want {
+		t.Errorf("first conversation NewLastSeenTS = %q, want %q (it completed before the abort)", got, want)
 	}
-	if summary.StateAdvanced {
-		t.Error("summary.StateAdvanced = true, want false")
+	if !summary.StateAdvanced {
+		t.Error("summary.StateAdvanced = false, want true")
 	}
-	if got, want := store.Writes, 0; got != want {
-		t.Errorf("MemoryStateStore.Writes = %d, want %d (no state is written for an aborted run)", got, want)
+	if got, want := store.Writes, 1; got != want {
+		t.Errorf("MemoryStateStore.Writes = %d, want %d (the completed conversation's save)", got, want)
 	}
 }
 
