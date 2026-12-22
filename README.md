@@ -988,7 +988,7 @@ Exit codes (FR-015, stable for launchd alerting):
 
 The checkpoint lives at `<configDir>/collector-state.json` (default `~/.get-out/`, honoring `--config`). It is written `0600` and advanced by atomic rename, so a crash mid-write never truncates it. It holds one entry per tracked conversation — the greatest `last_seen_ts` successfully emitted plus open-thread cursors — and a users map that drives profile-refresh change detection. Each conversation is saved as soon as it completes, so a killed run keeps what it finished.
 
-A conversation's first walk can take hours. Until it completes, its entry has an empty `last_seen_ts` and a `backfill` object with the range collected so far (`newest_ts`, `oldest_ts`), saved after each history page the ingest acknowledged. The next run collects messages newer than that range, then continues below it. `--full` ignores the saved range and does not save its own progress.
+A conversation's first walk can take hours. Until it completes, its entry has an empty `last_seen_ts` and a `backfill` object with the range collected so far (`newest_ts`, `oldest_ts`), saved after each history page the ingest acknowledged. The next run collects messages newer than that range, then continues below it. `--full` ignores the saved range and saves nothing until it completes.
 
 `get-out status` reports its summary read-only; `get-out doctor` warns when it is corrupt; `get-out collect` fails fast on a corrupt state file rather than deleting or overwriting it.
 

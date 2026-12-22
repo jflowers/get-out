@@ -88,9 +88,11 @@ empty run MUST still leave the file byte-equal.
 
 An authentication failure MUST stop the run and exit 4,
 even when saving the checkpoint also failed.
-It MUST NOT revert advancements acknowledged earlier in
-that run, and MUST NOT advance the failing conversation
-past its last acknowledged page.
+It MUST NOT revert conversation advancements acknowledged
+earlier in that run, and MUST NOT advance the failing
+conversation past its last acknowledged page. An abort
+during the user profile refresh saves no user
+advancements; the next run emits those profiles again.
 
 #### Scenario: session expires on the second conversation
 - **GIVEN** a first conversation that completed
