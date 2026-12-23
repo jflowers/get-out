@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadConversations(t *testing.T) {
@@ -93,6 +94,54 @@ func TestLoadConversations_Invalid(t *testing.T) {
 			}
 			if cfg != nil {
 				t.Error("expected nil config on error")
+			}
+		})
+	}
+}
+
+// TestLoadConversations_CollectSince covers collect-since FR-001 and FR-002.
+func TestLoadConversations_CollectSince(t *testing.T) {
+	tomorrow := time.Now().UTC().AddDate(0, 0, 1).Format(time.DateOnly)
+	today := time.Now().UTC().Format(time.DateOnly)
+	tests := []struct {
+		name, value, wantTS, wantErr string
+	}{
+		{name: "empty", value: "", wantTS: ""},
+		{name: "date", value: "2026-09-01", wantTS: "1788220800.000000"},
+		{name: "earliest", value: "2002-01-01", wantTS: "1009843200.000000"},
+		{name: "today", value: today},
+		{name: "too early", value: "2001-12-31", wantErr: "before 2002-01-01"},
+		{name: "future", value: tomorrow, wantErr: "in the future"},
+		{name: "other format", value: "09/01/2026", wantErr: "YYYY-MM-DD"},
+		{name: "with time", value: "2026-09-01T00:00:00Z", wantErr: "YYYY-MM-DD"},
+		{name: "no such day", value: "2026-02-30", wantErr: "YYYY-MM-DD"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "conversations.json")
+			data := `{"conversations": [{"id": "C123ABC", "name": "test", "type": "channel", "export": true, "collectSince": "` + tt.value + `"}]}`
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			res, err := LoadConversations(path)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), tt.value) {
+					t.Fatalf("LoadConversations() error = %v, want one naming %q and %q", err, tt.value, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConversations() error = %v, want nil", err)
+			}
+			if len(res.Warnings) != 0 {
+				t.Errorf("warnings = %v, want none for a known key", res.Warnings)
+			}
+			got, err := res.Conversations[0].CollectSinceTS()
+			if err != nil {
+				t.Fatalf("CollectSinceTS() error = %v, want nil", err)
+			}
+			if tt.name != "today" && got != tt.wantTS {
+				t.Errorf("CollectSinceTS() = %q, want %q", got, tt.wantTS)
 			}
 		})
 	}

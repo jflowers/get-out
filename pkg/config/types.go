@@ -856,6 +856,34 @@ type ConversationConfig struct {
 	Export       bool                    `json:"export"`
 	Share        bool                    `json:"share"`
 	ShareMembers []string                `json:"shareMembers,omitempty"`
+
+	// CollectSince is the first day collect reads, as YYYY-MM-DD in UTC.
+	// Empty means the whole history (collect-since FR-001).
+	CollectSince string `json:"collectSince,omitempty"`
+}
+
+// earliestCollectSince keeps every accepted date at ten-digit Unix seconds,
+// so its ts compares with Slack's as a string.
+var earliestCollectSince = time.Date(2002, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// CollectSinceTS returns CollectSince as the Slack ts of 00:00 UTC on that
+// day, or "" when it is unset. A value that is not a YYYY-MM-DD date, is in
+// the future, or is before 2002 is an error (collect-since FR-002).
+func (c ConversationConfig) CollectSinceTS() (string, error) {
+	if c.CollectSince == "" {
+		return "", nil
+	}
+	since, err := time.Parse(time.DateOnly, c.CollectSince)
+	if err != nil {
+		return "", fmt.Errorf("invalid collectSince %q: must be a YYYY-MM-DD date", c.CollectSince)
+	}
+	if since.Before(earliestCollectSince) {
+		return "", fmt.Errorf("invalid collectSince %q: before %s", c.CollectSince, earliestCollectSince.Format(time.DateOnly))
+	}
+	if since.After(time.Now()) {
+		return "", fmt.Errorf("invalid collectSince %q: in the future (dates are UTC)", c.CollectSince)
+	}
+	return fmt.Sprintf("%d.000000", since.Unix()), nil
 }
 
 // PeopleConfig is the root structure for people.json.

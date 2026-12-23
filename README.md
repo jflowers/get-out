@@ -391,6 +391,7 @@ Define which conversations to export:
 - `export`: Set to `true` to include in export
 - `share`: Whether to share the exported folder (future feature)
 - `shareMembers`: Optional list of emails to share with
+- `collectSince`: Optional first day for `get-out collect` to read, as `YYYY-MM-DD` in UTC (see [Limit how far back collect reads](#limit-how-far-back-collect-reads))
 
 
 ### 3. settings.json (Optional)
@@ -1005,6 +1006,26 @@ Exit codes (FR-015, stable for launchd alerting):
 | 7 | Partial success (≥1 conversation succeeded, ≥1 failed non-auth) |
 | 1 | Unexpected |
 
+#### Limit how far back collect reads
+
+A conversation's first walk and every `--full` walk read back to its first message, and each message is classified on the way. For an old, busy channel, set `collectSince` on its `conversations.json` entry:
+
+```json
+{
+    "id": "C04KFBJTDJR",
+    "name": "team-engineering",
+    "type": "channel",
+    "export": true,
+    "collectSince": "2026-09-01"
+}
+```
+
+`collect` never emits a channel message posted before 00:00 UTC on that day, or fetches its thread, even if someone replies to it later. A date that is not `YYYY-MM-DD`, is in the future, or is before 2002 stops the run with exit code 3.
+
+- Setting a date removes nothing from the archive.
+- An unfinished first walk completes when it reaches the date.
+- Moving the date back after a walk completed does not collect the older messages by itself. Run `get-out collect --full --conversation <id>` once.
+
 #### Collector state file
 
 The checkpoint lives at `<configDir>/collector-state.json` (default `~/.get-out/`, honoring `--config`). It is written `0600` and advanced by atomic rename, so a crash mid-write never truncates it. It holds one entry per tracked conversation — `last_seen_ts`, the newest channel message collected, plus open-thread cursors — and a users map that drives profile-refresh change detection. Each conversation is saved as soon as it completes, so a killed run keeps what it finished. Checkpoints saved by a version older than the fix for [#253](https://github.com/jflowers/get-out/issues/253) may have skipped messages posted during a run; one `get-out collect --full` run recovers them.
@@ -1081,7 +1102,7 @@ Rows are sorted by conversation ID, display names come from `conversations.json`
 `collect` takes two command-specific flags, composable with each other and with the global flags above:
 
 ```text
---full               Re-stream from the oldest message, ignoring the stored checkpoint (FR-012)
+--full               Re-stream from the oldest message, or from collectSince, ignoring the stored checkpoint (FR-012)
 --conversation id    Restrict the pass to one conversation already in scope (FR-013)
 ```
 

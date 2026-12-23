@@ -1157,8 +1157,15 @@ func (c *Collector) collectConversation(ctx context.Context, id string, state *C
 	if checkpoint := state.Conversations[id]; checkpoint != nil {
 		stored = *checkpoint
 	}
+	// New validated the scope, so this fails only for one changed since.
+	since, err := c.scope.ByID[id].CollectSinceTS()
+	if err != nil {
+		result.Err = &ConversationError{ConversationID: id, Op: OpConversationHistory, Err: err}
+		return result
+	}
 	walk := &conversationWalk{
 		id:          id,
+		since:       since,
 		state:       state,
 		observedAt:  observedAt,
 		host:        host,
@@ -1247,7 +1254,13 @@ func (c *Collector) resumeBackfill(ctx context.Context, walk *conversationWalk, 
 // conversationWalk carries what every history walk of one conversation
 // shares within a run.
 type conversationWalk struct {
-	id          string
+	id string
+
+	// since is the first ts the conversation's collectSince admits, or ""
+	// for the whole history. Unlike historyWindow.oldest it has no
+	// exceptions for edits or late replies (collect-since FR-003).
+	since string
+
 	state       *CollectorState
 	observedAt  time.Time
 	host        string
@@ -1302,8 +1315,26 @@ func (e *historyExtent) overlaps(messages []slackapi.Message) bool {
 	})
 }
 
+// admitted returns the messages at or after the walk's since date.
+func (w *conversationWalk) admitted(messages []slackapi.Message) []slackapi.Message {
+	if w.since == "" {
+		return messages
+	}
+	var kept []slackapi.Message
+	for _, msg := range messages {
+		if msg.TS >= w.since {
+			kept = append(kept, msg)
+		}
+	}
+	return kept
+}
+
 // walkHistory pages through one window of a conversation's history, emitting
-// every message and inline thread, and returns how far it got. See
+// every message and inline thread, and returns how far it got. Messages
+// before the walk's since date are dropped as if Slack had not served them.
+// The date is not sent as oldest, because the page order Slack uses for
+// oldest without latest is undocumented and a first walk's saved range
+// depends on newest first (collect-since design decision 2). See
 // collectConversation for the walk's contract. Failures are returned as
 // *ConversationError.
 func (c *Collector) walkHistory(ctx context.Context, walk *conversationWalk, window historyWindow) (historyExtent, error) {
@@ -1347,14 +1378,22 @@ func (c *Collector) walkHistory(ctx context.Context, walk *conversationWalk, win
 		}
 		walk.result.PagesStreamed++
 
-		if extent.overlaps(resp.Messages) {
+		messages := walk.admitted(resp.Messages)
+		// Without oldest, pages come newest first, so once a whole page is
+		// before the date the rest is too (collect-since FR-004). A walk
+		// with oldest reads its short window to the end.
+		if window.oldest == "" && len(resp.Messages) > 0 && len(messages) == 0 {
+			break
+		}
+
+		if extent.overlaps(messages) {
 			if window.onDisorder != nil {
 				window.onDisorder(extent)
 			}
 			window.onPage, window.onDisorder = nil, nil
 		}
 
-		for _, msg := range resp.Messages {
+		for _, msg := range messages {
 			// FR-015: the author joins the run's encountered set before
 			// any skip or emit decision — observation, not emission, is
 			// what refreshes a profile, so a skipped boundary message's
@@ -1450,7 +1489,7 @@ func (c *Collector) walkHistory(ctx context.Context, walk *conversationWalk, win
 		// the greatest ts seen, never the last one observed. It counts the
 		// page only once all of it was emitted. A revision cannot move the
 		// checkpoint: its ts is at or before the stored one.
-		extent.extend(resp.Messages)
+		extent.extend(messages)
 
 		// Cursor advancement (FR-004): continue while Slack reports more
 		// and supplies a cursor. A page may be empty yet carry a next
@@ -1463,7 +1502,7 @@ func (c *Collector) walkHistory(ctx context.Context, walk *conversationWalk, win
 		if !resp.HasMore || next == "" {
 			break
 		}
-		if window.onPage != nil && len(resp.Messages) > 0 {
+		if window.onPage != nil && len(messages) > 0 {
 			window.onPage(extent)
 		}
 		cursor = next

@@ -80,6 +80,7 @@ func knownConversationKeys() map[string]bool {
 		"export":       true,
 		"share":        true,
 		"shareMembers": true,
+		"collectSince": true,
 	}
 }
 

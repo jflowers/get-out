@@ -44,7 +44,8 @@ settings.json), POSTs batches to the ingest receiver, and advances the
 acks (FR-009/FR-010). An empty re-run leaves it byte-equal.
 
 Flags:
-  --full                 Re-stream from oldest, ignoring stored last-seen ts (FR-012).
+  --full                 Re-stream from oldest, or from the conversation's
+                         collectSince date, ignoring stored last-seen ts (FR-012).
   --conversation <id>    Restrict to one conversation ID already in scope (FR-013).
   --full --conversation  Compose: re-stream that one ID from oldest (FR-014).
 
@@ -156,7 +157,8 @@ func collectRun(ctx context.Context, out, errW io.Writer, cfgDir string, wire co
 		if err != nil {
 			return &ExitError{Code: ExitBadArgs, Err: fmt.Errorf("collect: filtering scope: %w", err)}
 		}
-		// Preserve name from original scope for summary lines.
+		// Preserve the original entry: its name for summary lines and its
+		// collectSince date for the walk.
 		if entry, ok := scope.ByID[collectConversation]; ok {
 			filtered.ByID[collectConversation] = entry
 		}

@@ -61,6 +61,9 @@ func validateConversationConfig(c *ConversationConfig) error {
 	if !isValidConversationType(c.Type) {
 		return fmt.Errorf("invalid type: %s", c.Type)
 	}
+	if _, err := c.CollectSinceTS(); err != nil {
+		return err
+	}
 	return nil
 }
 
