@@ -22,8 +22,10 @@ has no way to say how far back is far enough.
 
 ### Modified Capabilities
 
-- `collector` (specs/006): FR-005's first run and
-  `--full` read back to `collectSince` when it is set.
+- `collector` (specs/006): FR-005, every walk is bounded
+  by `collectSince` when it is set.
+- `collect` (specs/007): FR-012 and FR-014, `--full`
+  re-streams from `collectSince` when it is set.
 
 ### Removed Capabilities
 
@@ -35,7 +37,7 @@ has no way to say how far back is far enough.
   `ConversationConfig`, validated on load.
 - `pkg/collector`: the history walk drops messages before
   the date and stops once it has passed it.
-- `internal/cli`: help text only.
+- `internal/cli`, README and man page: help text only.
 - State file, record schema and ingest: no change.
 - An older get-out ignores the key with an unknown-key
   warning, and reads the whole history.

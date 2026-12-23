@@ -875,7 +875,7 @@ func (c ConversationConfig) CollectSinceTS() (string, error) {
 	}
 	since, err := time.Parse(time.DateOnly, c.CollectSince)
 	if err != nil {
-		return "", fmt.Errorf("invalid collectSince %q: must be a YYYY-MM-DD date", c.CollectSince)
+		return "", fmt.Errorf("invalid collectSince %q: must be a YYYY-MM-DD date: %w", c.CollectSince, err)
 	}
 	if since.Before(earliestCollectSince) {
 		return "", fmt.Errorf("invalid collectSince %q: before %s", c.CollectSince, earliestCollectSince.Format(time.DateOnly))

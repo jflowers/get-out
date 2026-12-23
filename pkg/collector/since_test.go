@@ -95,6 +95,38 @@ func TestCollect_Since_UnsetReadsEverything(t *testing.T) {
 	}
 }
 
+// TestCollect_Since_AppliesPerConversation covers FR-001's scenario: one
+// conversation's date does not bound another in the same scope.
+func TestCollect_Since_AppliesPerConversation(t *testing.T) {
+	const undatedID = "C099ZZZ99"
+	dated := convEntry(resumeID, "dated", models.ConversationTypeChannel, true)
+	dated.CollectSince = sinceDate
+	undated := convEntry(undatedID, "undated", models.ConversationTypeChannel, true)
+	scope, err := NewCollectionScope([]config.ConversationConfig{dated, undated})
+	if err != nil {
+		t.Fatalf("NewCollectionScope() error = %v, want nil", err)
+	}
+	client := NewFakeSlackClient()
+	client.Users[cannedUser().ID] = cannedUser()
+	for _, id := range scope.IDs {
+		client.History[id] = []*slackapi.HistoryResponse{
+			historyPage([]slackapi.Message{pageMessage(sinceTS(1), "after"), pageMessage(sinceTS(-1), "before")}, false, ""),
+		}
+	}
+	emitter := &FakeRecordEmitter{}
+	opts := validOptions(t)
+	opts.Client, opts.Emitter, opts.Scope = client, emitter, *scope
+	summary := runCollectorWithStore(t, opts, &MemoryStateStore{})
+
+	got := map[string]int{}
+	for _, result := range summary.Conversations {
+		got[result.ConversationID] = result.MessagesEmitted
+	}
+	if got[resumeID] != 1 || got[undatedID] != 2 {
+		t.Errorf("messages emitted = %v, want 1 for %s and 2 for %s", got, resumeID, undatedID)
+	}
+}
+
 func TestCollect_Since_FullWalkStopsAtTheDate(t *testing.T) {
 	client := newWindowedClient(2, sinceTSs(-6, -5, -4, -3, -2, -1, 1, 2)...)
 	store := seededStore(t, ConversationState{LastSeenTS: sinceTS(2)})

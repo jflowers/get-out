@@ -488,7 +488,10 @@ exit status, not log content.
   scope conversation and re-streams from oldest. Records
   already on lap1 are deduplicated by the ingest's dedup
   key; the archive MUST NOT hold duplicates after a full
-  re-run.
+  re-run. *(Amended by `openspec/changes/collect-since`
+  FR-003: a conversation with a `collectSince` date is
+  re-streamed from that date. This applies to FR-014
+  too.)*
 
 - **FR-013**: The `collect` command MUST support
   `--conversation <id>` which restricts the run to

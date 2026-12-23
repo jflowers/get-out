@@ -1315,8 +1315,8 @@ func (e *historyExtent) overlaps(messages []slackapi.Message) bool {
 	})
 }
 
-// admitted returns the messages at or after the walk's since date.
-func (w *conversationWalk) admitted(messages []slackapi.Message) []slackapi.Message {
+// keep returns the messages at or after the walk's since date.
+func (w *conversationWalk) keep(messages []slackapi.Message) []slackapi.Message {
 	if w.since == "" {
 		return messages
 	}
@@ -1378,7 +1378,7 @@ func (c *Collector) walkHistory(ctx context.Context, walk *conversationWalk, win
 		}
 		walk.result.PagesStreamed++
 
-		messages := walk.admitted(resp.Messages)
+		messages := walk.keep(resp.Messages)
 		// Without oldest, pages come newest first, so once a whole page is
 		// before the date the rest is too (collect-since FR-004). A walk
 		// with oldest reads its short window to the end.

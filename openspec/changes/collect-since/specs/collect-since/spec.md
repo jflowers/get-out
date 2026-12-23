@@ -6,6 +6,13 @@
   FR-001 through FR-005.
   Reserved for future changes of this
   capability: FR-006 and above.
+  Sibling capabilities: the collector's
+  requirements live in
+  specs/006-collector-incremental-streaming/
+  spec.md, the command's in
+  specs/007-get-out-collect-collect-redact-and-push/
+  spec.md, and resumable walks' in
+  openspec/changes/resumable-first-walks/.
   Requirement-id map: FR-001 Start Date Per
   Conversation; FR-002 Invalid Dates Fail The Load;
   FR-003 Nothing Before The Date; FR-004 Walks Stop
@@ -98,8 +105,9 @@ Messages before `collectSince` MUST NOT extend the saved
 
 ## MODIFIED Requirements
 
-None here. The Speckit requirement is amended in
-`specs/006-collector-incremental-streaming/spec.md`.
+None here. The Speckit requirements are amended in
+`specs/006-collector-incremental-streaming/spec.md` and
+`specs/007-get-out-collect-collect-redact-and-push/spec.md`.
 
 ## REMOVED Requirements
 

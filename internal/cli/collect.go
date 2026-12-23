@@ -47,7 +47,7 @@ Flags:
   --full                 Re-stream from oldest, or from the conversation's
                          collectSince date, ignoring stored last-seen ts (FR-012).
   --conversation <id>    Restrict to one conversation ID already in scope (FR-013).
-  --full --conversation  Compose: re-stream that one ID from oldest (FR-014).
+  --full --conversation  Compose: re-stream only that ID (FR-014).
 
 Output is one summary line per conversation plus users and totals lines, each
 prefixed "collect:"; a failed conversation's line goes to stderr.
@@ -55,7 +55,7 @@ prefixed "collect:"; a failed conversation's line goes to stderr.
 Exit codes (FR-015):
   0  success or empty no-new-data
   2  bad flags or unknown --conversation ID
-  3  missing scope, corrupt state, or unconfigured ingestEndpoint
+  3  missing scope, invalid collectSince, corrupt state, or unconfigured ingestEndpoint
   4  Slack auth / session expired
   5  lap1/transport unreachable (tunnel or ingest 5xx/413)
   6  Ollama/classifier down

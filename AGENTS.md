@@ -104,7 +104,7 @@ go vet ./...
 # 2 bad args, 3 config/scope, 4 auth, 5 transport, 6 classifier, 7 partial
 ./get-out collect
 
-# Flags: --full (re-stream from oldest), --conversation <id>, composable
+# Flags: --full (re-stream from oldest, or from collectSince), --conversation <id>, composable
 ./get-out collect --full --conversation C04KFBJTDJR
 
 # Show per-conversation freshness (read-only, always exit 0)

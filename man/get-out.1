@@ -40,9 +40,13 @@ atomically only when something was collected. The checkpoint is saved as each
 conversation completes, and after each history page of a conversation's first
 walk, so a run that fails or is killed resumes from there.
 .IP
+An optional \fIcollectSince\fR date (YYYY-MM-DD, UTC) on a conversations.json
+entry is the first day collected for that conversation, including with
+\fB\-\-full\fR.
+.IP
 Exit codes: 0 success, or nothing new; 1 unexpected failure; 2 bad flags or an
-unknown \fB\-\-conversation\fR ID; 3 missing scope, corrupt state, or missing
-collector configuration; 4 Slack authentication failed or expired; 5 tunnel or
+unknown \fB\-\-conversation\fR ID; 3 missing scope, invalid
+\fIcollectSince\fR date, corrupt state, or missing collector configuration; 4 Slack authentication failed or expired; 5 tunnel or
 ingest receiver unreachable; 6 classifier unavailable; 7 partial success.
 .TP
 .B status
