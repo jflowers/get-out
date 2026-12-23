@@ -112,7 +112,9 @@ func NewCollectionScope(convs []config.ConversationConfig) (*CollectionScope, er
 //     duplicate ID cannot fetch or emit the same conversation twice
 //     (spec duplicate-ID edge case);
 //   - ByID's keys are exactly the elements of IDs, so membership checks
-//     and metadata lookups over the scope can never disagree.
+//     and metadata lookups over the scope can never disagree;
+//   - every collectSince is unset or an accepted date (collect-since
+//     FR-002).
 //
 // NewCollectionScope produces scopes that satisfy every rule by
 // construction and self-validates its output; New applies validate to a
@@ -133,8 +135,12 @@ func (s CollectionScope) validate() error {
 				return fmt.Errorf("conversation id %q at IDs[%d] sorts before %q at IDs[%d]; IDs must be sorted for deterministic runs", id, i, prev, i-1)
 			}
 		}
-		if _, ok := s.ByID[id]; !ok {
+		entry, ok := s.ByID[id]
+		if !ok {
 			return fmt.Errorf("conversation id %q has no ByID entry; ByID's keys must be exactly the elements of IDs", id)
+		}
+		if _, err := entry.CollectSinceTS(); err != nil {
+			return fmt.Errorf("conversation id %q: %w", id, err)
 		}
 	}
 	if len(s.ByID) != len(s.IDs) {

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -575,5 +576,58 @@ func TestCollectFlags_FullAndConversationComposeRestreamOneFromOldest(t *testing
 	}
 	if calls := fetched["C222BBBBB"]; len(calls) != 1 {
 		t.Errorf("history calls for C222BBBBB = %d, want 1 (run two must not fetch the filtered-out conversation)", len(calls))
+	}
+}
+
+// TestCollectRun_FullConversationKeepsCollectSince pins that filtering the
+// scope to one conversation does not lose its collectSince date, which would
+// re-read the whole history (collect-since FR-003).
+func TestCollectRun_FullConversationKeepsCollectSince(t *testing.T) {
+	resetCollectFlags(t)
+
+	dir := t.TempDir()
+	archiveRoot := t.TempDir()
+	addr := startLocalIngest(t, archiveRoot)
+	writeConversationsFile(t, dir,
+		config.ConversationConfig{ID: "C222BBBBB", Name: "c2", Type: models.ConversationTypeChannel, Export: true, CollectSince: "2024-04-03"},
+	)
+	writePushSettings(t, dir, addr)
+
+	fake := collector.NewFakeSlackClient()
+	fake.History["C222BBBBB"] = []*slackapi.HistoryResponse{
+		{OK: true, Messages: []slackapi.Message{
+			{Type: "message", User: "U222BBB22", Text: "on the day", TS: "1712102400.000000"},
+			{Type: "message", User: "U222BBB22", Text: "the day before", TS: "1712102399.000000"},
+		}},
+	}
+	fake.Users["U222BBB22"] = &slackapi.User{ID: "U222BBB22", Updated: 100}
+
+	collectFull, collectConversation = true, "C222BBBBB"
+	var out, errW bytes.Buffer
+	if err := collectRun(context.Background(), &out, &errW, dir, staticWire(fake, "T0123ABCD"), cleanRedactor()); err != nil {
+		t.Fatalf("run failed: %v\nout: %s\nerrW: %s", err, out.String(), errW.String())
+	}
+	if !strings.Contains(out.String(), "collect: C222BBBBB [c2] — 1 pages, 1 messages, 0 threads") {
+		t.Errorf("stdout = %q, want only the message from the date on", out.String())
+	}
+}
+
+// TestCollectRun_InvalidCollectSinceExitsConfig pins that a bad date is
+// refused before any Slack work (collect-since FR-002).
+func TestCollectRun_InvalidCollectSinceExitsConfig(t *testing.T) {
+	resetCollectFlags(t)
+	dir := t.TempDir()
+	writeConversationsFile(t, dir,
+		config.ConversationConfig{ID: "C222BBBBB", Name: "c2", Type: models.ConversationTypeChannel, Export: true, CollectSince: "09/01/2026"},
+	)
+	wire := func(context.Context) (collectClient, error) {
+		t.Error("Slack was wired for an invalid collectSince")
+		return collectClient{}, errors.New("unexpected")
+	}
+	var out, errW bytes.Buffer
+	err := collectRun(context.Background(), &out, &errW, dir, wire, cleanRedactor())
+	var exit *ExitError
+	if !errors.As(err, &exit) || exit.Code != ExitConfigScope || !strings.Contains(err.Error(), "09/01/2026") {
+		t.Errorf("err = %v, want exit %d naming the value", err, ExitConfigScope)
 	}
 }

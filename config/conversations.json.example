@@ -5,7 +5,8 @@
             "name": "team-engineering",
             "type": "channel",
             "export": true,
-            "share": true
+            "share": true,
+            "collectSince": "2026-01-01"
         },
         {
             "id": "C067HL71G8N",

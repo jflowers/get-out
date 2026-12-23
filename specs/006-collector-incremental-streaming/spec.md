@@ -421,6 +421,9 @@ collector backs off and then resumes and completes.
   per-conversation last-seen `ts` stored in the
   local state file. On a first run with no state
   for a conversation, it MUST NOT set `oldest`.
+  *(Amended by `openspec/changes/collect-since`:
+  a conversation's `collectSince` date bounds every
+  walk, and is still not sent as `oldest`.)*
 
 - **FR-006**: When a streamed message indicates it
   has thread replies — `reply_count > 0`,
