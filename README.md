@@ -999,7 +999,7 @@ Exit codes (FR-015, stable for launchd alerting):
 |------|---------|
 | 0 | Success or empty no-new-data |
 | 2 | Bad flags or unknown `--conversation` ID |
-| 3 | Missing scope, corrupt state, unconfigured `collector.ingestEndpoint` (run `get-out init --role collector`), or `ollama.enabled` not true |
+| 3 | Missing scope, invalid `collectSince`, corrupt state, unconfigured `collector.ingestEndpoint` (run `get-out init --role collector`), or `ollama.enabled` not true |
 | 4 | Slack auth / session expired |
 | 5 | Lap1/transport unreachable (tunnel or ingest 5xx/413) |
 | 6 | Ollama/classifier down |
