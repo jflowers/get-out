@@ -27,24 +27,28 @@ advisor:
     - divisor-guard
     - divisor-sre
     - divisor-gaze-testing
+    - divisor-curator
   spec:
     - divisor-adversary
     - divisor-architect
     - divisor-guard
     - divisor-sre
     - divisor-gaze-testing
+    - divisor-curator
   triage:
     - divisor-adversary
     - divisor-architect
     - divisor-guard
     - divisor-sre
     - divisor-gaze-testing
+    - divisor-curator
   feedback:
     - divisor-adversary
     - divisor-architect
     - divisor-guard
     - divisor-sre
     - divisor-gaze-testing
+    - divisor-curator
 # Explicit mode/agent arrays are authoritative and preserve
 # declaration order.
 # The canonical policy starts without explicit replacements.
