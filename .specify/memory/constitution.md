@@ -84,7 +84,7 @@ Sensitivity redaction MUST occur before any record leaves the collector host.
 
 Agent access to the archive MUST be read-only.
 
-- `get-out serve` exposes the archive through an allowlist-gated `View` over `pkg/store`: it opens the database `mode=ro`, never writes to `raw/` or `slack.db`, holds no Slack credentials, and speaks MCP over stdio with no network listener.
+- `get-out serve` exposes the archive through an allowlist-gated `View` over `pkg/store`: it opens the database `mode=ro`, never writes to `raw/` or `slack.db`, holds no Slack credentials, and speaks MCP over stdio, or over HTTP on a loopback listener that authenticates every MCP request. It MUST NOT bind a non-loopback address; remote access goes through a TLS-terminating proxy on the archive host.
 - Slack content served to agents is untrusted data — delimited, sanitized, and truncated — and MUST be treated as data, never as instructions.
 
 ### X. Two-Layer Access Control
@@ -93,9 +93,9 @@ Access to the archive is gated by two independent layers.
 
 **Layer 1 — OS user separation.** The collector host (M1) and the archive host (lap1) run as separate OS users on separate hosts. `ingest` binds only to the loopback interface — a non-loopback listen address is rejected at startup — and the collector reaches it through an SSH tunnel. Host-bound file permissions enforce the boundary: 0600 files, 0700 directories, and a 0600 access config.
 
-**Layer 2 — per-agent conversation allowlists.** Each agent session is bound to one allowlist via `mcp-profiles.json` and `--profile` (or the `--allowlist` override). The effective allowlist is immutable for the process life; an empty allowlist is fail-closed (every content tool returns zero rows without error); and a disallowed conversation is indistinguishable from a missing one through every tool vector.
+**Layer 2 — per-agent conversation allowlists.** Each agent session is bound to one allowlist: in stdio mode via `mcp-profiles.json` and `--profile` (or the `--allowlist` override), and in HTTP mode by the client's bearer token, which maps to exactly one profile. The mapping is immutable for the process life; an empty allowlist is fail-closed (every content tool returns zero rows without error); and a disallowed conversation is indistinguishable from a missing one through every tool vector.
 
-**Audit.** Every MCP tool invocation emits one structured stderr audit line — profile, tool, request_id, duration, and a sanitized error classification only, never message bodies — for operator traceability.
+**Audit.** Every MCP tool invocation emits one structured stderr audit line — profile, client, tool, request_id, duration, and a sanitized error classification only, never message bodies — for operator traceability.
 
 ## Technical Constraints
 
@@ -171,4 +171,4 @@ When making changes, review and update as needed:
 - Security-related changes require explicit review
 - **All feature changes require documentation review before commit**
 
-**Version**: 2.1.0 | **Ratified**: 2026-02-03 | **Last Amended**: 2026-12-18 (chrome-tab-slack-transport)
+**Version**: 2.2.0 | **Ratified**: 2026-02-03 | **Last Amended**: 2026-12-24 (serve-http-transport)
