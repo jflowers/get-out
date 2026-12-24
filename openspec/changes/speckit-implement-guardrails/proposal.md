@@ -5,14 +5,19 @@ section says "NEVER modify source code". It carries the block meant for the
 spec-phase commands. An agent running the command gets contradictory
 instructions and may refuse the work.
 
-uf now defines a separate block for this command in `/uf.init` Step 6. This
-repo still has the old one.
+`/speckit.constitution` and `/speckit.taskstoissues` carry the same block. It
+forbids the first from writing the constitution it exists to update, and
+tells the second to write spec files when it only creates GitHub issues.
+
+uf now defines a separate block for each command in `/uf.init` Step 6. This
+repo still has the old ones.
 
 ## What Changes
 
-Replace the `## Guardrails` section of
-`.opencode/commands/speckit.implement.md` with the implementation block from
-`/uf.init` Step 6, word for word.
+Replace the `## Guardrails` section of `speckit.implement.md`,
+`speckit.constitution.md` and `speckit.taskstoissues.md` in
+`.opencode/commands/` with that command's own block from `/uf.init` Step 6,
+word for word.
 
 ## Capabilities
 
@@ -21,20 +26,21 @@ Replace the `## Guardrails` section of
 
 ### Modified Capabilities
 - `speckit-implement-guardrails`: the guardrails allow source changes within
-  the active feature's plan
+  the active feature's plan, and the other two commands get rules that match
+  what they do
 
 ### Removed Capabilities
 - None
 
 ## Impact
 
-One agent prompt. No Go code, tests, CI or configuration change.
+Three agent prompts. No Go code, tests, CI or configuration change.
 
 ## Constitution Alignment
 
 ### I. Autonomous Collaboration
 
-**Assessment**: PASS. The command still works from `tasks.md`.
+**Assessment**: PASS. The commands still work from the same artifacts.
 
 ### II. Composability First
 
@@ -42,7 +48,7 @@ One agent prompt. No Go code, tests, CI or configuration change.
 
 ### III. Observable Quality
 
-**Assessment**: PASS. The command must now run `/uf.review-council` before
+**Assessment**: PASS. `/speckit.implement` must now run `/uf.review-council` before
 completing implementation.
 
 ### IV. Testability
