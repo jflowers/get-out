@@ -1,7 +1,6 @@
 ---
 description: "Constitution alignment checker — compares a hero constitution against the Unbound Force org constitution"
 mode: subagent
-model: google-vertex-anthropic/claude-sonnet-4-6@default
 temperature: 0.1
 tools:
   read: true
@@ -10,8 +9,7 @@ tools:
   bash: false
   webfetch: false
 ---
-<!-- scaffolded by unbound vdev -->
-<!-- scaffolded by unbound vdev -->
+<!-- scaffolded by uf vdev -->
 
 # Constitution Alignment Checker
 
