@@ -3,7 +3,6 @@ description: Convert existing tasks into actionable, dependency-ordered GitHub i
 tools: ['github/github-mcp-server/issue_write']
 ---
 <!-- scaffolded by unbound vdev -->
-<!-- scaffolded by unbound vdev -->
 
 ## User Input
 
