@@ -49,7 +49,7 @@ once per role — see [Both Roles on One Host](#both-roles-on-one-host).
   source of truth
 - **Read-only MCP serving**:
   [`get-out serve`](#serve-the-archive-to-mcp-clients-get-out-serve-30) exposes
-  five tools over stdio with per-agent conversation allowlists (fail-closed),
+  six tools over stdio with per-agent conversation allowlists (fail-closed),
   untrusted-content delimiters, and a per-tool-call stderr audit log
 - **Role-aware self-service**: [`init`](#1-initialize-configuration) provisions
   each host's role, [`doctor`](#health-checks-get-out-doctor) runs
@@ -1151,7 +1151,7 @@ get-out/
 │   ├── tunnel/           # SSH local-forward manager: probe-or-spawn ssh -N -L (007)
 │   ├── build/            # SQLite slack.db rebuild pipeline from the raw/ tree (get-out-build-rebuild-slack-db-from-raw)
 │   ├── store/            # SQLite + FTS5 persistence layer for slack.db
-│   ├── mcpserver/        # Read-only MCP server over stdio — five tools over the store's View (#30, #31)
+│   ├── mcpserver/        # Read-only MCP server over stdio — six tools over the store's View (#30, #31)
 │   ├── ollama/           # Ollama REST API client and Granite Guardian classifier
 │   ├── parser/           # Slack mrkdwn, user/person resolution (Docs-neutral)
 │   ├── config/           # Configuration loading
