@@ -5791,3 +5791,114 @@ func TestCheckChatClassifier(t *testing.T) {
 		t.Errorf("unserved model: fails=%d out=%q", d.failCount, out)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// init prompt helpers and the data-dir diagnostic label
+// ---------------------------------------------------------------------------
+
+func TestValidateCollectorPromptValue(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, field, value string
+		wantErr            string // substring; "" means the value is accepted
+	}{
+		{"empty keeps the current value", "ingestEndpoint", "", ""},
+		{"https endpoint", "ingestEndpoint", "https://archive.example.com/ingest", ""},
+		{"plain http endpoint", "ingestEndpoint", "http://archive.example.com/ingest", "collector.ingestEndpoint"},
+		{"ssh target", "sshTarget", "archive-host", ""},
+		{"ssh target that reads as an option", "sshTarget", "-oProxyCommand=true", "collector.sshTarget"},
+		{"state dir", "stateDir", "/var/lib/get-out", ""},
+		{"unknown field", "nope", "x", `unknown collector prompt field "nope"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateCollectorPromptValue(tt.field, tt.value)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateCollectorPromptValue(%q, %q) = %v, want nil", tt.field, tt.value, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("validateCollectorPromptValue(%q, %q) = %v, want an error containing %q", tt.field, tt.value, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateServerPromptValue(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, field, value string
+		wantErr            string // substring; "" means the value is accepted
+	}{
+		{"empty keeps the current value", "ingestBind", "", ""},
+		// These two pass only because the probe carries a valid companion
+		// bind: ServerConfig.Validate rejects an empty one.
+		{"data dir alone", "dataDir", "/srv/get-out", ""},
+		{"access config alone", "mcpAccessConfig", "/etc/get-out/mcp-access.json", ""},
+		{"loopback bind", "ingestBind", "127.0.0.1:8765", ""},
+		{"non-loopback bind", "ingestBind", "0.0.0.0:8765", "server.ingestBind"},
+		{"unknown field", "nope", "x", `unknown server prompt field "nope"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateServerPromptValue(tt.field, tt.value)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateServerPromptValue(%q, %q) = %v, want nil", tt.field, tt.value, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("validateServerPromptValue(%q, %q) = %v, want an error containing %q", tt.field, tt.value, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestPromptRolePreselect(t *testing.T) {
+	t.Parallel()
+	collector, server := &config.CollectorConfig{}, &config.ServerConfig{}
+	tests := []struct {
+		name     string
+		role     string
+		existing *config.Settings
+		want     string
+	}{
+		{"flag wins over the existing role", initRoleServer, &config.Settings{Collector: collector}, initRoleServer},
+		{"unknown flag falls back to the existing role", "nope", &config.Settings{Server: server}, initRoleServer},
+		{"existing collector", "", &config.Settings{Collector: collector}, initRoleCollector},
+		{"dual-role host prefers collector", "", &config.Settings{Collector: collector, Server: server}, initRoleCollector},
+		{"settings without a role", "", &config.Settings{}, ""},
+		{"fresh host", "", nil, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := promptRolePreselect(tt.role, tt.existing); got != tt.want {
+				t.Errorf("promptRolePreselect(%q, %+v) = %q, want %q", tt.role, tt.existing, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFileTypeLabel(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		mode os.FileMode
+		want string
+	}{
+		{os.ModeSocket | 0o600, "socket"},
+		{os.ModeNamedPipe | 0o600, "named pipe"},
+		{os.ModeSymlink | 0o777, "symlink"},
+		{0o600, "regular file"},
+	}
+	for _, tt := range tests {
+		if got := fileTypeLabel(tt.mode); got != tt.want {
+			t.Errorf("fileTypeLabel(%v) = %q, want %q", tt.mode, got, tt.want)
+		}
+	}
+}

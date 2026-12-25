@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/jflowers/get-out/pkg/store"
 )
 
 // incrementalOptions builds the default options for f's tree with warnings
@@ -272,5 +274,68 @@ func TestIncremental_PartialFailureLeavesSidecarAtPreBuild(t *testing.T) {
 	}
 	if len(state.Files) != 7 {
 		t.Fatalf("sidecar files after recovery = %d, want 7 (4 seeded + 3 new)", len(state.Files))
+	}
+}
+
+// TestIncremental_ApplyFailureNamesStepAndKeepsSidecar pins FR-004 for the
+// failures after the FailAfter seam: whichever step fails, the error names
+// it, the summary reports the changed file's outcome, and the sidecar keeps
+// its pre-build state so the next build retries.
+func TestIncremental_ApplyFailureNamesStepAndKeepsSidecar(t *testing.T) {
+	errStub := errors.New("stub failure")
+	tests := []struct {
+		name        string
+		metadata    *stubMetadata
+		wantErr     string
+		wantIs      error
+		wantSummary string
+	}{
+		{"observe fails", &stubMetadata{observeErr: errStub}, "observe metadata for ", errStub, ": failed ("},
+		{"resolve fails", &stubMetadata{resolveErr: errStub}, "resolve metadata", errStub, ": committed"},
+		{"invalid conversation row", &stubMetadata{conversations: []store.Conversation{{ID: "not valid"}}},
+			"store conversation rows", nil, ": committed"},
+		{"invalid user row", &stubMetadata{users: []store.User{{ID: "not valid"}}},
+			"store user rows", nil, ": committed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newSeededFixture(t)
+			warn := &bytes.Buffer{}
+			runIncremental(t, incrementalOptions(f, warn))
+			before, err := os.ReadFile(sidecarPath(f.DBPath))
+			if err != nil {
+				t.Fatalf("read sidecar before the failure: %v", err)
+			}
+			if err := f.Append(mustRecord(t, f, RecordSpec{
+				TeamID: f.TeamA, ConversationID: f.ConvA, TS: "1796288400.000100",
+				User: f.UserAlice, Text: "india: the third day arrives", CollectedAt: "2026-12-03T09:00:30Z",
+			})); err != nil {
+				t.Fatalf("append the changed day: %v", err)
+			}
+
+			warn.Reset()
+			opts := incrementalOptions(f, warn)
+			opts.Metadata = tt.metadata
+			result, err := Incremental(opts)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Incremental error = %v, want it to contain %q", err, tt.wantErr)
+			}
+			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
+				t.Errorf("Incremental error = %v, want it to wrap the cause", err)
+			}
+			if result != nil {
+				t.Errorf("Incremental result = %+v, want nil", result)
+			}
+			if !strings.Contains(warn.String(), tt.wantSummary) {
+				t.Errorf("summary = %q, want it to contain %q", warn.String(), tt.wantSummary)
+			}
+			after, err := os.ReadFile(sidecarPath(f.DBPath))
+			if err != nil {
+				t.Fatalf("read sidecar after the failure: %v", err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Errorf("sidecar changed across the failure; it must keep its pre-build state")
+			}
+		})
 	}
 }

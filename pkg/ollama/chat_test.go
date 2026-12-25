@@ -276,3 +276,33 @@ func TestParseScore(t *testing.T) {
 		}
 	}
 }
+
+// TestChatClientAsk_ReturnsAnswerOrError pins Ask's two results: the
+// model's text unchanged, or an error and no text — for a refused request,
+// and for a wait between retries that the caller cancels.
+func TestChatClientAsk_ReturnsAnswerOrError(t *testing.T) {
+	f := &fakeChat{answer: func(string, string) string { return score(true) }}
+	client, _ := newFakeChat(t, f)
+	answer, err := client.Ask(t.Context(), "hello", sensitivityRisk)
+	if err != nil {
+		t.Fatalf("Ask: %v", err)
+	}
+	if want := score(true); answer != want {
+		t.Errorf("Ask answer = %q, want %q", answer, want)
+	}
+
+	busy := &fakeChat{answer: func(string, string) string { return score(true) },
+		status: func(int) int { return http.StatusTooManyRequests }}
+	client, _ = newFakeChat(t, busy)
+	client.sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	answer, err = client.Ask(t.Context(), "hello", sensitivityRisk)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Ask cancelled between retries = %v, want context.Canceled", err)
+	}
+	if answer != "" {
+		t.Errorf("Ask answer = %q with an error, want none", answer)
+	}
+	if busy.calls != 1 {
+		t.Errorf("calls = %d, want 1 (no retry after the cancelled wait)", busy.calls)
+	}
+}

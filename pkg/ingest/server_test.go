@@ -3,6 +3,7 @@ package ingest
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -398,4 +399,42 @@ func TestRun_GracefulDrainCompletesInFlightRequest(t *testing.T) {
 	if !strings.Contains(logOut, "archive_root") {
 		t.Errorf("startup log %q does not name the archive root", logOut)
 	}
+}
+
+// TestRun_ReturnsServeFailureAndNilOnCancel pins Run's results without a
+// goroutine between the call and the check: a listener that cannot accept
+// fails Run naming the serve step, and a cancelled context is a clean stop.
+func TestRun_ReturnsServeFailureAndNilOnCancel(t *testing.T) {
+	newServer := func(t *testing.T) (*Server, net.Listener) {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("open ephemeral loopback listener: %v", err)
+		}
+		srv, err := NewServer(Options{Listener: ln, ArchiveRoot: t.TempDir(), Stdout: io.Discard, Stderr: io.Discard})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		return srv, ln
+	}
+
+	t.Run("closed listener", func(t *testing.T) {
+		srv, ln := newServer(t)
+		if err := ln.Close(); err != nil {
+			t.Fatalf("close the listener: %v", err)
+		}
+		err := srv.Run(t.Context())
+		if !errors.Is(err, net.ErrClosed) || !strings.Contains(err.Error(), "ingest: serve on") {
+			t.Errorf("Run on a closed listener = %v, want the serve failure", err)
+		}
+	})
+
+	t.Run("cancelled context", func(t *testing.T) {
+		srv, _ := newServer(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := srv.Run(ctx); err != nil {
+			t.Errorf("Run with a cancelled context = %v, want nil", err)
+		}
+	})
 }
