@@ -325,6 +325,71 @@ func TestAcquireLock_InvalidDatabasePathIsRejected(t *testing.T) {
 	}
 }
 
+// TestAcquireLock_ReturnsHeldLock pins AcquireLock's results: the lock it
+// returns names the lock file and holds its descriptor, and a failure to
+// create the lock file returns no lock.
+func TestAcquireLock_ReturnsHeldLock(t *testing.T) {
+	f := newFixture(t)
+	lock, err := AcquireLock(LockOptions{DB: f.DBPath})
+	if err != nil {
+		t.Fatalf("AcquireLock(%s): %v", f.DBPath, err)
+	}
+	if want := filepath.Join(f.TargetDir, "slack.db.lock"); lock.path != want {
+		t.Errorf("lock path = %q, want %q", lock.path, want)
+	}
+	if lock.file == nil {
+		t.Errorf("lock holds no descriptor")
+	}
+	releaseLock(t, lock)
+
+	// A directory where the lock file belongs cannot be opened for writing.
+	blocked := filepath.Join(f.TargetDir, "other.db")
+	if err := os.Mkdir(blocked+".lock", 0o700); err != nil {
+		t.Fatalf("create a directory at the lock path: %v", err)
+	}
+	lock, err = AcquireLock(LockOptions{DB: blocked})
+	if err == nil || !strings.Contains(err.Error(), "open lock file") {
+		t.Errorf("AcquireLock over a directory = %v, want an open error", err)
+	}
+	if lock != nil {
+		t.Errorf("AcquireLock returned a lock with its error")
+	}
+}
+
+// TestLockRenew_ReturnsWriteFailure pins Renew's error contract: nil on a
+// held lock, nil on a nil or released one, and an error naming the lock when
+// the liveness content cannot be written.
+func TestLockRenew_ReturnsWriteFailure(t *testing.T) {
+	f := newFixture(t)
+	lock, err := AcquireLock(LockOptions{DB: f.DBPath})
+	if err != nil {
+		t.Fatalf("AcquireLock(%s): %v", f.DBPath, err)
+	}
+	if err := lock.Renew(); err != nil {
+		t.Errorf("Renew on a held lock = %v, want nil", err)
+	}
+	if _, ok := lockHeartbeatNanos(lock.path); !ok {
+		t.Errorf("Renew wrote no heartbeat to %s", lock.path)
+	}
+
+	// Closing the descriptor underneath the lock makes the write fail.
+	if err := lock.file.Close(); err != nil {
+		t.Fatalf("close the lock descriptor: %v", err)
+	}
+	if err := lock.Renew(); !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), lock.path) {
+		t.Errorf("Renew on a closed descriptor = %v, want os.ErrClosed naming %s", err, lock.path)
+	}
+
+	lock.file = nil // as Release leaves it
+	if err := lock.Renew(); err != nil {
+		t.Errorf("Renew on a released lock = %v, want nil", err)
+	}
+	var none *Lock
+	if err := none.Renew(); err != nil {
+		t.Errorf("Renew on a nil lock = %v, want nil", err)
+	}
+}
+
 // The heartbeat tests of spec 009 task T038 (FR-003): an enabled embedding
 // pass renews the held build lock after every completed batch and at least
 // every HeartbeatInterval while a batch is in flight; its first renewal

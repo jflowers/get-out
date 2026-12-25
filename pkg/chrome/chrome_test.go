@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -536,5 +537,129 @@ func TestSlackTransport_AllTabsUnsignedReturnsErrNotSignedIn(t *testing.T) {
 	}
 	if exec.closed != 1 {
 		t.Errorf("exec.closed = %d, want 1 (closed on failed discovery)", exec.closed)
+	}
+}
+
+// TestSlackTransport_SkipsUnusableTabs pins tab fallback: a tab without a
+// debugger URL, one that refuses the dial and one whose inspection fails are
+// each passed over for the next, and an inspected tab that is not used is
+// closed. With no usable tab left the error is ErrNotSignedIn and names the
+// last cause.
+func TestSlackTransport_SkipsUnusableTabs(t *testing.T) {
+	const signedIn = `{"origin":"https://app.slack.com","has_local_config":true,"teams":[
+		{"id":"E030G10V24F","domain":"acme","url":"https://acme.enterprise.slack.com/","has_token":true}]}`
+	tab := func(id, wsURL string) cdpTarget {
+		return cdpTarget{ID: id, Type: "page", URL: "https://app.slack.com/client/E030G10V24F/" + id, WebSocketDebuggerURL: wsURL}
+	}
+	unusable := []cdpTarget{tab("C1", ""), tab("C2", "ws://refused"), tab("C3", "ws://broken")}
+
+	setup := func(t *testing.T, targets []cdpTarget) (*Session, *fakeTabExecutor, *fakeTabExecutor) {
+		t.Helper()
+		body, err := json.Marshal(targets)
+		if err != nil {
+			t.Fatalf("marshal targets: %v", err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(body)
+		}))
+		t.Cleanup(srv.Close)
+		var port int
+		if _, err := fmt.Sscanf(srv.URL, "http://127.0.0.1:%d", &port); err != nil {
+			t.Fatalf("parse test server port from %s: %v", srv.URL, err)
+		}
+		broken := &fakeTabExecutor{evalFn: func(context.Context, string, any) error {
+			return errors.New("inspect failed")
+		}}
+		good := &fakeTabExecutor{evalFn: func(_ context.Context, _ string, result any) error {
+			return json.Unmarshal([]byte(signedIn), result)
+		}}
+		return &Session{debugPort: port, dialTarget: func(_ context.Context, wsURL string) (TabExecutor, error) {
+			switch wsURL {
+			case "ws://broken":
+				return broken, nil
+			case "ws://good":
+				return good, nil
+			}
+			return nil, errors.New("dial refused")
+		}}, broken, good
+	}
+
+	t.Run("falls through to the usable tab", func(t *testing.T) {
+		s, broken, good := setup(t, append(unusable[:3:3], tab("C4", "ws://good")))
+		exec, ws, err := s.attachSignedInSlackTab(t.Context())
+		if err != nil {
+			t.Fatalf("attachSignedInSlackTab() error = %v, want the fourth tab", err)
+		}
+		if exec != good || ws.TeamID != "E030G10V24F" {
+			t.Errorf("attached (%v, %+v), want the usable tab's executor and team E030G10V24F", exec, ws)
+		}
+		if broken.closed != 1 || good.closed != 0 {
+			t.Errorf("closed counts = (broken %d, good %d), want (1, 0)", broken.closed, good.closed)
+		}
+	})
+
+	t.Run("no usable tab", func(t *testing.T) {
+		s, _, _ := setup(t, unusable)
+		exec, ws, err := s.attachSignedInSlackTab(t.Context())
+		if !errors.Is(err, ErrNotSignedIn) || !strings.Contains(err.Error(), "inspect failed") {
+			t.Errorf("error = %v, want ErrNotSignedIn naming the last cause", err)
+		}
+		if exec != nil || ws != nil {
+			t.Errorf("attached (%v, %+v) with an error, want nil", exec, ws)
+		}
+	})
+
+	t.Run("no Slack tab", func(t *testing.T) {
+		s, _, _ := setup(t, []cdpTarget{{ID: "x", Type: "page", URL: "https://example.com/"}})
+		if _, _, err := s.attachSignedInSlackTab(t.Context()); !errors.Is(err, ErrNoSlackTab) {
+			t.Errorf("error = %v, want ErrNoSlackTab", err)
+		}
+	})
+}
+
+// TestConnect_ReturnsSessionOrError pins Connect's two results: a session
+// for the configured port and timeout, or an error naming what /json/version
+// got wrong and no session.
+func TestConnect_ReturnsSessionOrError(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string // substring; "" means a session is returned
+	}{
+		{"valid endpoint", http.StatusOK, `{"webSocketDebuggerUrl":"ws://127.0.0.1/devtools/browser/abc"}`, ""},
+		{"error status", http.StatusBadGateway, `{}`, "HTTP 502"},
+		{"not JSON", http.StatusOK, `<html>`, "failed to parse browser version response"},
+		{"no debugger URL", http.StatusOK, `{"Browser":"Chrome/135"}`, "did not advertise webSocketDebuggerUrl"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+			var port int
+			if _, err := fmt.Sscanf(srv.URL, "http://127.0.0.1:%d", &port); err != nil {
+				t.Fatalf("parse test server port from %s: %v", srv.URL, err)
+			}
+
+			sess, err := Connect(t.Context(), &Config{DebugPort: port, Timeout: 2 * time.Second})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("Connect() error = %v, want it to contain %q", err, tt.wantErr)
+				}
+				if sess != nil {
+					t.Errorf("Connect() session = %+v, want nil with an error", sess)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Connect() error = %v", err)
+			}
+			if sess.debugPort != port || sess.timeout != 2*time.Second {
+				t.Errorf("session = (port %d, timeout %v), want (%d, 2s)", sess.debugPort, sess.timeout, port)
+			}
+		})
 	}
 }

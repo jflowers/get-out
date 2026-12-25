@@ -1327,3 +1327,54 @@ func TestPresenter_PresentThread_CapAcrossParentAndReplies(t *testing.T) {
 		}
 	})
 }
+
+// TestPresenter_PresentSemanticSearch pins the semantic_search envelope: each
+// hit keeps its own score in the given order, the page is trimmed to the
+// limit with the paging to match, an offset past the cap is an empty page,
+// and messages without a score each are an error, never a mispaired page.
+func TestPresenter_PresentSemanticSearch(t *testing.T) {
+	f, v := presenterFixture(t)
+	p, err := NewPresenter("")
+	if err != nil {
+		t.Fatalf("NewPresenter(\"\") error = %v, want nil", err)
+	}
+	messages := []store.Message{
+		synthMessage(f.ConvA, "1796036400.000100", f.UserAda, 8),
+		synthMessage(f.ConvA, "1796036400.000200", f.UserAda, 8),
+		synthMessage(f.ConvA, "1796036400.000300", f.UserAda, 8),
+	}
+	scores := []float64{0.9, 0.7, 0.4}
+
+	resp, err := p.PresentSemanticSearch(v, messages, scores, PageSpec{Limit: 2, Offset: 4})
+	if err != nil {
+		t.Fatalf("PresentSemanticSearch: %v", err)
+	}
+	if len(resp.Results) != 2 {
+		t.Fatalf("results = %d, want 2 (the limit)", len(resp.Results))
+	}
+	for i, r := range resp.Results {
+		if r.TS != messages[i].TS || r.Score != scores[i] || r.Author.DisplayName != "ada" {
+			t.Errorf("result %d = (ts %s, score %v, author %q), want (%s, %v, ada)",
+				i, r.TS, r.Score, r.Author.DisplayName, messages[i].TS, scores[i])
+		}
+	}
+	if !resp.Pagination.HasMore || resp.Pagination.NextOffset != 6 {
+		t.Errorf("pagination = %+v, want {has_more true, next_offset 6}", resp.Pagination)
+	}
+
+	resp, err = p.PresentSemanticSearch(v, messages, scores, PageSpec{Offset: maxPageOffset + 1})
+	if err != nil {
+		t.Fatalf("PresentSemanticSearch past the offset cap: %v", err)
+	}
+	if resp.Results == nil || len(resp.Results) != 0 || resp.Pagination.HasMore {
+		t.Errorf("response past the offset cap = %+v, want an empty final page", resp)
+	}
+
+	resp, err = p.PresentSemanticSearch(v, messages, scores[:2], PageSpec{})
+	if err == nil || !strings.Contains(err.Error(), "3 messages paired with 2 scores") {
+		t.Errorf("mispaired scores error = %v, want it to name both counts", err)
+	}
+	if resp != nil {
+		t.Errorf("mispaired scores response = %+v, want nil", resp)
+	}
+}

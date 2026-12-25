@@ -606,3 +606,175 @@ func TestOpen_DirectoryPathsAreRejected(t *testing.T) {
 		}
 	})
 }
+
+// TestOpenReadOnly_RefusesUnusablePaths pins the read-only open's refusals
+// before any row is served: a path the store never accepts, a database that
+// does not exist (a read-only open must not create one), and a file that is
+// not a SQLite database. Each names its cause and returns no store.
+func TestOpenReadOnly_RefusesUnusablePaths(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.db")
+	garbage := filepath.Join(dir, "garbage.db")
+	if err := os.WriteFile(garbage, bytes.Repeat([]byte("not a database\n"), 100), dbPerm); err != nil {
+		t.Fatalf("write the non-database file: %v", err)
+	}
+
+	tests := []struct {
+		name, path, wantErr string
+		wantIs              error
+	}{
+		{name: "empty path", path: "", wantErr: "open store read-only"},
+		{name: "traversal path", path: "../outside.db", wantErr: "open store read-only"},
+		{name: "missing database", path: missing, wantErr: "stat database", wantIs: fs.ErrNotExist},
+		{name: "not a database", path: garbage, wantErr: "read schema version"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ro, err := OpenReadOnly(tt.path)
+			if err == nil {
+				ro.Close()
+				t.Fatalf("OpenReadOnly(%q): want an error, got nil", tt.path)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("OpenReadOnly(%q) error = %v, want it to contain %q", tt.path, err, tt.wantErr)
+			}
+			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
+				t.Errorf("OpenReadOnly(%q) error = %v, want it to wrap %v", tt.path, err, tt.wantIs)
+			}
+			if ro != nil {
+				t.Errorf("OpenReadOnly(%q) returned a store with its error", tt.path)
+			}
+		})
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("read-only open created %s (stat error %v), want it left absent", missing, err)
+	}
+}
+
+// TestClose_NilAndRepeatedCloseReturnNil pins the idempotence half of
+// Close's contract on every handle a caller can hold: nil, already closed,
+// and read-only.
+func TestClose_NilAndRepeatedCloseReturnNil(t *testing.T) {
+	var none *Store
+	if err := none.Close(); err != nil {
+		t.Errorf("Close on a nil store = %v, want nil", err)
+	}
+
+	path := filepath.Join(t.TempDir(), "store.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open writable store: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("first Close = %v, want nil", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Errorf("second Close = %v, want nil", err)
+	}
+	if s.db != nil {
+		t.Errorf("Close left the database handle set")
+	}
+
+	ro, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatalf("open read-only store: %v", err)
+	}
+	if err := ro.Close(); err != nil {
+		t.Errorf("Close on a read-only store = %v, want nil", err)
+	}
+	if ro.db != nil {
+		t.Errorf("Close left the read-only database handle set")
+	}
+}
+
+// TestRunWriteTx_RefusesStoresItCannotWrite pins runWriteTx's guard: on a
+// nil, closed or read-only store it fails naming the operation, and never
+// calls fn.
+func TestRunWriteTx_RefusesStoresItCannotWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store.db")
+	closed, err := Open(path)
+	if err != nil {
+		t.Fatalf("open writable store: %v", err)
+	}
+	if err := closed.Close(); err != nil {
+		t.Fatalf("close writable store: %v", err)
+	}
+	readOnly, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatalf("open read-only store: %v", err)
+	}
+	defer readOnly.Close()
+
+	tests := []struct {
+		name    string
+		store   *Store
+		wantErr string
+	}{
+		{"nil store", nil, "put things: store is closed"},
+		{"closed store", closed, "put things: store is closed"},
+		{"read-only store", readOnly, "put things: store is read-only"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			err := tt.store.runWriteTx("put things", func(*sql.Tx) error {
+				called = true
+				return nil
+			})
+			if err == nil || err.Error() != tt.wantErr {
+				t.Errorf("runWriteTx = %v, want %q", err, tt.wantErr)
+			}
+			if called {
+				t.Errorf("runWriteTx called fn on a store it cannot write")
+			}
+		})
+	}
+}
+
+// TestRunWriteTx_FailureRollsBack pins store-schema FR-004's batch
+// atomicity: when fn fails after a write, the row is gone and the cause is
+// returned, and when the rollback fails too, both errors are reported.
+func TestRunWriteTx_FailureRollsBack(t *testing.T) {
+	const insertUser = `INSERT INTO users (id, display_name, real_name, deleted, is_bot) VALUES ('U06TX', 'tx', 'tx', 0, 0)`
+	errCause := errors.New("second statement failed")
+
+	s, err := Open(filepath.Join(t.TempDir(), "store.db"))
+	if err != nil {
+		t.Fatalf("open writable store: %v", err)
+	}
+	defer s.Close()
+
+	err = s.runWriteTx("put things", func(tx *sql.Tx) error {
+		if _, err := tx.Exec(insertUser); err != nil {
+			t.Fatalf("insert inside the transaction: %v", err)
+		}
+		return errCause
+	})
+	if !errors.Is(err, errCause) {
+		t.Errorf("runWriteTx = %v, want it to wrap fn's error", err)
+	}
+	var users int
+	if err := s.db.QueryRow(`SELECT count(*) FROM users`).Scan(&users); err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if users != 0 {
+		t.Errorf("users after a failed batch = %d, want 0 (rolled back)", users)
+	}
+
+	// fn ends the transaction itself, so runWriteTx's own rollback fails.
+	err = s.runWriteTx("put things", func(tx *sql.Tx) error {
+		if err := tx.Rollback(); err != nil {
+			t.Fatalf("roll back early: %v", err)
+		}
+		return errCause
+	})
+	if !errors.Is(err, errCause) || !errors.Is(err, sql.ErrTxDone) {
+		t.Errorf("runWriteTx = %v, want both fn's error and the rollback failure", err)
+	}
+
+	// The same early end with no error from fn surfaces as a commit failure.
+	err = s.runWriteTx("put things", func(tx *sql.Tx) error { return tx.Rollback() })
+	if !errors.Is(err, sql.ErrTxDone) || !strings.Contains(err.Error(), "commit") {
+		t.Errorf("runWriteTx = %v, want the commit failure", err)
+	}
+}
