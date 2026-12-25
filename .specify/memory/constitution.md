@@ -57,7 +57,7 @@ execution above is v2's only extraction mode.
 
 - NEVER hardcode `xoxc` tokens or session cookies in source code
 - Slack session credentials (`xoxc` tokens and all `slack.com` cookies) MUST remain inside Chrome and MUST NOT be extracted into `get-out` memory, logs, or disk; Go reads only non-secret workspace metadata (`TeamID`, `TeamDomain`, `TeamURL`)
-- No credentials SHALL be persisted to disk in a form accessible beyond the owning user. Acceptable persistence methods: (a) explicitly encrypted storage, or (b) plain-text files written with mode 0600 (owner read/write only) on user-owned local storage. `token.json` and `credentials.json` use method (b); this is the approved pattern for this CLI tool.
+- No credentials SHALL be persisted to disk in a form accessible beyond the owning user. Acceptable persistence methods: (a) explicitly encrypted storage, or (b) plain-text files written with mode 0600 (owner read/write only) on user-owned local storage. `token.json` and `credentials.json` are leftovers from the removed Google Drive export: no pipeline command uses them, and `get-out` only migrates them or warns about them.
 - Slack credentials live only on the collector host: the archive host's components (`ingest`, `build`, `serve`) neither read nor require them, and `serve` rejects credential-bearing settings keys at startup
 - The collector's `ingestEndpoint` MUST be an HTTPS URL, validated at configuration load
 - Path handling MUST reject traversal: `..` elements in configured paths, identifiers outside `^[A-Z0-9]+$`, and symlinked path components (defense in depth across `pkg/config`, `pkg/rawrecord`, and `pkg/ingest`)
@@ -125,6 +125,7 @@ Access to the archive is gated by two independent layers.
 │   ├── redact/           # Granite Guardian classification + redaction-before-push
 │   ├── ollama/           # Ollama REST client + Granite Guardian classifier
 │   ├── parser/           # Slack mrkdwn conversion + entity resolvers
+│   ├── sanitize/         # Shared untrusted-text sanitization
 │   ├── config/           # settings.json / conversations.json loading + validation
 │   ├── secrets/          # SecretStore: OS keychain + 0600 file backends
 │   ├── models/           # Shared domain types
@@ -133,7 +134,7 @@ Access to the archive is gated by two independent layers.
 │   ├── ingest/           # Append-only loopback receiver — sole writer to raw/
 │   ├── store/            # SQLite slack.db: FTS5 migrations, allowlist-gated read-only View
 │   ├── build/            # slack.db rebuild: temp-DB atomic swap, incremental, watch, debounce
-│   └── mcpserver/        # Read-only MCP server over stdio: five tools, allowlists, audit log
+│   └── mcpserver/        # Read-only MCP server over stdio: six tools, allowlists, audit log
 ├── config/               # Example configuration files (settings, conversations, people, mcp-profiles)
 ├── specs/                # Speckit feature specifications
 ├── openspec/             # OpenSpec change proposals
@@ -171,4 +172,4 @@ When making changes, review and update as needed:
 - Security-related changes require explicit review
 - **All feature changes require documentation review before commit**
 
-**Version**: 2.2.0 | **Ratified**: 2026-02-03 | **Last Amended**: 2026-12-24 (serve-http-transport)
+**Version**: 2.2.1 | **Ratified**: 2026-02-03 | **Last Amended**: 2026-12-25 (factual corrections)

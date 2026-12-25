@@ -1,27 +1,28 @@
 schema: unbound-force
 
 context: |
-  This project follows the Unbound Force org constitution.
-  Four core principles govern all work:
+  get-out archives Slack history: a collector host reads messages
+  through a signed-in Chrome tab, redacts them, and pushes them to an
+  archive host that serves them read-only to agents over MCP.
 
-  I. Autonomous Collaboration: Heroes collaborate through
-     well-defined artifacts, not runtime coupling.
-  II. Composability First: Every hero is independently
-      installable and usable alone.
-  III. Observable Quality: Every hero produces
-       machine-parseable output with provenance.
-  IV. Testability: Every component MUST be testable in
-       isolation without requiring external services.
+  The project has its own constitution, principles I to XI, in
+  .specify/memory/constitution.md. Read it before writing a proposal.
+  The principles most changes touch:
 
-  All changes MUST align with these principles.
+  - IV and VI: Slack credentials never leave Chrome.
+  - V: the checkpoint advances only after the archive acknowledges.
+  - VII: the raw JSONL tree is append-only and the source of truth.
+  - VIII: nothing leaves the collector host unredacted.
+  - IX and X: agents get read-only, allowlisted access.
+  - XI: documentation ships with the change.
+
   Constitution violations are CRITICAL severity.
-
-  Full constitution: .specify/memory/constitution.md
 
 rules:
   proposal:
     - MUST include Constitution Alignment section
-    - Each principle needs PASS or N/A with justification
+    - Each principle the change touches needs PASS with justification;
+      list the rest together as N/A
   specs:
     - Use RFC 2119 language (MUST/SHALL/SHOULD/MAY)
     - Use Given/When/Then for all scenarios
